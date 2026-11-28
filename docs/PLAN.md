@@ -233,6 +233,17 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
 
 ---
 
+## Giai đoạn 2: MangaDex Desktop Clone & Fluent UI/UX Overhaul (M7 → M9)
+
+> Spec chi tiết: [`docs/superpowers/specs/2026-11-28-mangadex-fluent-ui-redesign-design.md`](superpowers/specs/2026-11-28-mangadex-fluent-ui-redesign-design.md)
+> Kế hoạch & Checklist chi tiết: [`docs/superpowers/plans/2026-11-28-mangadex-fluent-ui-redesign.md`](superpowers/plans/2026-11-28-mangadex-fluent-ui-redesign.md)
+
+- **M7 (`m7-mangadex-catalog`):** `MangaCatalogPort`, `LibraryRepositoryPort`, hỗ trợ đa ngôn ngữ nguồn (`ja`/`zh`/`ko`/`en`/`auto`) + `rtl`/`ltr`, `MangaDexApiClient` (`api.mangadex.org` + rate-limit `<= 4 req/s` + cache bìa), lưu tủ truyện/lịch sử đọc SQLite, catalog use cases + unit/contract tests.
+- **M8 (`m8-fluent-shell-catalog-ui`):** Cài `PySide6-Fluent-Widgets`, MVI Qt-free `AppStore`/`reduce_app`, `MainWindow` (`FluentWindow`) + `ExploreInterface`, `MangaDetailInterface`, `LibraryInterface`, `SettingsInterface` + unit & `pytest-qt` tests.
+- **M9 (`m9-zen-reader-ux`):** `ZenReaderInterface` nhúng trong `FluentWindow` (auto-hide HUD, click bong bóng mở `Flyout` sửa trực tiếp, đọc xuyên chương + prefetch, `InfoBar`) + E2E test Catalog → Reader.
+
+---
+
 ## Phụ lục: Kết quả Phase 0 Benchmark (M0)
 
 Đã chạy thực tế trên `benchmarks/data/sample_page_01_som.jpg` (6 box) và `sample_page_02_som.jpg` (4 box) bằng `benchmarks/bench_agy_manga.py` với `gemini-3.8-flash-low` (`--effort low`, `--disable-slash-commands`, `--json-schema`, `--add-dir`).
