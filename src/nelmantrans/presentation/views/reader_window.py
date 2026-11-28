@@ -71,6 +71,7 @@ class FadePageCanvas(QWidget):
         self._orig_pixmap = QPixmap()
         self._trans_pixmap = QPixmap()
         self._has_translation = False
+        self._translated_page: PageViewModel | None = None
 
         layout = QStackedLayout(self)
         layout.setStackingMode(QStackedLayout.StackingMode.StackAll)
@@ -122,9 +123,13 @@ class FadePageCanvas(QWidget):
                 self._orig_pixmap.loadFromData(raw_orig)
             self._trans_pixmap = QPixmap()
             self._has_translation = False
+            self._translated_page = None
 
         had_translation = self._has_translation
-        if page.has_translated and page.status == PageStatus.READY:
+        ready = page.has_translated and page.status == PageStatus.READY
+        if ready and page is not self._translated_page:
+            self._has_translation = False
+            self._trans_pixmap = QPixmap()
             raw_trans = (
                 self._image_resolver(page.page_hash, True)
                 if self._image_resolver is not None
@@ -135,8 +140,10 @@ class FadePageCanvas(QWidget):
                 if new_trans.loadFromData(raw_trans):
                     self._trans_pixmap = new_trans
                     self._has_translation = True
-        elif page.status != PageStatus.READY:
+                    self._translated_page = page
+        elif not ready:
             self._has_translation = False
+            self._translated_page = None
 
         self._refresh_pixmaps()
 

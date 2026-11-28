@@ -36,6 +36,7 @@ from nelmantrans.presentation.app.effects import (
     SaveSettingsEffect,
     ShowInfoBannerEffect,
     ToggleBookmarkEffect,
+    UnloadReaderChapterEffect,
 )
 from nelmantrans.presentation.app.intents import (
     AppIntent,
@@ -56,6 +57,7 @@ from nelmantrans.presentation.reader.intents import (
     LoadChapterIntent,
     SetPreferHighQualityIntent,
     SwitchModeIntent,
+    UnloadChapterIntent,
 )
 from nelmantrans.presentation.reader.state import ReaderMode
 from nelmantrans.presentation.reader.store import ReaderStore
@@ -264,7 +266,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
             return
 
         if isinstance(effect, DownloadChapterEffect):
-            self._reader_store.cancel_pending("")
+            self._reader_store.dispatch(UnloadChapterIntent())
 
             def _work_download() -> None:
                 if not self._chapter_request_is_active(effect):
@@ -289,6 +291,10 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
 
         if isinstance(effect, CancelChapterPipelineEffect):
             self._reader_store.cancel_pending("")
+            return
+
+        if isinstance(effect, UnloadReaderChapterEffect):
+            self._reader_store.dispatch(UnloadChapterIntent())
             return
 
         if isinstance(effect, SaveReadingProgressEffect):
@@ -369,9 +375,10 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
             return
 
     def _chapter_request_is_active(self, effect: DownloadChapterEffect) -> bool:
+        state = self.state
         return (
-            not self._closed and self.state.chapter_loading
-            and effect.request_id == self.state.chapter_request_id
+            not self._closed and state.chapter_loading
+            and effect.request_id == state.chapter_request_id
         )
 
     def _start_chapter_gate(

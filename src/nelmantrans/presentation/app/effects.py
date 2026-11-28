@@ -68,6 +68,11 @@ class CancelChapterPipelineEffect:
 
 
 @dataclass(frozen=True)
+class UnloadReaderChapterEffect:
+    pass
+
+
+@dataclass(frozen=True)
 class SaveSettingsEffect:
     settings: object
 
@@ -94,6 +99,7 @@ type AppEffect = (
     | SaveReadingProgressEffect
     | DispatchLoadChapterToReaderEffect
     | CancelChapterPipelineEffect
+    | UnloadReaderChapterEffect
     | SaveSettingsEffect
     | SaveSeriesDirectionEffect
     | ShowInfoBannerEffect

@@ -34,6 +34,7 @@ from nelmantrans.presentation.reader.intents import (
     SwitchModeIntent,
     ToggleFullscreenIntent,
     ToggleSidebarIntent,
+    UnloadChapterIntent,
     UpsertGlossaryIntent,
 )
 from nelmantrans.presentation.reader.state import (
@@ -224,7 +225,7 @@ def accepts_page_result(
     if not 0 <= intent.page_index < state.total_pages:
         return False
     page = state.pages[intent.page_index]
-    if intent.generation and intent.generation != page.generation:
+    if (intent.chapter_generation or intent.generation) and intent.generation != page.generation:
         return False
     return (
         isinstance(intent, PageTranslationFailedIntent)
@@ -237,9 +238,17 @@ def reduce_reader(
     intent: ReaderIntent,
 ) -> tuple[ReaderState, tuple[ReaderEffect, ...]]:
     """Pure state transition function for the manga reader MVI loop."""
+    if isinstance(intent, UnloadChapterIntent):
+        generation = state.chapter_generation + 1
+        return ReaderState(
+            chapter_generation=generation, prefer_high_quality=state.prefer_high_quality,
+            mode=state.mode, sidebar_open=state.sidebar_open, fullscreen=state.fullscreen,
+        ), (SwitchChapterSchedulerEffect("", generation),)
+
     if isinstance(intent, LoadChapterIntent):
         err_map = dict(intent.page_errors)
         pre_map = dict(intent.pre_translated)
+        summary = intent.chapter_summary
         raw_pages: list[PageViewModel] = []
         for idx, raw in enumerate(intent.page_images):
             vm = PageViewModel.from_raw(idx, raw)
@@ -249,6 +258,7 @@ def reduce_reader(
                 det = art.detection
                 has_total_failure = not tr.boxes and bool(tr.warnings)
                 if not has_total_failure:
+                    summary = tr.summary or summary
                     vm = replace(
                         vm,
                         has_translated=bool(art.rendered_image_bytes),
@@ -278,10 +288,6 @@ def reduce_reader(
             if intent.prefer_high_quality is None
             else intent.prefer_high_quality
         )
-        summary = intent.chapter_summary
-        for pre_art in pre_map.values():
-            if pre_art.translation.summary:
-                summary = pre_art.translation.summary
         next_state = replace(
             state,
             series_id=intent.series_id,
@@ -301,7 +307,7 @@ def reduce_reader(
         )
         effects: list[ReaderEffect] = [
             SwitchChapterSchedulerEffect(intent.chapter_id, next_state.chapter_generation),
-            LoadGlossaryEffect(series_id=intent.series_id),
+            LoadGlossaryEffect(intent.series_id, next_state.chapter_generation),
         ]
         scheduled_state, sched_effects = _schedule_visible_and_prefetch(next_state)
         effects.extend(sched_effects)
@@ -383,7 +389,7 @@ def reduce_reader(
 
     if isinstance(intent, UpsertGlossaryIntent):
         return state, (
-            UpsertGlossaryEffect(series_id=state.series_id, entry=intent.entry),
+            UpsertGlossaryEffect(state.series_id, intent.entry, state.chapter_generation),
         )
 
     if isinstance(intent, PageTranslationCompletedIntent):
@@ -412,7 +418,7 @@ def reduce_reader(
 
         effects: list[ReaderEffect] = []
         if tr.glossary_updates and state.series_id:
-            effects.append(LoadGlossaryEffect(series_id=state.series_id))
+            effects.append(LoadGlossaryEffect(state.series_id, state.chapter_generation))
         if has_total_failure and idx == state.current_index:
             effects.append(ShowToastEffect(f"Lỗi dịch trang {idx + 1}: {updated.error_message}"))
         next_state, sched_fx = _schedule_visible_and_prefetch(next_state)
@@ -431,6 +437,8 @@ def reduce_reader(
         return next_state, effects
 
     if isinstance(intent, GlossaryLoadedIntent):
+        if intent.chapter_generation and intent.chapter_generation != state.chapter_generation:
+            return state, ()
         return replace(state, glossary=intent.entries), ()
 
     if isinstance(intent, DismissToastIntent):

@@ -71,11 +71,13 @@ class EditBoxEffect:
 class UpsertGlossaryEffect:
     series_id: str
     entry: GlossaryEntry
+    chapter_generation: int = 0
 
 
 @dataclass(frozen=True)
 class LoadGlossaryEffect:
     series_id: str
+    chapter_generation: int = 0
 
 
 @dataclass(frozen=True)

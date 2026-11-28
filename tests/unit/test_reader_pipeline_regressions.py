@@ -27,6 +27,7 @@ from nelmantrans.presentation.reader.intents import (
     PageTranslationCompletedIntent,
     PageTranslationFailedIntent,
     RetranslateCurrentPageIntent,
+    UnloadChapterIntent,
 )
 from nelmantrans.presentation.reader.reducer import reduce_reader
 from nelmantrans.presentation.reader.state import PageStatus, ReaderState
@@ -47,8 +48,11 @@ def _artifact(page_hash: str, *warnings: str) -> TranslatedPageArtifact:
 class _ControlledScheduler:
     def __init__(self) -> None:
         self.jobs = []
+        self.singles = []
+        self.active = ""
 
     def set_active_chapter(self, chapter_id: str, **kwargs) -> int:
+        self.active = chapter_id
         return 0
 
     def promote_pages(self, *args) -> None:
@@ -57,6 +61,11 @@ class _ControlledScheduler:
     def submit_batch(self, pages, *, on_page_done, **kwargs):
         future = Future()
         self.jobs.append((pages, on_page_done, future))
+        return future
+
+    def submit(self, page, **kwargs):
+        future = Future()
+        self.singles.append(future)
         return future
 
 
@@ -88,6 +97,29 @@ def test_reopening_same_chapter_rejects_prior_success_and_failure() -> None:
         reader.shutdown()
 
 
+def test_gate_page_zero_generation_edit_cannot_overwrite_retranslation() -> None:
+    scheduler = _ControlledScheduler()
+    reader = ReaderStore(scheduler=scheduler, edit_box_use_case=None, glossary_use_case=None)
+    try:
+        chapter = _chapter(b"p0")
+        initial, _ = reduce_reader(ReaderState(), chapter)
+        page_hash = initial.pages[0].page_hash
+        artifact = _artifact(page_hash)
+        gate_loaded = reader.dispatch(replace(chapter, pre_translated=((0, artifact),)))
+        assert gate_loaded.pages[0].generation == 0
+        reader.dispatch(RetranslateCurrentPageIntent())
+        scheduler.singles[0].set_result(replace(artifact, rendered_image_bytes=b"new"))
+        reader.dispatch(
+            PageTranslationCompletedIntent(
+                0, replace(artifact, rendered_image_bytes=b"old edit"), gate_loaded.chapter_id,
+                0, gate_loaded.chapter_generation,
+            )
+        )
+        assert reader.get_page_bytes(page_hash, translated=True) == b"new"
+    finally:
+        reader.shutdown()
+
+
 def test_batch_failure_preserves_streamed_success() -> None:
     scheduler = _ControlledScheduler()
     reader = ReaderStore(scheduler=scheduler, edit_box_use_case=None, glossary_use_case=None)
@@ -112,8 +144,9 @@ def test_navigation_does_not_submit_subset_of_queued_batch() -> None:
 
 def test_active_chapter_keeps_evicted_and_oversized_images() -> None:
     images = PageImageStore(max_bytes=70_000, spill=True)
+    scheduler = _ControlledScheduler()
     reader = ReaderStore(
-        scheduler=_ControlledScheduler(), edit_box_use_case=None, glossary_use_case=None,
+        scheduler=scheduler, edit_box_use_case=None, glossary_use_case=None,
         image_store=images,
     )
     try:
@@ -121,6 +154,11 @@ def test_active_chapter_keeps_evicted_and_oversized_images() -> None:
         state = reader.dispatch(_chapter(*raw))
         hashes = tuple(page.page_hash for page in state.pages)
         assert tuple(reader.get_page_bytes(key) for key in hashes) == raw
+        reader.dispatch(UnloadChapterIntent())
+        assert reader.state.total_pages == 0
+        assert scheduler.active == ""
+        assert all(reader.get_page_bytes(key) is None for key in hashes)
+        reader.dispatch(_chapter(*raw))
         reader.dispatch(_chapter(b"new"))
         assert all(reader.get_page_bytes(key) is None for key in hashes)
         current_hash = reader.state.pages[0].page_hash

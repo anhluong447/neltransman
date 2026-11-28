@@ -145,6 +145,7 @@ class TranslatePageUseCase:
             source_language=page.source_language, reading_direction=page.reading_direction,
             glossary=glossary, chapter_summary=chapter_summary, recent_lines=page.recent_lines,
             is_cancelled=page.is_cancelled,
+            generation=page.generation,
         )
 
     def _annotate(self, page: PageInput, detection: DetectionOutput) -> str:
@@ -270,6 +271,7 @@ class _PreparedPage:
     def translation_item(self) -> BatchTranslationItem:
         return BatchTranslationItem(
             self.page.page_index, self.page.resolved_hash(), self.path, self.detection.boxes,
+            self.page.generation,
         )
 
 
@@ -363,11 +365,13 @@ class TranslateBatchUseCase:
             page = item.page
             with _page_diagnostics(page):
                 _check_cancelled(page)
+                page_context = replace(
+                    context, page_index=page.page_index, generation=page.generation,
+                )
                 try:
                     with _stage("translate"):
                         results[page.page_index] = translator.translate_page(
-                            item.path, item.detection.boxes,
-                            replace(context, page_index=page.page_index),
+                            item.path, item.detection.boxes, page_context,
                             page.resolved_hash(), high_quality=high_quality,
                         )
                 except CancelledError:

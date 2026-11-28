@@ -39,6 +39,7 @@ from nelmantrans.presentation.reader.intents import (
     PageTranslationCompletedIntent,
     PageTranslationFailedIntent,
     ReaderIntent,
+    UnloadChapterIntent,
 )
 from nelmantrans.presentation.reader.reducer import accepts_page_result, reduce_reader
 from nelmantrans.presentation.reader.state import ReaderState
@@ -105,7 +106,16 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
     def dispatch(self, intent: ReaderIntent) -> ReaderState:
         if self._closed:
             return self.state
-        if isinstance(intent, LoadChapterIntent):
+        if isinstance(intent, UnloadChapterIntent):
+            self.image_store.clear()
+            if self.state.chapter_id:
+                log_event(
+                    _LOG, "reader.chapter.closed", level=logging.INFO,
+                    trace_id=self._chapter_trace, chapter_id=self.state.chapter_id,
+                    chapter_generation=self.state.chapter_generation,
+                )
+            self._chapter_trace = ""
+        elif isinstance(intent, LoadChapterIntent):
             self.image_store.clear()
             trace = get_diagnostic_context().get("trace_id")
             self._chapter_trace = str(trace or f"reader-{uuid4().hex}")
@@ -113,6 +123,7 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
                 _LOG, "reader.chapter.opened", level=logging.INFO, trace_id=self._chapter_trace,
                 chapter_id=intent.chapter_id, page_count=len(intent.page_images),
                 page_index=intent.initial_index, reading_direction=intent.reading_direction,
+                chapter_generation=self.state.chapter_generation + 1,
             )
             hashes = tuple(
                 hashlib.sha256(raw).hexdigest() if raw else "" for raw in intent.page_images
@@ -364,7 +375,9 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
                 merged = self._glossary_use_case.upsert_entries(
                     effect.series_id, (effect.entry,)
                 )
-                self._run_on_ui(lambda e=merged: self.dispatch(GlossaryLoadedIntent(e)))
+                self._run_on_ui(
+                    lambda: self.dispatch(GlossaryLoadedIntent(merged, effect.chapter_generation))
+                )
 
             self._submit(_work_upsert, "upsert_glossary")
             return
@@ -375,7 +388,9 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
 
             def _work_load_gl() -> None:
                 entries = self._glossary_use_case.get_glossary(effect.series_id)
-                self._run_on_ui(lambda e=entries: self.dispatch(GlossaryLoadedIntent(e)))
+                self._run_on_ui(
+                    lambda: self.dispatch(GlossaryLoadedIntent(entries, effect.chapter_generation))
+                )
 
             self._submit(_work_load_gl, "load_glossary")
             return

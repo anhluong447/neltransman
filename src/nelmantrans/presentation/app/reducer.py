@@ -18,6 +18,7 @@ from nelmantrans.presentation.app.effects import (
     SaveSettingsEffect,
     ShowInfoBannerEffect,
     ToggleBookmarkEffect,
+    UnloadReaderChapterEffect,
 )
 from nelmantrans.presentation.app.intents import (
     AppIntent,
@@ -68,6 +69,8 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
     """Pure state transition function for top-level navigation, catalog, detail, and library."""
     if isinstance(intent, NavigateScreenIntent):
         effects: list[AppEffect] = []
+        if state.screen == AppScreen.READER and intent.screen != AppScreen.READER:
+            effects.append(UnloadReaderChapterEffect())
         if intent.screen in (AppScreen.LIBRARY, AppScreen.HISTORY):
             effects.append(LoadLibraryAndHistoryEffect())
         prev = (
@@ -431,7 +434,7 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
                 chapter_loading=False,
                 chapter_request_id=next_ch_req,
             ),
-            (LoadLibraryAndHistoryEffect(),),
+            (UnloadReaderChapterEffect(), LoadLibraryAndHistoryEffect()),
         )
 
     if isinstance(intent, (NextChapterIntent, PrevChapterIntent)):
