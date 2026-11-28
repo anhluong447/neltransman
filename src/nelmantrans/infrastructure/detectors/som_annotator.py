@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from io import BytesIO
+from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
@@ -107,3 +108,23 @@ def annotate_som(
     out = BytesIO()
     annotated.save(out, format=output_format, quality=92)
     return out.getvalue()
+
+
+class FileSomAnnotator:
+    """SomAnnotatorPort implementation writing Set-of-Mark images into a shared work directory."""
+
+    def __init__(self, work_dir: Path | str) -> None:
+        self._work_dir = Path(work_dir)
+        self._work_dir.mkdir(parents=True, exist_ok=True)
+
+    def annotate_to_file(
+        self,
+        image_bytes: bytes,
+        boxes: tuple[DetectedBox, ...],
+        page_hash: str,
+    ) -> str:
+        annotated_bytes = annotate_som(image_bytes, boxes, output_format="JPEG")
+        safe_prefix = page_hash[:16] if page_hash else "page"
+        out_path = self._work_dir / f"som_{safe_prefix}.jpg"
+        out_path.write_bytes(annotated_bytes)
+        return str(out_path)

@@ -56,6 +56,25 @@ class PageRendererPort(Protocol):
     ) -> bytes: ...
 
 
+class DetectionCachePort(Protocol):
+    """Stores and retrieves local text detection artifacts keyed by raw image SHA-256."""
+
+    def get_detection(self, page_hash: str) -> DetectionOutput | None: ...
+
+    def save_detection(self, page_hash: str, detection: DetectionOutput) -> None: ...
+
+
+class SomAnnotatorPort(Protocol):
+    """Creates a Set-of-Mark annotated image file for VLM translation."""
+
+    def annotate_to_file(
+        self,
+        image_bytes: bytes,
+        boxes: tuple[DetectedBox, ...],
+        page_hash: str,
+    ) -> str: ...
+
+
 class TranslationCachePort(Protocol):
     """Stores and retrieves translated page artifacts keyed by raw image SHA-256."""
 
