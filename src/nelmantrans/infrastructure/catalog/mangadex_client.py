@@ -3,20 +3,27 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
+import tempfile
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 from nelmantrans.domain.catalog_models import CatalogQuery, ChapterInfo, MangaSeries
 
+_LOG = logging.getLogger(__name__)
+
 
 @dataclass(frozen=True)
 class MangaDexClientConfig:
-    """Configuration for MangaDex REST API requests and disk image caching."""
+    """Configuration for MangaDex REST API requests and separated cover/page caches."""
 
     base_url: str = "https://api.mangadex.org"
     uploads_url: str = "https://uploads.mangadex.org"
@@ -25,6 +32,17 @@ class MangaDexClientConfig:
     max_requests_per_second: float = 4.0
     max_retries: int = 3
     cache_dir: Path | None = None
+    cover_cache_dir: Path | None = None
+    max_cover_cache_bytes: int = 200 * 1024 * 1024
+    max_page_mem_bytes: int = 128 * 1024 * 1024
+    max_image_concurrency: int = 4
+    report_at_home: bool = True
+    report_url: str = "https://api.mangadex.network/report"
+    max_feed_chapters: int = 5000
+
+    @property
+    def resolved_cover_dir(self) -> Path | None:
+        return self.cover_cache_dir if self.cover_cache_dir is not None else self.cache_dir
 
 
 def _pick_localized_text(
@@ -122,9 +140,14 @@ class MangaDexApiClient:
         )
         self._rate_lock = threading.Lock()
         self._last_request_ts = 0.0
-        self._mem_images: dict[str, bytes] = {}
-        if self._config.cache_dir is not None:
-            self._config.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._image_sem = threading.Semaphore(max(1, self._config.max_image_concurrency))
+        self._mem_lock = threading.Lock()
+        self._cover_mem_images: OrderedDict[str, bytes] = OrderedDict()
+        self._page_mem_images: OrderedDict[str, bytes] = OrderedDict()
+        self._page_mem_bytes = 0
+        self._cover_dir = self._config.resolved_cover_dir
+        if self._cover_dir is not None:
+            self._cover_dir.mkdir(parents=True, exist_ok=True)
 
     def _throttle(self) -> None:
         min_interval = 1.0 / max(0.5, self._config.max_requests_per_second)
@@ -140,10 +163,12 @@ class MangaDexApiClient:
         url: str,
         *,
         params: list[tuple[str, str]] | None = None,
+        throttle: bool = True,
     ) -> httpx.Response:
         last_exc: Exception | None = None
         for attempt in range(self._config.max_retries + 1):
-            self._throttle()
+            if throttle:
+                self._throttle()
             try:
                 resp = self._client.get(
                     url,
@@ -214,44 +239,65 @@ class MangaDexApiClient:
         limit: int = 100,
         offset: int = 0,
     ) -> tuple[ChapterInfo, ...]:
-        params: list[tuple[str, str]] = [
-            ("limit", str(max(1, min(500, limit)))),
-            ("offset", str(max(0, offset))),
-            ("order[volume]", "asc"),
-            ("order[chapter]", "asc"),
-            ("includes[]", "scanlation_group"),
-            ("includeExternalUrl", "1"),
-        ]
-        for lang in languages:
-            params.append(("translatedLanguage[]", lang))
-
-        resp = self._request_with_retry(
-            f"{self._config.base_url.rstrip('/')}/manga/{series_id}/feed",
-            params=params,
-        )
+        page_limit = 500 if (limit == 100 and offset == 0) else max(1, min(500, limit))
+        cur_offset = max(0, offset)
+        cap = max(1, self._config.max_feed_chapters)
         chapters: list[ChapterInfo] = []
-        for item in resp.json().get("data") or ():
-            attrs = item.get("attributes") or {}
-            rels = item.get("relationships") or ()
-            group_name = ""
-            for rel in rels:
-                if isinstance(rel, dict) and rel.get("type") == "scanlation_group":
-                    group_name = str((rel.get("attributes") or {}).get("name") or "").strip()
-                    break
 
-            chapters.append(
-                ChapterInfo(
-                    chapter_id=str(item.get("id") or ""),
-                    series_id=series_id,
-                    chapter_number=str(attrs.get("chapter") or ""),
-                    title=str(attrs.get("title") or ""),
-                    volume=str(attrs.get("volume") or ""),
-                    language=str(attrs.get("translatedLanguage") or ""),
-                    scanlation_group=group_name,
-                    pages_count=int(attrs.get("pages") or 0),
-                    published_at=str(attrs.get("publishAt") or ""),
-                    external_url=str(attrs.get("externalUrl") or ""),
+        while len(chapters) < cap:
+            batch_limit = min(page_limit, cap - len(chapters))
+            params: list[tuple[str, str]] = [
+                ("limit", str(batch_limit)),
+                ("offset", str(cur_offset)),
+                ("order[volume]", "asc"),
+                ("order[chapter]", "asc"),
+                ("includes[]", "scanlation_group"),
+                ("includeExternalUrl", "1"),
+            ]
+            for lang in languages:
+                params.append(("translatedLanguage[]", lang))
+
+            resp = self._request_with_retry(
+                f"{self._config.base_url.rstrip('/')}/manga/{series_id}/feed",
+                params=params,
+            )
+            payload = resp.json()
+            raw_items = payload.get("data") or ()
+            for item in raw_items:
+                attrs = item.get("attributes") or {}
+                rels = item.get("relationships") or ()
+                group_name = ""
+                for rel in rels:
+                    if isinstance(rel, dict) and rel.get("type") == "scanlation_group":
+                        group_name = str((rel.get("attributes") or {}).get("name") or "").strip()
+                        break
+
+                chapters.append(
+                    ChapterInfo(
+                        chapter_id=str(item.get("id") or ""),
+                        series_id=series_id,
+                        chapter_number=str(attrs.get("chapter") or ""),
+                        title=str(attrs.get("title") or ""),
+                        volume=str(attrs.get("volume") or ""),
+                        language=str(attrs.get("translatedLanguage") or ""),
+                        scanlation_group=group_name,
+                        pages_count=int(attrs.get("pages") or 0),
+                        published_at=str(attrs.get("publishAt") or ""),
+                        external_url=str(attrs.get("externalUrl") or ""),
+                    )
                 )
+
+            raw_total = payload.get("total")
+            if raw_total is None or not raw_items:
+                break
+            total = int(raw_total)
+            cur_offset += len(raw_items)
+            if cur_offset >= total:
+                break
+
+        if len(chapters) >= cap:
+            _LOG.warning(
+                "MangaDex chapter feed for %s reached max_feed_chapters cap (%d)", series_id, cap
             )
         return tuple(chapters)
 
@@ -268,27 +314,150 @@ class MangaDexApiClient:
             return ()
         return tuple(f"{base_url}/data/{ch_hash}/{fname}" for fname in files)
 
+    @staticmethod
+    def _is_cover_url(url: str) -> bool:
+        parsed = urlparse(url)
+        return "/covers/" in parsed.path
+
+    @staticmethod
+    def _needs_at_home_report(url: str) -> bool:
+        host = (urlparse(url).hostname or "").lower()
+        return bool(host) and not (host == "mangadex.org" or host.endswith(".mangadex.org"))
+
+    def _post_at_home_report(
+        self,
+        *,
+        url: str,
+        success: bool,
+        cached: bool,
+        num_bytes: int,
+        duration_ms: int,
+    ) -> None:
+        if not self._config.report_at_home or not self._needs_at_home_report(url):
+            return
+        try:
+            self._client.post(
+                self._config.report_url,
+                json={
+                    "url": url,
+                    "success": success,
+                    "cached": cached,
+                    "bytes": num_bytes,
+                    "duration": max(1, duration_ms),
+                },
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": self._config.user_agent,
+                },
+                timeout=5.0,
+            )
+        except Exception as exc:
+            _LOG.debug("MangaDex@Home report ignored failure for %s: %s", url, exc)
+
+    def _write_cover_disk_cache(self, url: str, data: bytes) -> None:
+        if self._cover_dir is None or not data:
+            return
+        key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        target = self._cover_dir / f"{key}.bin"
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix="cov_", suffix=".tmp", dir=self._cover_dir)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp_name, target)
+            self._evict_cover_disk_cache(preserve=target)
+        except OSError as exc:
+            _LOG.warning("Failed writing cover cache for %s: %s", url, exc)
+
+    def _evict_cover_disk_cache(self, *, preserve: Path | None = None) -> None:
+        if self._cover_dir is None:
+            return
+        cap = max(0, int(self._config.max_cover_cache_bytes))
+        files = sorted(
+            (p for p in self._cover_dir.glob("*.bin") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+        )
+        total = sum(p.stat().st_size for p in files)
+        for p in files:
+            if total <= cap:
+                break
+            if preserve is not None and p == preserve and len(files) > 1:
+                continue
+            try:
+                sz = p.stat().st_size
+                p.unlink(missing_ok=True)
+                total -= sz
+            except OSError:
+                continue
+
+    def _put_page_mem_lru(self, url: str, data: bytes) -> None:
+        size = len(data)
+        cap = max(0, int(self._config.max_page_mem_bytes))
+        with self._mem_lock:
+            prev = self._page_mem_images.pop(url, None)
+            if prev is not None:
+                self._page_mem_bytes -= len(prev)
+            while self._page_mem_images and self._page_mem_bytes + size > cap:
+                _, evicted = self._page_mem_images.popitem(last=False)
+                self._page_mem_bytes -= len(evicted)
+            if size <= cap:
+                self._page_mem_images[url] = data
+                self._page_mem_bytes += size
+
     def fetch_image(self, url: str) -> bytes:
-        cached = self._mem_images.get(url)
-        if cached is not None:
-            return cached
+        is_cover = self._is_cover_url(url)
+        if is_cover:
+            with self._mem_lock:
+                cached_cov = self._cover_mem_images.get(url)
+                if cached_cov is not None:
+                    self._cover_mem_images.move_to_end(url)
+                    return cached_cov
+            if self._cover_dir is not None:
+                key = hashlib.sha256(url.encode("utf-8")).hexdigest()
+                cache_file = self._cover_dir / f"{key}.bin"
+                if cache_file.exists():
+                    data = cache_file.read_bytes()
+                    with self._mem_lock:
+                        self._cover_mem_images[url] = data
+                    return data
+        else:
+            with self._mem_lock:
+                cached_page = self._page_mem_images.get(url)
+                if cached_page is not None:
+                    self._page_mem_images.move_to_end(url)
+                    return cached_page
 
-        cache_file: Path | None = None
-        if self._config.cache_dir is not None:
-            key = hashlib.sha256(url.encode("utf-8")).hexdigest()
-            cache_file = self._config.cache_dir / f"{key}.bin"
-            if cache_file.exists():
-                data = cache_file.read_bytes()
-                self._mem_images[url] = data
-                return data
+        with self._image_sem:
+            t0 = time.monotonic()
+            try:
+                resp = self._request_with_retry(url, throttle=False)
+            except Exception:
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                if not is_cover:
+                    self._post_at_home_report(
+                        url=url, success=False, cached=False, num_bytes=0, duration_ms=elapsed_ms
+                    )
+                raise
 
-        resp = self._request_with_retry(url)
-        data = resp.content
-        if len(self._mem_images) > 256:
-            self._mem_images.clear()
-        self._mem_images[url] = data
-        if cache_file is not None:
-            cache_file.write_bytes(data)
+            data = resp.content
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            xcache = str(resp.headers.get("X-Cache", "")).strip().upper()
+            if not is_cover:
+                self._post_at_home_report(
+                    url=url,
+                    success=True,
+                    cached=xcache.startswith("HIT"),
+                    num_bytes=len(data),
+                    duration_ms=elapsed_ms,
+                )
+
+        if is_cover:
+            with self._mem_lock:
+                while len(self._cover_mem_images) >= 256:
+                    self._cover_mem_images.popitem(last=False)
+                self._cover_mem_images[url] = data
+            self._write_cover_disk_cache(url, data)
+        else:
+            self._put_page_mem_lru(url, data)
         return data
 
     def close(self) -> None:

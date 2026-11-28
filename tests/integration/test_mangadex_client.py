@@ -159,3 +159,99 @@ def test_mangadex_429_retries_respecting_retry_after(tmp_path: Path) -> None:
         res = client.search_manga(CatalogQuery(search_text="retry"))
         assert res == ()
         assert attempts == 2
+
+
+def test_mangadex_pagination_at_home_reporting_and_separated_caches(tmp_path: Path) -> None:
+    import concurrent.futures
+    import time
+
+    feed_offsets: list[int] = []
+    reports: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/manga/m-long/feed":
+            offset = int(request.url.params.get("offset", "0"))
+            limit = int(request.url.params.get("limit", "100"))
+            feed_offsets.append(offset)
+            end = min(1100, offset + limit)
+            data = [
+                {
+                    "id": f"ch-{i}",
+                    "attributes": {
+                        "chapter": str(i + 1),
+                        "title": f"T{i + 1}",
+                        "translatedLanguage": "ja",
+                        "pages": 5,
+                    },
+                    "relationships": [],
+                }
+                for i in range(offset, end)
+            ]
+            return httpx.Response(200, json={"total": 1100, "data": data})
+        if request.url.host == "api.mangadex.network" and path == "/report":
+            reports.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"result": "ok"})
+        if path.endswith("/fail.png"):
+            return httpx.Response(500)
+        if path.startswith("/data/"):
+            headers = {"X-Cache": "HIT"} if path.endswith("/p0.png") else {"X-Cache": "MISS"}
+            return httpx.Response(200, content=(b"P" * 400), headers=headers)
+        if "/covers/" in path:
+            return httpx.Response(200, content=(b"C" * 600))
+        return httpx.Response(404)
+
+    cover_dir = tmp_path / "covers"
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    cfg = MangaDexClientConfig(
+        cover_cache_dir=cover_dir,
+        max_requests_per_second=4.0,  # Strict API throttle: must NOT throttle 40 page images!
+        max_cover_cache_bytes=1000,
+        max_page_mem_bytes=2000,
+        max_image_concurrency=4,
+        max_retries=0,
+    )
+    with MangaDexApiClient(cfg, http_client=http_client) as client:
+        # 1) Paginated feed returns all 1100 chapters in 3 requests (500, 500, 100)
+        feed = client.get_chapter_feed("m-long")
+        assert len(feed) == 1100
+        assert feed_offsets == [0, 500, 1000]
+
+        # 2) 40 MangaDex@Home page images run unthrottled under concurrency=4 (< 2s)
+        urls = [f"https://node1.mangadex.network/data/hash/p{i}.png" for i in range(40)]
+        t0 = time.monotonic()
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            imgs = list(pool.map(client.fetch_image, urls))
+        elapsed = time.monotonic() - t0
+        assert elapsed < 2.0
+        assert len(imgs) == 40
+
+        # No page image written to cover_cache_dir, RAM LRU capped by bytes
+        assert list(cover_dir.glob("*")) == []
+        total_mem = sum(len(v) for v in client._page_mem_images.values())
+        assert total_mem <= 2000
+
+        # @Home reports posted for non-mangadex.org URLs with exact cached/bytes fields
+        assert len(reports) == 40
+        p0_rep = next(r for r in reports if str(r["url"]).endswith("/p0.png"))
+        assert p0_rep["success"] is True
+        assert p0_rep["cached"] is True
+        assert p0_rep["bytes"] == 400
+
+        # Failure also reports success=False
+        try:
+            client.fetch_image("https://node1.mangadex.network/data/hash/fail.png")
+        except httpx.HTTPError:
+            pass
+        assert any(
+            str(r["url"]).endswith("/fail.png") and r["success"] is False for r in reports
+        )
+
+        # Cover images go to disk cache & respect max_cover_cache_bytes (1000) without @Home report
+        rep_before_covers = len(reports)
+        client.fetch_image("https://uploads.mangadex.org/covers/m1/a.512.jpg")
+        client.fetch_image("https://uploads.mangadex.org/covers/m1/b.512.jpg")
+        cover_files = list(cover_dir.glob("*.bin"))
+        assert len(cover_files) == 1
+        assert sum(p.stat().st_size for p in cover_files) <= 1000
+        assert len(reports) == rep_before_covers

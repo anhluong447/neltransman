@@ -54,12 +54,14 @@ class Store[StateT, IntentT, EffectT]:
         return unregister
 
     def dispatch(self, intent: IntentT) -> StateT:
-        """Apply an intent through the pure reducer, notify state listeners, and emit effects."""
-        next_state, effects = self._reducer(self._state, intent)
+        """Apply an intent through the pure reducer, notify on change, and emit effects."""
+        prev_state = self._state
+        next_state, effects = self._reducer(prev_state, intent)
         self._state = next_state
 
-        for listener in tuple(self._state_listeners):
-            listener(next_state)
+        if next_state != prev_state:
+            for listener in tuple(self._state_listeners):
+                listener(next_state)
 
         for effect in effects:
             for handler in tuple(self._effect_handlers):

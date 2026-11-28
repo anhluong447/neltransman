@@ -26,9 +26,10 @@ class AsyncCoverLoader(QObject):
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="cover_fetch")
         self._bytes_ready = _CoverBytesRelay(self)
         self._bytes_ready.ready.connect(self._on_bytes_ready)
+        self._closed = False
 
     def get_or_fetch(self, url: str) -> QPixmap | None:
-        if not url:
+        if not url or self._closed:
             return None
         cached = self._cache.get(url)
         if cached is not None:
@@ -38,16 +39,21 @@ class AsyncCoverLoader(QObject):
         self._inflight.add(url)
 
         def _load() -> None:
+            if self._closed:
+                return
             try:
                 raw = self._fetcher(url)
             except Exception:
                 raw = b""
-            self._bytes_ready.ready.emit(url, raw)
+            if not self._closed:
+                self._bytes_ready.ready.emit(url, raw)
 
         self._pool.submit(_load)
         return None
 
     def _on_bytes_ready(self, url: str, raw: bytes) -> None:
+        if self._closed:
+            return
         self._inflight.discard(url)
         if not raw:
             return
@@ -59,7 +65,10 @@ class AsyncCoverLoader(QObject):
             self.cover_loaded.emit(url, pix)
 
     def shutdown(self) -> None:
-        self._pool.shutdown(wait=False)
+        if self._closed:
+            return
+        self._closed = True
+        self._pool.shutdown(wait=True, cancel_futures=True)
 
 
 class _CoverBytesRelay(QObject):

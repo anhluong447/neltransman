@@ -10,7 +10,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from nelmantrans.domain.models import BoundingBox, DetectedBox, TextBoxType, TranslatedBox
 
@@ -133,7 +133,12 @@ def fit_vietnamese_text(
     stroke_ratio: float = 0.0,
     font_candidates: tuple[str, ...] = _DEFAULT_FONT_CANDIDATES,
 ) -> FittedTextLayout:
-    """Find the largest font size whose wrapped Vietnamese lines fit inside the target box."""
+    """Find the largest font size whose wrapped Vietnamese lines fit inside the target box.
+
+    Policy when no font in ``[min_font_size, max_font_size]`` fits: falls back to the layout
+    with minimal vertical overflow (``min_font_size``, wrapping with ``allow_word_split=True``)
+    rather than truncating or picking the largest overflowing font.
+    """
     cleaned = " ".join(text.split())
     if not cleaned:
         return FittedTextLayout(
@@ -149,7 +154,7 @@ def fit_vietnamese_text(
     dummy = Image.new("RGB", (1, 1))
     draw = ImageDraw.Draw(dummy)
 
-    best_layout: FittedTextLayout | None = None
+    best_overflow_layout: FittedTextLayout | None = None
 
     for size in range(max_font_size, min_font_size - 1, -1):
         font = load_comic_font(size, font_candidates)
@@ -165,6 +170,8 @@ def fit_vietnamese_text(
                 lines = _wrap_words_to_width(cleaned, safe_w, _measure, allow_word_split=True)
             else:
                 continue
+        elif size == min_font_size:
+            lines = _wrap_words_to_width(cleaned, safe_w, _measure, allow_word_split=True)
         if not lines:
             continue
 
@@ -179,13 +186,13 @@ def fit_vietnamese_text(
             total_height=total_h,
             max_line_width=max_lw,
         )
-        if best_layout is None:
-            best_layout = layout
         if total_h <= safe_h and max_lw <= safe_w:
             return layout
+        if best_overflow_layout is None or layout.total_height <= best_overflow_layout.total_height:
+            best_overflow_layout = layout
 
-    assert best_layout is not None
-    return best_layout
+    assert best_overflow_layout is not None
+    return best_overflow_layout
 
 
 def _sample_edge_ring(img_rgb: np.ndarray, bbox: BoundingBox) -> tuple[tuple[int, int, int], float]:
@@ -276,7 +283,8 @@ class OpenCvPillowRenderer:
         mask_png_bytes: bytes | None = None,
     ) -> bytes:
         with Image.open(BytesIO(original_image_bytes)) as raw_im:
-            base_rgb = np.array(raw_im.convert("RGB"), dtype=np.uint8)
+            oriented = ImageOps.exif_transpose(raw_im) or raw_im
+            base_rgb = np.array(oriented.convert("RGB"), dtype=np.uint8)
 
         im_h, im_w = base_rgb.shape[:2]
         mask_arr: np.ndarray | None = None

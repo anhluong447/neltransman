@@ -83,6 +83,7 @@ class GlossaryEntry:
     vi: str
     category: GlossaryCategory = GlossaryCategory.OTHER
     note: str = ""
+    origin: str = "llm"
 
 
 @dataclass(frozen=True)
@@ -111,3 +112,8 @@ class PageTranslationResult:
     glossary_updates: tuple[GlossaryEntry, ...] = ()
     model_used: str = ""
     warnings: tuple[str, ...] = field(default_factory=tuple)
+    pipeline_version: int = 1
+    model_tier: str = "live"
+    source_language: str = "auto"
+    reading_direction: str = "rtl"
+    status: str = "complete"

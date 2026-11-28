@@ -36,6 +36,7 @@ from nelmantrans.presentation.app.intents import (
     FilterDetailLanguageIntent,
     NavigateScreenIntent,
     OpenRemoteChapterIntent,
+    SetSeriesReadingDirectionIntent,
     ToggleBookmarkIntent,
 )
 from nelmantrans.presentation.app.state import AppScreen, AppState
@@ -144,6 +145,13 @@ class MangaDetailInterface(ScrollArea):
         self.lang_filter_combo.addItem("Raw Trung (zh)", userData="zh")
         self.lang_filter_combo.addItem("Raw Hàn (ko)", userData="ko")
         lang_row.addWidget(self.lang_filter_combo)
+        lang_row.addSpacing(14)
+        lang_row.addWidget(StrongBodyLabel("Chiều đọc:", chapters_tab))
+        self.dir_combo = ComboBox(chapters_tab)
+        self.dir_combo.addItem("Theo bộ truyện", userData="")
+        self.dir_combo.addItem("RTL (Phải → Trái)", userData="rtl")
+        self.dir_combo.addItem("LTR (Trái → Phải)", userData="ltr")
+        lang_row.addWidget(self.dir_combo)
         lang_row.addStretch(1)
         ch_layout.addLayout(lang_row)
 
@@ -200,9 +208,18 @@ class MangaDetailInterface(ScrollArea):
 
         self._cover_loader.cover_loaded.connect(self._on_cover_loaded)
         self.lang_filter_combo.currentIndexChanged.connect(self._on_lang_filter_changed)
+        self.dir_combo.currentIndexChanged.connect(self._on_dir_changed)
         self.bookmark_btn.clicked.connect(self._on_bookmark_clicked)
         self.read_cta_btn.clicked.connect(self._on_read_cta_clicked)
         self.gl_add_btn.clicked.connect(self._on_add_glossary_clicked)
+
+    def _on_dir_changed(self, _idx: int) -> None:
+        if not self._current_series_id:
+            return
+        direction = str(self.dir_combo.currentData() or "")
+        self._store.dispatch(
+            SetSeriesReadingDirectionIntent(self._current_series_id, direction)
+        )
 
     def _on_cover_loaded(self, url: str, pixmap: QPixmap) -> None:
         if url == self._cover_url:
@@ -230,16 +247,26 @@ class MangaDetailInterface(ScrollArea):
         if detail is None:
             return
         readable = [c for c in detail.chapters if c.is_readable]
-        if not readable:
-            return
         if detail.progress is not None:
             for ch in readable:
                 if ch.chapter_id == detail.progress.chapter_id:
                     self._store.dispatch(
-                        OpenRemoteChapterIntent(ch, initial_index=detail.progress.page_index)
+                        OpenRemoteChapterIntent(
+                            ch,
+                            initial_index=detail.progress.page_index,
+                            series=detail.series,
+                        )
                     )
                     return
-        self._store.dispatch(OpenRemoteChapterIntent(readable[0], initial_index=0))
+            if self._store.state.detail_language_filter:
+                # Progress chapter hidden by language filter: clear filter so user sees it clearly.
+                self._store.dispatch(FilterDetailLanguageIntent(""))
+                return
+        if not readable:
+            return
+        self._store.dispatch(
+            OpenRemoteChapterIntent(readable[0], initial_index=0, series=detail.series)
+        )
 
     def _on_add_glossary_clicked(self) -> None:
         if not self._current_series_id:
@@ -252,7 +279,9 @@ class MangaDetailInterface(ScrollArea):
         self.gl_vi.clear()
         entries = self._on_add_glossary(
             self._current_series_id,
-            GlossaryEntry(src=src, vi=vi, category=GlossaryCategory.TERM),
+            GlossaryEntry(
+                src=src, vi=vi, category=GlossaryCategory.TERM, origin="user"
+            ),
         )
         self._populate_glossary_table(entries)
 
@@ -302,10 +331,22 @@ class MangaDetailInterface(ScrollArea):
                 if cached is not None:
                     self._set_cover_pixmap(cached)
 
-        self._populate_glossary_table(self._get_glossary(series.series_id))
-        self._render_chapters(detail.chapters)
+        lang_idx = self.lang_filter_combo.findData(state.detail_language_filter)
+        if lang_idx >= 0 and self.lang_filter_combo.currentIndex() != lang_idx:
+            self.lang_filter_combo.blockSignals(True)
+            self.lang_filter_combo.setCurrentIndex(lang_idx)
+            self.lang_filter_combo.blockSignals(False)
 
-    def _render_chapters(self, chapters: tuple[ChapterInfo, ...]) -> None:
+        dir_idx = self.dir_combo.findData(state.series_direction_override)
+        if dir_idx >= 0 and self.dir_combo.currentIndex() != dir_idx:
+            self.dir_combo.blockSignals(True)
+            self.dir_combo.setCurrentIndex(dir_idx)
+            self.dir_combo.blockSignals(False)
+
+        self._populate_glossary_table(self._get_glossary(series.series_id))
+        self._render_chapters(detail.chapters, series=series)
+
+    def _render_chapters(self, chapters: tuple[ChapterInfo, ...], *, series=None) -> None:
         sig = tuple((c.chapter_id, c.is_readable) for c in chapters)
         if sig == self._last_chapter_sig:
             return
@@ -335,8 +376,8 @@ class MangaDetailInterface(ScrollArea):
             btn.setEnabled(ch.is_readable)
             if ch.is_readable:
                 btn.clicked.connect(
-                    lambda _checked=False, chapter=ch: self._store.dispatch(
-                        OpenRemoteChapterIntent(chapter)
+                    lambda _checked=False, chapter=ch, ser=series: self._store.dispatch(
+                        OpenRemoteChapterIntent(chapter, series=ser)
                     )
                 )
             self._chapter_buttons.append(btn)

@@ -21,6 +21,8 @@ from nelmantrans.presentation.app.effects import (
     LoadLibraryAndHistoryEffect,
     RunSearchEffect,
     SaveReadingProgressEffect,
+    SaveSeriesDirectionEffect,
+    SaveSettingsEffect,
     ShowInfoBannerEffect,
     ToggleBookmarkEffect,
 )
@@ -36,9 +38,13 @@ from nelmantrans.presentation.app.intents import (
     RemoteChapterLoadedIntent,
 )
 from nelmantrans.presentation.app.reducer import reduce_app
-from nelmantrans.presentation.app.state import AppState
+from nelmantrans.presentation.app.state import AppSettings, AppState
 from nelmantrans.presentation.mvi import Store
-from nelmantrans.presentation.reader.intents import LoadChapterIntent, SwitchModeIntent
+from nelmantrans.presentation.reader.intents import (
+    LoadChapterIntent,
+    SetPreferHighQualityIntent,
+    SwitchModeIntent,
+)
 from nelmantrans.presentation.reader.state import ReaderMode
 from nelmantrans.presentation.reader.store import ReaderStore
 
@@ -57,6 +63,9 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         reader_store: ReaderStore,
         ui_invoker: Callable[[Callable[[], None]], None] | None = None,
         initial_state: AppState | None = None,
+        settings_saver: Callable[[AppSettings], None] | None = None,
+        direction_getter: Callable[[str], str | None] | None = None,
+        direction_saver: Callable[[str, str], None] | None = None,
     ) -> None:
         super().__init__(
             initial_state=initial_state or AppState(),
@@ -69,7 +78,11 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         self._glossary_uc = glossary_use_case
         self._reader_store = reader_store
         self._ui_invoker = ui_invoker or (lambda fn: fn())
+        self._settings_saver = settings_saver
+        self._direction_getter = direction_getter
+        self._direction_saver = direction_saver
         self._executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="app_io")
+        self._closed = False
         self.register_effect_handler(self._handle_effect)
 
     def get_glossary(self, series_id: str) -> tuple[GlossaryEntry, ...]:
@@ -83,63 +96,123 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         return self._glossary_uc.upsert_entries(series_id, (entry,))
 
     def _run_on_ui(self, fn: Callable[[], None]) -> None:
+        if self._closed:
+            return
         self._ui_invoker(fn)
 
     def _handle_effect(self, effect: AppEffect) -> None:
+        if self._closed:
+            return
+
         if isinstance(effect, RunSearchEffect):
             def _work_search() -> None:
+                if self._closed or effect.request_id != self.state.search_request_id:
+                    return
                 try:
                     items = self._search_uc.execute(effect.query)
                 except Exception as exc:
                     msg = str(exc)
-                    self._run_on_ui(lambda m=msg: self.dispatch(ExploreFailedIntent(m)))
+                    self._run_on_ui(
+                        lambda m=msg: self.dispatch(
+                            ExploreFailedIntent(m, request_id=effect.request_id)
+                        )
+                    )
                     return
-                self._run_on_ui(lambda res=items: self.dispatch(ExploreLoadedIntent(res)))
+                self._run_on_ui(
+                    lambda res=items: self.dispatch(
+                        ExploreLoadedIntent(res, request_id=effect.request_id)
+                    )
+                )
 
             self._executor.submit(_work_search)
             return
 
         if isinstance(effect, FetchDetailEffect):
             def _work_detail() -> None:
+                if self._closed or effect.request_id != self.state.detail_request_id:
+                    return
                 try:
                     detail = self._detail_uc.execute(
                         effect.series_id,
                         languages=effect.languages,
                     )
+                    dir_override = (
+                        self._direction_getter(effect.series_id) or ""
+                        if self._direction_getter is not None
+                        else ""
+                    )
                 except Exception as exc:
                     msg = str(exc)
-                    self._run_on_ui(lambda m=msg: self.dispatch(DetailFailedIntent(m)))
+                    self._run_on_ui(
+                        lambda m=msg: self.dispatch(
+                            DetailFailedIntent(m, request_id=effect.request_id)
+                        )
+                    )
                     return
-                self._run_on_ui(lambda d=detail: self.dispatch(DetailLoadedIntent(d)))
+                self._run_on_ui(
+                    lambda d=detail, do=dir_override: self.dispatch(
+                        DetailLoadedIntent(
+                            d, request_id=effect.request_id, direction_override=do
+                        )
+                    )
+                )
 
             self._executor.submit(_work_detail)
             return
 
         if isinstance(effect, ToggleBookmarkEffect):
-            bookmarked = self._library_uc.toggle_bookmark(effect.series)
-            self.dispatch(BookmarkUpdatedIntent(effect.series.series_id, bookmarked))
+            def _work_bookmark() -> None:
+                if self._closed:
+                    return
+                bookmarked = self._library_uc.toggle_bookmark(effect.series)
+                self._run_on_ui(
+                    lambda bm=bookmarked: self.dispatch(
+                        BookmarkUpdatedIntent(effect.series.series_id, bm)
+                    )
+                )
+
+            self._executor.submit(_work_bookmark)
             return
 
         if isinstance(effect, LoadLibraryAndHistoryEffect):
-            bookmarks = self._library_uc.list_bookmarks()
-            history = self._library_uc.list_history()
-            self.dispatch(LibraryLoadedIntent(bookmarks=bookmarks, history=history))
+            def _work_library() -> None:
+                if self._closed:
+                    return
+                bookmarks = self._library_uc.list_bookmarks()
+                history = self._library_uc.list_history()
+                self._run_on_ui(
+                    lambda b=bookmarks, h=history: self.dispatch(
+                        LibraryLoadedIntent(bookmarks=b, history=h)
+                    )
+                )
+
+            self._executor.submit(_work_library)
             return
 
         if isinstance(effect, DownloadChapterEffect):
             def _work_download() -> None:
+                if self._closed or effect.request_id != self.state.chapter_request_id:
+                    return
                 try:
                     loaded = self._load_chapter_uc.execute(effect.chapter)
                 except Exception as exc:
                     msg = str(exc)
-                    self._run_on_ui(lambda m=msg: self.dispatch(RemoteChapterFailedIntent(m)))
+                    self._run_on_ui(
+                        lambda m=msg: self.dispatch(
+                            RemoteChapterFailedIntent(m, request_id=effect.request_id)
+                        )
+                    )
                     return
+                page_errors = tuple(sorted(getattr(loaded, "page_errors", {}).items()))
                 self._run_on_ui(
-                    lambda res=loaded: self.dispatch(
+                    lambda res=loaded, pe=page_errors: self.dispatch(
                         RemoteChapterLoadedIntent(
                             chapter=res.chapter,
                             page_images=res.page_images,
                             initial_index=effect.initial_index,
+                            series=effect.series,
+                            request_id=effect.request_id,
+                            page_errors=pe,
                         )
                     )
                 )
@@ -148,17 +221,46 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
             return
 
         if isinstance(effect, SaveReadingProgressEffect):
-            self._library_uc.save_progress(effect.progress)
+            def _work_progress() -> None:
+                if self._closed:
+                    return
+                self._library_uc.save_progress(effect.progress)
+
+            self._executor.submit(_work_progress)
+            return
+
+        if isinstance(effect, SaveSettingsEffect):
+            settings_obj = effect.settings
+            if isinstance(settings_obj, AppSettings):
+                self._reader_store.dispatch(
+                    SetPreferHighQualityIntent(settings_obj.prefer_high_quality)
+                )
+                if self._settings_saver is not None:
+                    def _work_settings(s: AppSettings = settings_obj) -> None:
+                        if not self._closed:
+                            assert self._settings_saver is not None
+                            self._settings_saver(s)
+
+                    self._executor.submit(_work_settings)
+            return
+
+        if isinstance(effect, SaveSeriesDirectionEffect):
+            if self._direction_saver is not None:
+                def _work_dir() -> None:
+                    if not self._closed:
+                        assert self._direction_saver is not None
+                        self._direction_saver(effect.series_id, effect.direction)
+
+                self._executor.submit(_work_dir)
             return
 
         if isinstance(effect, DispatchLoadChapterToReaderEffect):
             series = effect.series
             series_id = series.series_id if series else effect.chapter.series_id
             series_title = series.title if series else "MangaDex"
-            direction = (
-                series.default_reading_direction.value if series else "rtl"
-            )
+            direction = effect.reading_direction
             glossary = self._glossary_uc.get_glossary(series_id)
+            src_lang = effect.chapter.language.strip() or effect.fallback_source_language or "auto"
             self._reader_store.dispatch(
                 LoadChapterIntent(
                     series_id=series_id,
@@ -167,9 +269,11 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     chapter_label=effect.chapter.display_label,
                     page_images=effect.page_images,
                     initial_index=effect.initial_index,
-                    source_language=effect.chapter.language or "auto",
+                    source_language=src_lang,
                     reading_direction=direction,
                     glossary=glossary,
+                    prefer_high_quality=effect.prefer_high_quality,
+                    page_errors=effect.page_errors,
                 )
             )
             try:
@@ -182,5 +286,8 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         if isinstance(effect, ShowInfoBannerEffect):
             return
 
-    def shutdown(self) -> None:
-        self._executor.shutdown(wait=False)
+    def shutdown(self, *, wait: bool = True) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._executor.shutdown(wait=wait, cancel_futures=True)

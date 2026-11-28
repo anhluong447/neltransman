@@ -172,6 +172,7 @@ def parse_translation_payload(
     elif raw_glossary is not None:
         warnings.append("Ignoring non-list 'glossary_updates' field")
 
+    status = "partial" if missing_ids or (expected_box_ids and not ordered_boxes) else "complete"
     return PageTranslationResult(
         page_hash=page_hash,
         boxes=ordered_boxes,
@@ -179,4 +180,5 @@ def parse_translation_payload(
         glossary_updates=tuple(glossary_updates),
         model_used=model_used,
         warnings=tuple(warnings),
+        status=status,
     )

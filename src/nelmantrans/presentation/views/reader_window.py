@@ -59,8 +59,14 @@ class QtUiInvoker(QObject):
 class FadePageCanvas(QWidget):
     """Displays an original manga page immediately and fades in its translated overlay."""
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        image_resolver: Callable[[str, bool], bytes | None] | None = None,
+    ) -> None:
         super().__init__(parent)
+        self._image_resolver = image_resolver
         self._orig_hash = ""
         self._orig_pixmap = QPixmap()
         self._trans_pixmap = QPixmap()
@@ -94,16 +100,28 @@ class FadePageCanvas(QWidget):
         if page_changed:
             self._orig_hash = page.page_hash
             self._orig_pixmap = QPixmap()
-            self._orig_pixmap.loadFromData(page.original_bytes)
+            raw_orig = (
+                self._image_resolver(page.page_hash, False)
+                if self._image_resolver is not None
+                else None
+            )
+            if raw_orig:
+                self._orig_pixmap.loadFromData(raw_orig)
             self._trans_pixmap = QPixmap()
             self._has_translation = False
 
         had_translation = self._has_translation
-        if page.translated_bytes and page.status == PageStatus.READY:
-            new_trans = QPixmap()
-            if new_trans.loadFromData(page.translated_bytes):
-                self._trans_pixmap = new_trans
-                self._has_translation = True
+        if page.has_translated and page.status == PageStatus.READY:
+            raw_trans = (
+                self._image_resolver(page.page_hash, True)
+                if self._image_resolver is not None
+                else None
+            )
+            if raw_trans:
+                new_trans = QPixmap()
+                if new_trans.loadFromData(raw_trans):
+                    self._trans_pixmap = new_trans
+                    self._has_translation = True
         elif page.status != PageStatus.READY:
             self._has_translation = False
 
@@ -161,7 +179,7 @@ class ReaderWindow(QMainWindow):
         super().__init__(parent)
         self._store = store
         self._last_box_signature: tuple[object, ...] = ()
-        self._last_glossary_len = -1
+        self._last_glossary: tuple[GlossaryEntry, ...] = ()
 
         self.setWindowTitle("NelManTrans Reader")
         self.resize(1280, 860)
@@ -299,7 +317,9 @@ class ReaderWindow(QMainWindow):
         self.gloss_vi_input.clear()
         self._store.dispatch(
             UpsertGlossaryIntent(
-                GlossaryEntry(src=src, vi=vi, category=GlossaryCategory.TERM)
+                GlossaryEntry(
+                    src=src, vi=vi, category=GlossaryCategory.TERM, origin="user"
+                )
             )
         )
 
@@ -309,7 +329,10 @@ class ReaderWindow(QMainWindow):
 
     def _ensure_canvas_count(self, count: int, *, vertical: bool) -> None:
         while len(self._canvases) < count:
-            canvas = FadePageCanvas(self._page_row_widget)
+            canvas = FadePageCanvas(
+                self._page_row_widget,
+                image_resolver=lambda h, tr: self._store.get_page_bytes(h, translated=tr),
+            )
             self._canvases.append(canvas)
         while len(self._canvases) > count:
             c = self._canvases.pop()
@@ -361,8 +384,12 @@ class ReaderWindow(QMainWindow):
             for canvas, page in zip(self._canvases, visible, strict=True):
                 canvas.set_page(page, peek_original=state.peek_original)
         elif state.mode == ReaderMode.DOUBLE:
-            # Manga right-to-left spread order: page N+1 on the left, page N on the right
-            ordered = tuple(reversed(visible))
+            # Manga RTL puts [N+1, N]; LTR puts [N, N+1]
+            ordered = (
+                tuple(reversed(visible))
+                if state.reading_direction.strip().lower() == "rtl"
+                else visible
+            )
             self._ensure_canvas_count(len(ordered), vertical=False)
             for canvas, page in zip(self._canvases, ordered, strict=True):
                 canvas.set_page(page, peek_original=state.peek_original)
@@ -411,11 +438,11 @@ class ReaderWindow(QMainWindow):
             self.boxes_layout.addWidget(row_w)
 
     def _render_glossary(self, state: ReaderState) -> None:
-        if len(state.glossary) == self._last_glossary_len and self.glossary_table.rowCount() == len(
+        if state.glossary == self._last_glossary and self.glossary_table.rowCount() == len(
             state.glossary
         ):
             return
-        self._last_glossary_len = len(state.glossary)
+        self._last_glossary = state.glossary
         self.glossary_table.setRowCount(len(state.glossary))
         for row, entry in enumerate(state.glossary):
             self.glossary_table.setItem(row, 0, QTableWidgetItem(entry.src))

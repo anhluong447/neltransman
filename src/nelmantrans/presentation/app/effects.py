@@ -15,12 +15,14 @@ from nelmantrans.domain.catalog_models import (
 @dataclass(frozen=True)
 class RunSearchEffect:
     query: CatalogQuery
+    request_id: int = 0
 
 
 @dataclass(frozen=True)
 class FetchDetailEffect:
     series_id: str
     languages: tuple[str, ...] = ()
+    request_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -37,6 +39,8 @@ class LoadLibraryAndHistoryEffect:
 class DownloadChapterEffect:
     chapter: ChapterInfo
     initial_index: int = 0
+    series: MangaSeries | None = None
+    request_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -50,6 +54,21 @@ class DispatchLoadChapterToReaderEffect:
     chapter: ChapterInfo
     page_images: tuple[bytes, ...]
     initial_index: int = 0
+    reading_direction: str = "rtl"
+    prefer_high_quality: bool = False
+    fallback_source_language: str = "auto"
+    page_errors: tuple[tuple[int, str], ...] = ()
+
+
+@dataclass(frozen=True)
+class SaveSettingsEffect:
+    settings: object
+
+
+@dataclass(frozen=True)
+class SaveSeriesDirectionEffect:
+    series_id: str
+    direction: str
 
 
 @dataclass(frozen=True)
@@ -67,5 +86,7 @@ type AppEffect = (
     | DownloadChapterEffect
     | SaveReadingProgressEffect
     | DispatchLoadChapterToReaderEffect
+    | SaveSettingsEffect
+    | SaveSeriesDirectionEffect
     | ShowInfoBannerEffect
 )

@@ -142,3 +142,53 @@ def test_background_prefetch_failure_is_silent_while_current_page_failure_toasts
         ),
     )
     assert len(s4.glossary) == 1
+
+
+def _find_large_bytes(obj: object, limit: int = 65536) -> list[int]:
+    sizes: list[int] = []
+    if isinstance(obj, bytes):
+        if len(obj) > limit:
+            sizes.append(len(obj))
+    elif isinstance(obj, (tuple, list, set)):
+        for x in obj:
+            sizes.extend(_find_large_bytes(x, limit))
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            sizes.extend(_find_large_bytes(v, limit))
+    elif hasattr(obj, "__dataclass_fields__"):
+        for k in obj.__dataclass_fields__:
+            sizes.extend(_find_large_bytes(getattr(obj, k), limit))
+    return sizes
+
+
+def test_reader_state_keeps_no_large_bytes_and_ignores_stale_chapter_events() -> None:
+    from nelmantrans.presentation.reader.image_store import PageImageStore
+
+    img_store = PageImageStore(max_bytes=120_000)
+    big = b"A" * 80_000
+    big2 = b"B" * 80_000
+    img_store.put_original("h1", big)
+    img_store.put_original("h2", big2)
+    # h1 evicted due to 120KB byte cap
+    assert img_store.get_original("h1") is None
+    assert img_store.get_original("h2") == big2
+
+    s0, _ = reduce_reader(
+        ReaderState(),
+        LoadChapterIntent("s1", "Manga", "cA", "Ch.1", (big,)),
+    )
+    assert _find_large_bytes(s0) == []
+
+    # Switch to chapter B, then receive stale completion/failure from chapter A
+    s1, _ = reduce_reader(
+        s0,
+        LoadChapterIntent("s1", "Manga", "cB", "Ch.2", (big,)),
+    )
+    assert s1.chapter_id == "cB"
+    s2, fx_err = reduce_reader(
+        s1,
+        PageTranslationFailedIntent(0, "old error", chapter_id="cA", generation=1),
+    )
+    assert s2 == s1
+    assert fx_err == ()
+    assert s2.pages[0].status == PageStatus.TRANSLATING

@@ -5,7 +5,7 @@ from __future__ import annotations
 from io import BytesIO
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from nelmantrans.domain.models import BoundingBox, DetectedBox
 
@@ -74,7 +74,8 @@ def annotate_som(
 ) -> bytes:
     """Draw numbered Set-of-Mark bounding boxes on a manga page image."""
     with Image.open(BytesIO(image_bytes)) as raw_im:
-        annotated = raw_im.convert("RGB")
+        oriented = ImageOps.exif_transpose(raw_im) or raw_im
+        annotated = oriented.convert("RGB")
 
     if not boxes:
         out = BytesIO()

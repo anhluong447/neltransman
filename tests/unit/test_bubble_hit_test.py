@@ -28,3 +28,9 @@ def test_find_box_at_point_returns_matching_detected_box() -> None:
     assert find_box_at_point(boxes, 250, 100) == boxes[0]
     assert find_box_at_point(boxes, 80, 130) == boxes[1]
     assert find_box_at_point(boxes, 10, 10) is None
+
+
+def test_find_box_at_point_prefers_smallest_overlapping_box() -> None:
+    large = DetectedBox(id=1, bbox=BoundingBox(0, 0, 300, 300))
+    small_inner = DetectedBox(id=2, bbox=BoundingBox(100, 100, 60, 40))
+    assert find_box_at_point((large, small_inner), 120, 120) == small_inner

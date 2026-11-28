@@ -178,12 +178,13 @@ def test_reader_window_mvi_renders_peek_sidebar_and_modes(qtbot, tmp_path: Path)
         assert store.state.mode == ReaderMode.LONG_STRIP
         assert len(window._canvases) == 2
 
-        # Add glossary entry through sidebar form
+        # Add glossary entry through sidebar form (runs off UI thread)
         window.gloss_src_input.setText("麻美")
         window.gloss_vi_input.setText("Asami")
         window.gloss_add_btn.click()
-        assert len(store.state.glossary) == 1
+        qtbot.waitUntil(lambda: len(store.state.glossary) == 1, timeout=2000)
         assert window.glossary_table.rowCount() == 1
     finally:
         window.close()
+        store.shutdown(wait=True)
         scheduler.shutdown(wait=True)

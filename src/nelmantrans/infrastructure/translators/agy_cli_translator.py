@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import shutil
 import subprocess
@@ -13,16 +14,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from nelmantrans.domain.glossary import select_relevant_glossary
 from nelmantrans.domain.models import (
     DetectedBox,
     PageTranslationResult,
     TranslationContext,
 )
 from nelmantrans.domain.validation import parse_translation_payload
+from nelmantrans.resources import get_translation_schema_path
 
-_DEFAULT_SCHEMA_PATH = (
-    Path(__file__).resolve().parents[4] / "schemas" / "manga_page_translation.schema.json"
-)
+_DEFAULT_SCHEMA_PATH = get_translation_schema_path()
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,7 @@ class _StreamWorker:
             "--add-dir",
             str(allowed_dir),
         ]
+        child_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
         self._proc = subprocess.Popen(
             cmd,
             cwd=str(allowed_dir),
@@ -107,6 +109,7 @@ class _StreamWorker:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            env=child_env,
         )
         self._stdout_thread = threading.Thread(target=self._pump_stdout, daemon=True)
         self._stderr_thread = threading.Thread(target=self._pump_stderr, daemon=True)
@@ -229,9 +232,14 @@ def build_manga_translation_prompt(
 ) -> str:
     """Build a concise, context-rich prompt for Set-of-Mark manga translation."""
     box_ids = [b.id for b in boxes]
+    selected_glossary = select_relevant_glossary(
+        context.glossary,
+        hints=(context.chapter_summary, *context.recent_lines),
+        limit=40,
+    )
     glossary_items = [
         {"src": g.src, "vi": g.vi, "category": g.category.value, "note": g.note}
-        for g in context.glossary[:40]
+        for g in selected_glossary
     ]
     glossary_json = json.dumps(glossary_items, ensure_ascii=False)
     summary_text = context.chapter_summary.strip() or "(Chưa có tóm tắt chương)"
@@ -284,6 +292,12 @@ class AgyCliTranslator:
             else Path(self._config.work_dir)
         )
         self._work_dir.mkdir(parents=True, exist_ok=True)
+        for stale in self._work_dir.glob("som_*"):
+            try:
+                if stale.is_file():
+                    stale.unlink(missing_ok=True)
+            except OSError:
+                pass
         self._workers: dict[tuple[str, str], _StreamWorker] = {}
         self._lock = threading.Lock()
         self.last_metrics: TurnMetrics | None = None

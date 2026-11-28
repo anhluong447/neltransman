@@ -20,7 +20,9 @@ from nelmantrans.domain.ports import (
     TextDetectorPort,
     TranslationCachePort,
 )
-from nelmantrans.domain.reading_order import sort_boxes_manga_order
+from nelmantrans.domain.reading_order import resolve_reading_order
+
+PIPELINE_VERSION = 2
 
 
 class TranslatePageUseCase:
@@ -63,11 +65,24 @@ class TranslatePageUseCase:
         high_quality: bool = False,
     ) -> TranslatedPageArtifact:
         page_hash = page.resolved_hash()
+        desired_tier = "hq" if high_quality else "live"
 
-        if not force_retranslate and not high_quality:
+        if not force_retranslate:
             cached_tr = self._translation_cache.get_translation(page_hash)
-            if cached_tr is not None:
-                det = self._get_or_detect(page_hash, page.image_bytes)
+            cache_valid = (
+                cached_tr is not None
+                and cached_tr.status == "complete"
+                and cached_tr.pipeline_version == PIPELINE_VERSION
+                and cached_tr.reading_direction == page.reading_direction
+                and cached_tr.source_language == page.source_language
+                and (not high_quality or cached_tr.model_tier == "hq")
+            )
+            if cache_valid and cached_tr is not None:
+                raw_det = self._get_or_detect(page_hash, page.image_bytes)
+                det = replace(
+                    raw_det,
+                    boxes=resolve_reading_order(raw_det.boxes, page.reading_direction),
+                )
                 if not det.boxes or not cached_tr.boxes:
                     rendered = page.image_bytes
                 else:
@@ -85,9 +100,11 @@ class TranslatePageUseCase:
                     from_cache=True,
                 )
 
-        det = self._get_or_detect(page_hash, page.image_bytes)
-        if page.reading_direction == "ltr" and det.boxes:
-            det = replace(det, boxes=sort_boxes_manga_order(det.boxes, rtl=False))
+        raw_det = self._get_or_detect(page_hash, page.image_bytes)
+        det = replace(
+            raw_det,
+            boxes=resolve_reading_order(raw_det.boxes, page.reading_direction),
+        )
         if not det.boxes:
             empty_tr = PageTranslationResult(
                 page_hash=page_hash,
@@ -95,6 +112,11 @@ class TranslatePageUseCase:
                 summary=self._glossary_repo.get_chapter_summary(page.chapter_id),
                 glossary_updates=(),
                 model_used="none",
+                pipeline_version=PIPELINE_VERSION,
+                model_tier=desired_tier,
+                source_language=page.source_language,
+                reading_direction=page.reading_direction,
+                status="complete",
             )
             self._translation_cache.save_translation(empty_tr)
             return TranslatedPageArtifact(
@@ -122,7 +144,7 @@ class TranslatePageUseCase:
 
         som_path = self._som_annotator.annotate_to_file(page.image_bytes, det.boxes, page_hash)
         try:
-            translation = self._translator.translate_page(
+            raw_translation = self._translator.translate_page(
                 som_path,
                 det.boxes,
                 context,
@@ -136,14 +158,32 @@ class TranslatePageUseCase:
                 pass
 
         # Total failure fallback: do NOT poison cache, return original image with warnings.
-        if not translation.boxes and translation.warnings:
+        if not raw_translation.boxes and raw_translation.warnings:
             return TranslatedPageArtifact(
                 page_hash=page_hash,
                 rendered_image_bytes=page.image_bytes,
                 detection=det,
-                translation=translation,
+                translation=raw_translation,
                 from_cache=False,
             )
+
+        is_partial = (
+            raw_translation.status == "partial"
+            or len(raw_translation.boxes) < len(det.boxes)
+            or any("Missing translations" in w for w in raw_translation.warnings)
+        )
+        llm_glossary = tuple(
+            replace(entry, origin="llm") for entry in raw_translation.glossary_updates[:12]
+        )
+        translation = replace(
+            raw_translation,
+            glossary_updates=llm_glossary,
+            pipeline_version=PIPELINE_VERSION,
+            model_tier=desired_tier,
+            source_language=page.source_language,
+            reading_direction=page.reading_direction,
+            status="partial" if is_partial else "complete",
+        )
 
         self._translation_cache.save_translation(translation)
         if translation.glossary_updates:
@@ -203,6 +243,7 @@ class EditBoxTranslationUseCase:
         original_image_bytes: bytes,
         box_id: int,
         new_vi_text: str,
+        reading_direction: str | None = None,
     ) -> TranslatedPageArtifact:
         existing = self._translation_cache.get_translation(page_hash)
         if existing is None:
@@ -215,11 +256,14 @@ class EditBoxTranslationUseCase:
         updated_tr = replace(existing, boxes=updated_boxes)
         self._translation_cache.save_translation(updated_tr)
 
-        det = self._detection_cache.get_detection(page_hash) if self._detection_cache else None
-        if det is None:
-            det = self._detector.detect(original_image_bytes)
+        raw_det = self._detection_cache.get_detection(page_hash) if self._detection_cache else None
+        if raw_det is None:
+            raw_det = self._detector.detect(original_image_bytes)
             if self._detection_cache is not None:
-                self._detection_cache.save_detection(page_hash, det)
+                self._detection_cache.save_detection(page_hash, raw_det)
+
+        direction = reading_direction or existing.reading_direction or "rtl"
+        det = replace(raw_det, boxes=resolve_reading_order(raw_det.boxes, direction))
 
         rendered = self._renderer.render_page(
             original_image_bytes,

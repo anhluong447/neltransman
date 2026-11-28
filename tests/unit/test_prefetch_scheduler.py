@@ -146,3 +146,53 @@ def test_high_priority_preempts_queued_prefetch_and_chapter_switch_cancels(tmp_p
     finally:
         gate.set()
         scheduler.shutdown(wait=True)
+
+
+def test_scheduler_inflight_dedup_and_safe_shutdown_states(tmp_path: Path) -> None:
+    gate = threading.Event()
+    calls = 0
+
+    class _CountingUseCase(TranslatePageUseCase):
+        def execute(self, page: PageInput, **kwargs):
+            nonlocal calls
+            calls += 1
+            gate.wait(timeout=1.5)
+            return super().execute(page, **kwargs)
+
+    repo = _SimpleRepo()
+    uc = _CountingUseCase(
+        detector=_SimpleDetector(),
+        som_annotator=_SimpleSom(tmp_path),
+        translator=_SimpleTranslator(),
+        renderer=_SimpleRenderer(),
+        translation_cache=repo,
+        glossary_repo=repo,
+    )
+    sched = PrefetchScheduler(uc)
+    try:
+        p0 = PageInput("s1", "M", "c1", "1", 0, b"dup-page")
+        f1 = sched.submit(p0, priority=JobPriority.HIGH)
+        time.sleep(0.05)  # Now p0 is actively in-flight
+        f2 = sched.submit(p0, priority=JobPriority.HIGH)
+        assert f2 is f1
+
+        # Enqueue another job so shutdown sees BOTH running + queued task in PriorityQueue
+        f3 = sched.submit(
+            PageInput("s1", "M", "c1", "1", 1, b"queued-page"),
+            priority=JobPriority.PREFETCH,
+        )
+        gate.set()
+        sched.shutdown(wait=True)
+        sched.shutdown(wait=True)  # Idempotent second shutdown must not crash
+
+        assert f1.done()
+        assert f3.done() or f3.cancelled()
+        assert calls == 1
+    finally:
+        gate.set()
+        sched.shutdown(wait=True)
+
+    # Empty scheduler clean shutdown
+    empty_sched = PrefetchScheduler(uc)
+    empty_sched.shutdown(wait=True)
+    empty_sched.shutdown(wait=True)
