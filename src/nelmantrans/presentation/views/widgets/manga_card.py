@@ -15,7 +15,7 @@ from nelmantrans.presentation.views.widgets.cover_loader import AsyncCoverLoader
 class MangaCoverCard(CardWidget):
     """Clickable manga card with 2:3 cover preview, title, and origin language tag."""
 
-    clicked = Signal(str)
+    series_selected = Signal(str)
 
     def __init__(
         self,
@@ -85,5 +85,8 @@ class MangaCoverCard(CardWidget):
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         super().mouseReleaseEvent(event)
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.clicked.emit(self.series_id)
+        if (
+            event.button() == Qt.MouseButton.LeftButton
+            and self.rect().contains(event.position().toPoint())
+        ):
+            self.series_selected.emit(self.series_id)
