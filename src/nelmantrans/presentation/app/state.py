@@ -26,6 +26,15 @@ class AppScreen(StrEnum):
     SETTINGS = "settings"
 
 
+class ThemeMode(StrEnum):
+    DREAM = "dream"
+    NIGHT = "night"
+
+    @classmethod
+    def from_saved(cls, raw: str | None) -> ThemeMode:
+        return cls.NIGHT if raw == cls.NIGHT else cls.DREAM
+
+
 @dataclass(frozen=True)
 class AppSettings:
     """User-configurable runtime preferences."""
@@ -33,6 +42,7 @@ class AppSettings:
     default_source_language: str = "all"
     prefer_high_quality: bool = False
     default_reader_mode: str = "single"
+    theme_mode: ThemeMode = ThemeMode.DREAM
 
 
 @dataclass(frozen=True)

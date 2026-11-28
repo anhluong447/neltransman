@@ -35,7 +35,7 @@ from nelmantrans.infrastructure.detectors import (
 from nelmantrans.infrastructure.renderers import OpenCvPillowRenderer
 from nelmantrans.infrastructure.storage import SqliteMangaRepository
 from nelmantrans.infrastructure.translators import AgyCliTranslator, AgyTranslatorConfig
-from nelmantrans.presentation.app import AppSettings, AppState, AppStore
+from nelmantrans.presentation.app import AppSettings, AppState, AppStore, ThemeMode
 from nelmantrans.presentation.reader.state import ReaderState
 from nelmantrans.presentation.reader.store import ReaderStore
 
@@ -140,6 +140,7 @@ class AppContainer:
             default_source_language=saved_raw.get("default_source_language", "all"),
             prefer_high_quality=saved_raw.get("prefer_high_quality", "0") == "1",
             default_reader_mode=saved_raw.get("default_reader_mode", "single"),
+            theme_mode=ThemeMode.from_saved(saved_raw.get("theme_mode")),
         )
 
         self.scheduler = PrefetchScheduler(
@@ -167,6 +168,7 @@ class AppContainer:
                     "default_source_language": s.default_source_language,
                     "prefer_high_quality": "1" if s.prefer_high_quality else "0",
                     "default_reader_mode": s.default_reader_mode,
+                    "theme_mode": s.theme_mode.value,
                 }
             ),
             direction_getter=self.repository.get_series_reading_direction,

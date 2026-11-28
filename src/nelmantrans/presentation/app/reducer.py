@@ -43,6 +43,7 @@ from nelmantrans.presentation.app.intents import (
     SearchMangaIntent,
     SeriesDirectionLoadedIntent,
     SetSeriesReadingDirectionIntent,
+    SetThemeModeIntent,
     SyncBridgeChapterIntent,
     ToggleBookmarkIntent,
     UpdateChapterLoadingIntent,
@@ -388,6 +389,12 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
             replace(state, selected_detail=next_detail),
             (SaveReadingProgressEffect(progress=intent.progress),),
         )
+
+    if isinstance(intent, SetThemeModeIntent):
+        if state.settings.theme_mode == intent.theme_mode:
+            return state, ()
+        settings = replace(state.settings, theme_mode=intent.theme_mode)
+        return replace(state, settings=settings), (SaveSettingsEffect(settings),)
 
     if isinstance(intent, UpdateSettingsIntent):
         return (
