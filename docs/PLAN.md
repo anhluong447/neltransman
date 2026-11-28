@@ -113,6 +113,10 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
 
 ### Tiêu chí hoàn thành
 - Detect + Set-of-Mark chạy dưới 300ms/trang trên máy local; toàn bộ test M0–M2 pass.
+- **M2 Post-Milestone Brainstorm & Audit (Đã kiểm chứng):**
+  - `ComicTextDetectorOnnx` chạy qua `DmlExecutionProvider` trên RTX 3050 Ti: cold `147.7ms`, warm `111.2ms` (nhanh gần gấp 3 ngưỡng `300ms`).
+  - Kiểm tra trực quan `m2_detected_som_preview.jpg`: phát hiện chính xác 6 khung thoại và nhãn `[1]..[6]` nằm gọn ngoài viền chữ không che nét Nhật.
+  - **Lưu ý quan trọng cho M3:** Các box thoại dọc như `[4]` (`51x92`) hay `[6]` (`17x61`) ôm sát cột chữ Nhật trong khi bong bóng trắng xung quanh rộng hơn nhiều → M3 bắt buộc phải mở rộng vùng vẽ ngang bên trong bong bóng đồng màu trước khi wrap/co giãn chữ Việt.
 
 ---
 
