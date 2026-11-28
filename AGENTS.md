@@ -49,9 +49,15 @@ Automated AST boundary enforcement lives in `tests/unit/test_architecture_bounda
   - Each milestone is identified as `M0`, `M1`, `M2`, ... (`M0` is the baseline currently on `develop`; `main` holds release-only code).
   - Starting from `M1` onward, **EVERY milestone MUST be developed on its own dedicated branch cut from `develop`** using the naming convention `m<n>-<slug>` (e.g., `m1-agy-translator`, `m2-detector-som`).
   - **NEVER** commit milestone implementation work directly to `develop` or `main`.
-  - A milestone branch may **ONLY** be merged into `develop` after every checklist item and exit criterion for that milestone in `docs/PLAN.md` is complete and all tests/lint pass stably.
+  - **Frequent Feature Commits & Pushes:** Inside a milestone branch `m<n>-<slug>`, commit and push frequently after completing each discrete feature/sub-task (`feat(...)`, `test(...)`, `fix(...)`) so progress is incremental, reviewable, and safely backed up on `origin`.
+  - A milestone branch may **ONLY** be merged into `develop` after every checklist item and exit criterion for that milestone in `docs/PLAN.md` is complete, all tests/lint pass stably, and the Post-Milestone Brainstorm Checkpoint below is completed.
+- **Post-Milestone Brainstorm & Verification Checkpoint:**
+  - After finishing each milestone `M<n>` and passing its test suite, pause to run an explicit **Brainstorm & Audit Checkpoint** before merging into `develop`:
+    1. Re-verify Clean Architecture + MVI boundaries, edge cases, and real/interactive smoke behavior.
+    2. Identify any flaws, UX friction, performance bottlenecks, or spec adjustments discovered during `M<n>`.
+    3. Update `docs/PLAN.md` (and `AGENTS.md` if needed) with findings/adjustments for `M<n+1>` before cutting the next branch.
 - **Testing & Quality Gates:**
-  - Every milestone MUST include automated tests covering new domain logic, MVI reducers/stores, adapter contracts, and integration smoke checks.
+  - Every milestone MUST include automated tests covering new domain logic, MVI reducers/stores, adapter contracts, and integration/interactive smoke checks.
   - Do not bypass, skip, or weaken `tests/unit/test_architecture_boundaries.py`.
   - Before merging any milestone branch or reporting it complete, run `.venv\Scripts\pytest.exe -v` and `.venv\Scripts\ruff.exe check src tests benchmarks` and confirm zero errors.
 

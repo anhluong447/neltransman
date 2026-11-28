@@ -6,7 +6,9 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
 
 > **Quy tắc Git theo Milestone (`M0`, `M1`, ...):**
 > - `main` chỉ giữ bản release (hiện tại chỉ có `README.md` rỗng). `develop` hiện là nền tảng **M0** đã hoàn thiện.
-> - Từ **M1** trở đi, mỗi milestone bắt buộc phải tách nhánh riêng từ `develop` (đặt tên `m<n>-<slug>`, ví dụ `m1-agy-translator`). **Chỉ được merge vào `develop`** sau khi đã làm đủ checklist, đạt mọi tiêu chí hoàn thành của milestone đó và toàn bộ `pytest` + `ruff` pass ổn định.
+> - Từ **M1** trở đi, mỗi milestone bắt buộc phải tách nhánh riêng từ `develop` (đặt tên `m<n>-<slug>`, ví dụ `m1-agy-translator`).
+> - Trong nhánh milestone, **commit và push thường xuyên ngay sau mỗi feature/sub-task hoàn chỉnh** (kèm test tương ứng).
+> - Sau khi xong code + test của mỗi `M<n>`, **bắt buộc thực hiện bước Brainstorm & Kiểm chứng hậu-Milestone** (rà soát Clean Architecture/MVI, edge cases, test tương tác/smoke thật, cập nhật lại plan cho `M<n+1>` nếu cần) rồi **mới được merge vào `develop`** và đẩy lên `origin/develop`.
 
 ---
 
