@@ -1,0 +1,412 @@
+"""Antigravity CLI (agy) persistent stream-json adapter implementing PageTranslatorPort."""
+
+from __future__ import annotations
+
+import json
+import queue
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from nelmantrans.domain.models import (
+    DetectedBox,
+    PageTranslationResult,
+    TranslationContext,
+)
+from nelmantrans.domain.validation import parse_translation_payload
+
+_DEFAULT_SCHEMA_PATH = (
+    Path(__file__).resolve().parents[4] / "schemas" / "manga_page_translation.schema.json"
+)
+
+
+@dataclass(frozen=True)
+class AgyTranslatorConfig:
+    """Configuration for the persistent agy CLI translation adapter."""
+
+    live_model: str = "gemini-3.8-flash-low"
+    live_effort: str = "low"
+    hq_model: str = "gemini-4-neon-medium"
+    hq_effort: str = "medium"
+    schema_path: Path = _DEFAULT_SCHEMA_PATH
+    work_dir: Path | None = None
+    max_turns_per_session: int = 12
+    turn_timeout_seconds: float = 90.0
+    command: tuple[str, ...] = ("agy",)
+
+
+@dataclass(frozen=True)
+class TurnMetrics:
+    """Per-turn telemetry captured from the stream-json worker."""
+
+    model: str
+    effort: str
+    wall_seconds: float
+    cli_delta_seconds: float
+    input_tokens: int
+    cached_tokens: int
+    output_tokens: int
+    thinking_tokens: int
+    turn_in_session: int
+    session_reset_triggered: bool
+
+
+def _subtract_usage(curr: dict[str, Any], prev: dict[str, Any]) -> dict[str, int]:
+    keys = ("input_tokens", "output_tokens", "thinking_tokens", "cache_read_tokens", "total_tokens")
+    return {k: int(curr.get(k, 0) or 0) - int(prev.get(k, 0) or 0) for k in keys}
+
+
+class _StreamWorker:
+    """Manages a single long-lived agy stream-json subprocess."""
+
+    def __init__(
+        self,
+        *,
+        command: tuple[str, ...],
+        model: str,
+        effort: str,
+        schema_path: Path,
+        allowed_dir: Path,
+    ) -> None:
+        self.model = model
+        self.effort = effort
+        self.turns_completed = 0
+        self._prev_usage: dict[str, Any] = {}
+        self._prev_cli_duration = 0.0
+        self._line_queue: queue.Queue[str | None] = queue.Queue()
+        self._stderr_lines: list[str] = []
+
+        cmd = [
+            *command,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--model",
+            model,
+            "--effort",
+            effort,
+            "--disable-slash-commands",
+            "--json-schema",
+            str(schema_path),
+            "--add-dir",
+            str(allowed_dir),
+        ]
+        self._proc = subprocess.Popen(
+            cmd,
+            cwd=str(allowed_dir),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
+        self._stdout_thread = threading.Thread(target=self._pump_stdout, daemon=True)
+        self._stderr_thread = threading.Thread(target=self._pump_stderr, daemon=True)
+        self._stdout_thread.start()
+        self._stderr_thread.start()
+
+    def _pump_stdout(self) -> None:
+        assert self._proc.stdout is not None
+        try:
+            for line in self._proc.stdout:
+                self._line_queue.put(line)
+        finally:
+            self._line_queue.put(None)
+
+    def _pump_stderr(self) -> None:
+        assert self._proc.stderr is not None
+        for line in self._proc.stderr:
+            if len(self._stderr_lines) < 50:
+                self._stderr_lines.append(line.rstrip())
+
+    @property
+    def is_alive(self) -> bool:
+        return self._proc.poll() is None
+
+    def send_turn(
+        self, prompt: str, *, timeout_seconds: float
+    ) -> tuple[dict[str, Any], dict[str, int], float, float]:
+        if not self.is_alive or self._proc.stdin is None:
+            raise RuntimeError("agy stream worker is not running")
+
+        payload = {"event": "user", "message": {"content": prompt}}
+        t0 = time.perf_counter()
+        try:
+            self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+            self._proc.stdin.flush()
+        except OSError as exc:
+            raise RuntimeError(f"Failed writing prompt to agy stdin: {exc}") from exc
+
+        deadline = time.monotonic() + timeout_seconds
+        result_obj: dict[str, Any] | None = None
+
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"agy turn timed out after {timeout_seconds:.1f}s")
+            try:
+                raw_line = self._line_queue.get(timeout=remaining)
+            except queue.Empty as exc:
+                raise TimeoutError(f"agy turn timed out after {timeout_seconds:.1f}s") from exc
+
+            if raw_line is None:
+                stderr_tail = "; ".join(self._stderr_lines[-5:])
+                raise RuntimeError(
+                    f"agy stream ended before emitting result (rc={self._proc.poll()}, "
+                    f"stderr={stderr_tail})"
+                )
+
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+
+            try:
+                event = json.loads(stripped)
+            except json.JSONDecodeError:
+                continue
+
+            if event.get("event") == "result":
+                result_obj = event.get("result") or {}
+                break
+
+        wall_seconds = round(time.perf_counter() - t0, 3)
+        status = result_obj.get("status")
+        if status != "SUCCESS":
+            err_msg = result_obj.get("error") or f"status={status}"
+            raise RuntimeError(f"agy turn failed: {err_msg}")
+
+        cum_usage = result_obj.get("usage") or {}
+        delta_usage = _subtract_usage(cum_usage, self._prev_usage)
+        self._prev_usage = cum_usage
+
+        cum_dur = float(result_obj.get("duration_seconds") or 0.0)
+        delta_cli = round(max(0.0, cum_dur - self._prev_cli_duration), 3)
+        self._prev_cli_duration = cum_dur
+
+        self.turns_completed += 1
+        return result_obj, delta_usage, wall_seconds, delta_cli
+
+    def close(self) -> None:
+        try:
+            if self._proc.stdin and not self._proc.stdin.closed:
+                self._proc.stdin.close()
+        except OSError:
+            pass
+
+        if self._proc.poll() is None:
+            try:
+                self._proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=2.0)
+
+
+def build_manga_translation_prompt(
+    *,
+    image_path: Path,
+    boxes: tuple[DetectedBox, ...],
+    context: TranslationContext,
+) -> str:
+    """Build a concise, context-rich prompt for Set-of-Mark manga translation."""
+    box_ids = [b.id for b in boxes]
+    glossary_items = [
+        {"src": g.src, "vi": g.vi, "category": g.category.value, "note": g.note}
+        for g in context.glossary[:40]
+    ]
+    glossary_json = json.dumps(glossary_items, ensure_ascii=False)
+    summary_text = context.chapter_summary.strip() or "(Chưa có tóm tắt chương)"
+    recent_text = (
+        "\n".join(f"- {line}" for line in context.recent_lines[-6:])
+        if context.recent_lines
+        else "(Chưa có câu thoại gần đây)"
+    )
+
+    return (
+        "Bạn là biên dịch viên manga chuyên nghiệp sang tiếng Việt tự nhiên, "
+        "xưng hô đúng vai vế và cảm xúc nhân vật.\n"
+        f"Bộ truyện: {context.series_title} | Chương: {context.chapter_label} | "
+        f"Trang: {context.page_index + 1}\n"
+        f"Hãy đọc file ảnh Set-of-Mark tại đường dẫn tuyệt đối: {image_path}\n"
+        f"Các khung chữ được đánh số theo thứ tự đọc manga: {box_ids}\n"
+        f"Tóm tắt chương hiện tại: {summary_text}\n"
+        f"Các câu gần nhất:\n{recent_text}\n"
+        f"Glossary bộ truyện: {glossary_json}\n"
+        "Yêu cầu:\n"
+        f"- Chỉ dịch đúng các box có ID {box_ids}, giữ nguyên ID.\n"
+        "- Phân loại `type`: `dialogue`, `sfx`, hoặc `narration`.\n"
+        "- Chép ngắn gọn chữ gốc vào `src` và dịch mượt mà sang tiếng Việt vào `vi`.\n"
+        "- KHÔNG bọc SFX hay thoại bằng ký tự markdown như `*...*` hay `**...**`.\n"
+        "- Cập nhật `summary` (1-2 câu) và `glossary_updates` nếu xuất hiện tên riêng/"
+        "thuật ngữ mới.\n"
+        "- Chỉ trả về JSON khớp schema, không thêm lời giải thích."
+    )
+
+
+class AgyCliTranslator:
+    """PageTranslatorPort adapter backed by persistent agy CLI stream-json workers."""
+
+    def __init__(self, config: AgyTranslatorConfig | None = None) -> None:
+        self._config = config or AgyTranslatorConfig()
+        self._owns_work_dir = self._config.work_dir is None
+        self._work_dir = (
+            Path(tempfile.mkdtemp(prefix="nelmantrans_agy_"))
+            if self._config.work_dir is None
+            else Path(self._config.work_dir)
+        )
+        self._work_dir.mkdir(parents=True, exist_ok=True)
+        self._workers: dict[tuple[str, str], _StreamWorker] = {}
+        self._lock = threading.Lock()
+        self.last_metrics: TurnMetrics | None = None
+
+    @property
+    def work_dir(self) -> Path:
+        return self._work_dir
+
+    def _stage_image_if_needed(self, image_path: Path) -> tuple[Path, Path | None]:
+        resolved = image_path.resolve()
+        work_resolved = self._work_dir.resolve()
+        if resolved.is_relative_to(work_resolved):
+            return resolved, None
+        import os
+
+        suffix = resolved.suffix or ".jpg"
+        fd, temp_name = tempfile.mkstemp(prefix="som_", suffix=suffix, dir=work_resolved)
+        os.close(fd)
+        staged = Path(temp_name)
+        shutil.copy2(resolved, staged)
+        return staged, staged
+
+    def _get_or_reset_worker(self, model: str, effort: str) -> tuple[_StreamWorker, bool]:
+        key = (model, effort)
+        worker = self._workers.get(key)
+        reset_triggered = False
+
+        if worker is not None and (
+            not worker.is_alive or worker.turns_completed >= self._config.max_turns_per_session
+        ):
+            worker.close()
+            del self._workers[key]
+            worker = None
+            reset_triggered = True
+
+        if worker is None:
+            worker = _StreamWorker(
+                command=self._config.command,
+                model=model,
+                effort=effort,
+                schema_path=self._config.schema_path,
+                allowed_dir=self._work_dir,
+            )
+            self._workers[key] = worker
+
+        return worker, reset_triggered
+
+    def _drop_worker(self, model: str, effort: str) -> None:
+        key = (model, effort)
+        worker = self._workers.pop(key, None)
+        if worker is not None:
+            worker.close()
+
+    def translate_page(
+        self,
+        annotated_image_path: str,
+        boxes: tuple[DetectedBox, ...],
+        context: TranslationContext,
+        page_hash: str,
+        *,
+        high_quality: bool = False,
+    ) -> PageTranslationResult:
+        model = self._config.hq_model if high_quality else self._config.live_model
+        effort = self._config.hq_effort if high_quality else self._config.live_effort
+
+        if not boxes:
+            return PageTranslationResult(
+                page_hash=page_hash,
+                boxes=(),
+                summary=context.chapter_summary,
+                glossary_updates=(),
+                model_used=model,
+            )
+
+        expected_ids = tuple(b.id for b in boxes)
+        staged_path, temp_copy = self._stage_image_if_needed(Path(annotated_image_path))
+        prompt = build_manga_translation_prompt(
+            image_path=staged_path,
+            boxes=boxes,
+            context=context,
+        )
+
+        try:
+            with self._lock:
+                last_exc: Exception | None = None
+                for attempt in range(2):
+                    worker, reset_triggered = self._get_or_reset_worker(model, effort)
+                    try:
+                        result_obj, delta_usage, wall_s, cli_s = worker.send_turn(
+                            prompt, timeout_seconds=self._config.turn_timeout_seconds
+                        )
+                        self.last_metrics = TurnMetrics(
+                            model=model,
+                            effort=effort,
+                            wall_seconds=wall_s,
+                            cli_delta_seconds=cli_s,
+                            input_tokens=delta_usage["input_tokens"],
+                            cached_tokens=delta_usage["cache_read_tokens"],
+                            output_tokens=delta_usage["output_tokens"],
+                            thinking_tokens=delta_usage["thinking_tokens"],
+                            turn_in_session=worker.turns_completed,
+                            session_reset_triggered=reset_triggered,
+                        )
+                        raw_payload = result_obj.get("structured_output")
+                        if raw_payload is None:
+                            raw_payload = result_obj.get("response", "")
+                        return parse_translation_payload(
+                            raw_payload,
+                            expected_box_ids=expected_ids,
+                            page_hash=page_hash,
+                            model_used=model,
+                        )
+                    except (RuntimeError, TimeoutError) as exc:
+                        last_exc = exc
+                        self._drop_worker(model, effort)
+                        if attempt == 1:
+                            break
+
+                return PageTranslationResult(
+                    page_hash=page_hash,
+                    boxes=(),
+                    summary=context.chapter_summary,
+                    glossary_updates=(),
+                    model_used=model,
+                    warnings=(f"agy translation failed after retry: {last_exc}",),
+                )
+        finally:
+            if temp_copy is not None:
+                temp_copy.unlink(missing_ok=True)
+
+    def close(self) -> None:
+        """Close all persistent agy workers and clean up staged temp workspace if owned."""
+        with self._lock:
+            for worker in list(self._workers.values()):
+                worker.close()
+            self._workers.clear()
+        if self._owns_work_dir:
+            shutil.rmtree(self._work_dir, ignore_errors=True)
+
+    def __enter__(self) -> AgyCliTranslator:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
