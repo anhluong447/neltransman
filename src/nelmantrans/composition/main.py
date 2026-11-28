@@ -1,4 +1,4 @@
-"""Desktop entry point for launching NelManTrans on a local folder of manga pages."""
+"""Desktop entry point wiring ReaderWindow and LocalBridgeServer."""
 
 from __future__ import annotations
 
@@ -9,7 +9,8 @@ from pathlib import Path
 from PySide6.QtWidgets import QApplication
 
 from nelmantrans.composition.container import AppConfig, AppContainer
-from nelmantrans.presentation.reader.intents import LoadChapterIntent
+from nelmantrans.infrastructure.bridge import LocalBridgeServer
+from nelmantrans.presentation.reader.intents import LoadChapterIntent, NavigateToPageIntent
 from nelmantrans.presentation.views import QtUiInvoker, ReaderWindow
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
@@ -28,12 +29,54 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--windowed", action="store_true", help="Start windowed instead of fullscreen"
     )
+    parser.add_argument(
+        "--no-bridge", action="store_true", help="Disable the local MangaDex HTTP bridge"
+    )
     args = parser.parse_args(argv)
 
     app = QApplication(sys.argv)
     invoker = QtUiInvoker()
-    container = AppContainer(AppConfig(), ui_invoker=invoker.invoke)
+    cfg = AppConfig()
+    container = AppContainer(cfg, ui_invoker=invoker.invoke)
     window = ReaderWindow(container.reader_store)
+
+    def _on_chapter_sync(
+        series_id: str,
+        series_title: str,
+        chapter_id: str,
+        chapter_label: str,
+        images: tuple[bytes, ...],
+        initial_index: int,
+    ) -> None:
+        invoker.invoke(
+            lambda: container.reader_store.dispatch(
+                LoadChapterIntent(
+                    series_id=series_id,
+                    series_title=series_title,
+                    chapter_id=chapter_id,
+                    chapter_label=chapter_label,
+                    page_images=images,
+                    initial_index=initial_index,
+                )
+            )
+        )
+
+    def _on_page_focus(chapter_id: str, page_index: int) -> None:
+        def _dispatch_focus() -> None:
+            if container.reader_store.state.chapter_id == chapter_id:
+                container.reader_store.dispatch(NavigateToPageIntent(page_index))
+
+        invoker.invoke(_dispatch_focus)
+
+    bridge: LocalBridgeServer | None = None
+    if not args.no_bridge:
+        bridge = LocalBridgeServer(
+            on_chapter_sync=_on_chapter_sync,
+            on_page_focus=_on_page_focus,
+            host=cfg.bridge_host,
+            port=cfg.bridge_port,
+        )
+        bridge.start()
 
     if args.dir and args.dir.is_dir():
         images = load_images_from_dir(args.dir)
@@ -56,6 +99,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return app.exec()
     finally:
+        if bridge is not None:
+            bridge.stop()
         window.close()
         container.close()
 

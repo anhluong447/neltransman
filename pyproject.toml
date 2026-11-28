@@ -15,7 +15,13 @@ dependencies = [
     "onnxruntime-directml>=1.20.0; sys_platform == 'win32'",
     "onnxruntime>=1.20.0; sys_platform != 'win32'",
     "PySide6>=6.8.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "httpx>=0.27.0",
 ]
+
+[project.scripts]
+nelmantrans = "nelmantrans.composition.main:main"
 
 [project.optional-dependencies]
 dev = [

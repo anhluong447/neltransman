@@ -226,6 +226,10 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
 
 ### Tiêu chí hoàn thành
 - Đọc live MangaDex mượt, lật trang kế tiếp gần như 0ms khi prefetch xong; toàn bộ test M0–M6 pass và `ruff` sạch 0 lỗi.
+- **M6 Post-Milestone Brainstorm & Audit (Đã kiểm chứng):**
+  - `LocalBridgeServer` chỉ bind `127.0.0.1`, kiểm tra CORS (`mangadex.org` + `localhost`), validate Pydantic (`422` cho payload lỗi), và tải song song ảnh gốc qua `httpx.AsyncClient`.
+  - Test E2E toàn pipeline (`test_full_pipeline_e2e.py`) với mock CDN + `LocalBridgeServer` + `ComicTextDetectorOnnx` + `OpenCvPillowRenderer` + `SqliteMangaRepository` + `PrefetchScheduler` + `ReaderStore` đã pass 100% (xác nhận cache hit ở lần reload tiếp theo với 0 lần gọi lại translator).
+  - Entry point `nelmantrans` (`nelmantrans --windowed` / `--dir ...` / `--no-bridge`) hoạt động ổn định trong `.venv`.
 
 ---
 
