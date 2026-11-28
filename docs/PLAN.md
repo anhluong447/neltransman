@@ -4,6 +4,10 @@ Tài liệu này mô tả lộ trình phát triển đầy đủ cho **NelManTra
 
 Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← `application` ← `infrastructure` / `presentation` ← `composition`), **MVI** ở tầng giao diện, môi trường `.venv` cô lập, và **bắt buộc có bộ test tự động** trước khi chuyển sang milestone tiếp theo.
 
+> **Quy tắc Git theo Milestone (`M0`, `M1`, ...):**
+> - `main` chỉ giữ bản release (hiện tại chỉ có `README.md` rỗng). `develop` hiện là nền tảng **M0** đã hoàn thiện.
+> - Từ **M1** trở đi, mỗi milestone bắt buộc phải tách nhánh riêng từ `develop` (đặt tên `m<n>-<slug>`, ví dụ `m1-agy-translator`). **Chỉ được merge vào `develop`** sau khi đã làm đủ checklist, đạt mọi tiêu chí hoàn thành của milestone đó và toàn bộ `pytest` + `ruff` pass ổn định.
+
 ---
 
 ## Tổng quan kiến trúc

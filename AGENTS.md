@@ -44,10 +44,16 @@ Automated AST boundary enforcement lives in `tests/unit/test_architecture_bounda
 5. **`src/nelmantrans/composition/`**
    - The **ONLY** layer allowed to import concrete `infrastructure` adapters and wire them into `application` use cases and `presentation` MVI stores (`container.py`, `main.py`).
 
-## 3. Milestone & Testing Discipline
-- Every milestone MUST include automated tests covering new domain logic, MVI reducers/stores, adapter contracts, and integration smoke checks.
-- Do not bypass, skip, or weaken `tests/unit/test_architecture_boundaries.py`.
-- Before reporting any milestone complete, run `.venv\Scripts\pytest.exe -v` and `.venv\Scripts\ruff.exe check src tests benchmarks` and confirm zero errors.
+## 3. Milestone, Branching & Testing Discipline (STRICT)
+- **Per-Milestone Git Branching (`M<n>`):**
+  - Each milestone is identified as `M0`, `M1`, `M2`, ... (`M0` is the baseline currently on `develop`; `main` holds release-only code).
+  - Starting from `M1` onward, **EVERY milestone MUST be developed on its own dedicated branch cut from `develop`** using the naming convention `m<n>-<slug>` (e.g., `m1-agy-translator`, `m2-detector-som`).
+  - **NEVER** commit milestone implementation work directly to `develop` or `main`.
+  - A milestone branch may **ONLY** be merged into `develop` after every checklist item and exit criterion for that milestone in `docs/PLAN.md` is complete and all tests/lint pass stably.
+- **Testing & Quality Gates:**
+  - Every milestone MUST include automated tests covering new domain logic, MVI reducers/stores, adapter contracts, and integration smoke checks.
+  - Do not bypass, skip, or weaken `tests/unit/test_architecture_boundaries.py`.
+  - Before merging any milestone branch or reporting it complete, run `.venv\Scripts\pytest.exe -v` and `.venv\Scripts\ruff.exe check src tests benchmarks` and confirm zero errors.
 
 ## 4. Manga Translation Domain Guardrails
 - Validate `agy` outputs against `schemas/manga_page_translation.schema.json` and provide a graceful fallback when output is malformed.
