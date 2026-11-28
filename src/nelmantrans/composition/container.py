@@ -1,4 +1,4 @@
-"""Composition Root wiring infrastructure adapters into application use cases and MVI store."""
+"""Composition Root wiring infrastructure adapters into application use cases and MVI stores."""
 
 from __future__ import annotations
 
@@ -6,6 +6,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from nelmantrans.application.catalog_use_cases import (
+    GetMangaDetailUseCase,
+    LoadRemoteChapterUseCase,
+    ManageLibraryUseCase,
+    SearchMangaUseCase,
+)
 from nelmantrans.application.scheduler import PrefetchScheduler
 from nelmantrans.application.use_cases import (
     EditBoxTranslationUseCase,
@@ -13,6 +19,7 @@ from nelmantrans.application.use_cases import (
     TranslatePageUseCase,
     UpdateGlossaryUseCase,
 )
+from nelmantrans.infrastructure.catalog import MangaDexApiClient, MangaDexClientConfig
 from nelmantrans.infrastructure.detectors import (
     ComicTextDetectorConfig,
     ComicTextDetectorOnnx,
@@ -21,6 +28,7 @@ from nelmantrans.infrastructure.detectors import (
 from nelmantrans.infrastructure.renderers import OpenCvPillowRenderer
 from nelmantrans.infrastructure.storage import SqliteMangaRepository
 from nelmantrans.infrastructure.translators import AgyCliTranslator, AgyTranslatorConfig
+from nelmantrans.presentation.app import AppStore
 from nelmantrans.presentation.reader.store import ReaderStore
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -32,6 +40,7 @@ class AppConfig:
 
     db_path: Path = _REPO_ROOT / "data" / "nelmantrans.db"
     work_dir: Path = _REPO_ROOT / "data" / "work"
+    cover_cache_dir: Path = _REPO_ROOT / "data" / "covers"
     detector_model_path: Path = _REPO_ROOT / "models" / "comictextdetector.pt.onnx"
     bridge_host: str = "127.0.0.1"
     bridge_port: int = 18765
@@ -49,12 +58,15 @@ class AppContainer:
         self.config = config or AppConfig()
         self.config.work_dir.mkdir(parents=True, exist_ok=True)
         self.config.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.config.cover_cache_dir.mkdir(parents=True, exist_ok=True)
 
         self.repository = SqliteMangaRepository(self.config.db_path)
+        self.catalog = MangaDexApiClient(
+            MangaDexClientConfig(cache_dir=self.config.cover_cache_dir)
+        )
         self.detector = ComicTextDetectorOnnx(
             ComicTextDetectorConfig(model_path=self.config.detector_model_path)
         )
-        # Share work_dir between FileSomAnnotator and AgyCliTranslator (--add-dir)
         self.som_annotator = FileSomAnnotator(self.config.work_dir)
         self.translator = AgyCliTranslator(AgyTranslatorConfig(work_dir=self.config.work_dir))
         self.renderer = OpenCvPillowRenderer()
@@ -76,6 +88,11 @@ class AppContainer:
             detection_cache=self.repository,
         )
         self.glossary_use_case = UpdateGlossaryUseCase(self.repository)
+        self.search_use_case = SearchMangaUseCase(self.catalog)
+        self.detail_use_case = GetMangaDetailUseCase(self.catalog, self.repository)
+        self.load_chapter_use_case = LoadRemoteChapterUseCase(self.catalog)
+        self.library_use_case = ManageLibraryUseCase(self.repository)
+
         self.scheduler = PrefetchScheduler(self.translate_use_case)
         self.reader_store = ReaderStore(
             scheduler=self.scheduler,
@@ -83,8 +100,19 @@ class AppContainer:
             glossary_use_case=self.glossary_use_case,
             ui_invoker=ui_invoker,
         )
+        self.app_store = AppStore(
+            search_use_case=self.search_use_case,
+            detail_use_case=self.detail_use_case,
+            load_chapter_use_case=self.load_chapter_use_case,
+            library_use_case=self.library_use_case,
+            glossary_use_case=self.glossary_use_case,
+            reader_store=self.reader_store,
+            ui_invoker=ui_invoker,
+        )
 
     def close(self) -> None:
+        self.app_store.shutdown()
         self.scheduler.shutdown(wait=True)
         self.translator.close()
+        self.catalog.close()
         self.repository.close()

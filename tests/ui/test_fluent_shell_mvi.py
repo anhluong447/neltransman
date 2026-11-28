@@ -1,0 +1,269 @@
+"""Headless pytest-qt tests for PySide6-Fluent-Widgets MainWindow and MVI AppStore."""
+
+from __future__ import annotations
+
+from io import BytesIO
+from pathlib import Path
+
+from nelmantrans.presentation.views.main_window import MainWindow
+from PIL import Image
+
+from nelmantrans.application.catalog_use_cases import (
+    GetMangaDetailUseCase,
+    LoadRemoteChapterUseCase,
+    ManageLibraryUseCase,
+    SearchMangaUseCase,
+)
+from nelmantrans.application.scheduler import PrefetchScheduler
+from nelmantrans.application.use_cases import (
+    EditBoxTranslationUseCase,
+    TranslatePageUseCase,
+    UpdateGlossaryUseCase,
+)
+from nelmantrans.domain.catalog_models import (
+    CatalogQuery,
+    ChapterInfo,
+    MangaSeries,
+    ReadingProgress,
+)
+from nelmantrans.domain.glossary import merge_glossary
+from nelmantrans.domain.models import (
+    BoundingBox,
+    DetectedBox,
+    GlossaryEntry,
+    PageTranslationResult,
+    TextBoxType,
+    TranslatedBox,
+    TranslationContext,
+)
+from nelmantrans.domain.ports import DetectionOutput
+from nelmantrans.presentation.app import AppScreen, AppStore, SearchMangaIntent
+from nelmantrans.presentation.reader import ReaderStore
+from nelmantrans.presentation.views.reader_window import QtUiInvoker
+
+
+def _png_bytes(color: tuple[int, int, int]) -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (180, 260), color=color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+class _FakeCatalog:
+    def __init__(self) -> None:
+        self.series = MangaSeries(
+            series_id="s1",
+            title="Frieren Beyond Journey",
+            description="Elf mage journey",
+            author="Kanehito Yamada",
+            status="ongoing",
+            original_language="ja",
+            available_languages=("ja", "en"),
+            cover_url="https://uploads.mangadex.org/covers/s1/cov.jpg.512.jpg",
+            tags=("Adventure", "Fantasy"),
+        )
+        self.chapters = (
+            ChapterInfo("c1", "s1", "1", title="Departure", language="ja", pages_count=2),
+            ChapterInfo(
+                "c2",
+                "s1",
+                "2",
+                title="Licensed",
+                language="en",
+                pages_count=0,
+                external_url="https://mangaplus.example/2",
+            ),
+        )
+
+    def search_manga(self, query: CatalogQuery) -> tuple[MangaSeries, ...]:
+        return (self.series,)
+
+    def get_manga_detail(self, series_id: str) -> MangaSeries:
+        return self.series
+
+    def get_chapter_feed(
+        self,
+        series_id: str,
+        *,
+        languages: tuple[str, ...] = (),
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[ChapterInfo, ...]:
+        if languages:
+            return tuple(c for c in self.chapters if c.language in languages)
+        return self.chapters
+
+    def get_chapter_page_urls(self, chapter_id: str) -> tuple[str, ...]:
+        return ("https://cdn.example/1.png", "https://cdn.example/2.png")
+
+    def fetch_image(self, url: str) -> bytes:
+        return _png_bytes((230, 230, 240))
+
+
+class _FakeRepo:
+    def __init__(self) -> None:
+        self.tr: dict[str, PageTranslationResult] = {}
+        self.gloss: dict[str, tuple[GlossaryEntry, ...]] = {}
+        self.bookmarks: dict[str, MangaSeries] = {}
+        self.progress: dict[str, ReadingProgress] = {}
+
+    def get_translation(self, page_hash: str) -> PageTranslationResult | None:
+        return self.tr.get(page_hash)
+
+    def save_translation(self, result: PageTranslationResult) -> None:
+        self.tr[result.page_hash] = result
+
+    def get_glossary(self, series_id: str) -> tuple[GlossaryEntry, ...]:
+        return self.gloss.get(series_id, ())
+
+    def merge_glossary(
+        self, series_id: str, updates: tuple[GlossaryEntry, ...]
+    ) -> tuple[GlossaryEntry, ...]:
+        merged = merge_glossary(self.get_glossary(series_id), updates)
+        self.gloss[series_id] = merged
+        return merged
+
+    def get_chapter_summary(self, chapter_id: str) -> str:
+        return ""
+
+    def save_chapter_summary(self, chapter_id: str, summary: str) -> None:
+        return None
+
+    def save_bookmark(self, series: MangaSeries) -> None:
+        self.bookmarks[series.series_id] = series
+
+    def remove_bookmark(self, series_id: str) -> None:
+        self.bookmarks.pop(series_id, None)
+
+    def list_bookmarks(self) -> tuple[MangaSeries, ...]:
+        return tuple(self.bookmarks.values())
+
+    def is_bookmarked(self, series_id: str) -> bool:
+        return series_id in self.bookmarks
+
+    def save_reading_progress(self, progress: ReadingProgress) -> None:
+        self.progress[progress.series_id] = progress
+
+    def get_reading_progress(self, series_id: str) -> ReadingProgress | None:
+        return self.progress.get(series_id)
+
+    def list_reading_history(self, limit: int = 50) -> tuple[ReadingProgress, ...]:
+        return tuple(self.progress.values())[:limit]
+
+    def count_cached_pages(self, page_hashes: tuple[str, ...]) -> int:
+        return 0
+
+
+class _Det:
+    def detect(self, image_bytes: bytes) -> DetectionOutput:
+        return DetectionOutput(boxes=(DetectedBox(id=1, bbox=BoundingBox(10, 10, 40, 40)),))
+
+
+class _Som:
+    def __init__(self, d: Path) -> None:
+        self._dir = d
+
+    def annotate_to_file(self, image_bytes: bytes, boxes, page_hash: str) -> str:
+        p = self._dir / f"{page_hash}.jpg"
+        p.write_bytes(image_bytes)
+        return str(p)
+
+
+class _Tr:
+    def translate_page(self, path, boxes, ctx: TranslationContext, page_hash: str, **kw):
+        return PageTranslationResult(
+            page_hash=page_hash,
+            boxes=tuple(
+                TranslatedBox(id=b.id, box_type=TextBoxType.DIALOGUE, src="jp", vi="vi")
+                for b in boxes
+            ),
+            summary="ok",
+            model_used="flash",
+        )
+
+
+class _Rnd:
+    def render_page(self, raw, det, tr, mask=None) -> bytes:
+        return _png_bytes((20, 180, 90))
+
+
+def test_fluent_main_window_explore_detail_bookmark_and_reader_nav(qtbot, tmp_path: Path) -> None:
+    catalog = _FakeCatalog()
+    repo = _FakeRepo()
+    invoker = QtUiInvoker()
+
+    det = _Det()
+    rnd = _Rnd()
+    scheduler = PrefetchScheduler(
+        TranslatePageUseCase(
+            detector=det,
+            som_annotator=_Som(tmp_path),
+            translator=_Tr(),
+            renderer=rnd,
+            translation_cache=repo,
+            glossary_repo=repo,
+        )
+    )
+    reader_store = ReaderStore(
+        scheduler=scheduler,
+        edit_box_use_case=EditBoxTranslationUseCase(
+            detector=det, renderer=rnd, translation_cache=repo
+        ),
+        glossary_use_case=UpdateGlossaryUseCase(repo),
+        ui_invoker=invoker.invoke,
+    )
+    app_store = AppStore(
+        search_use_case=SearchMangaUseCase(catalog),
+        detail_use_case=GetMangaDetailUseCase(catalog, repo),
+        load_chapter_use_case=LoadRemoteChapterUseCase(catalog, max_workers=1),
+        library_use_case=ManageLibraryUseCase(repo),
+        glossary_use_case=UpdateGlossaryUseCase(repo),
+        reader_store=reader_store,
+        ui_invoker=invoker.invoke,
+    )
+
+    win = MainWindow(
+        app_store=app_store,
+        reader_store=reader_store,
+        cover_fetcher=catalog.fetch_image,
+        auto_load_initial=False,
+    )
+    qtbot.addWidget(win)
+    win.show()
+
+    try:
+        # Trigger Explore search
+        app_store.dispatch(SearchMangaIntent(CatalogQuery(search_text="Frieren")))
+        qtbot.waitUntil(lambda: len(win.explore_interface._cards) == 1, timeout=3000)
+        assert "Frieren Beyond Journey" in win.explore_interface._cards[0].title_label.text()
+
+        # Click card -> opens Detail interface
+        win.explore_interface._cards[0].clicked.emit("s1")
+        qtbot.waitUntil(
+            lambda: (
+                app_store.state.selected_detail is not None
+                and not app_store.state.detail_loading
+            ),
+            timeout=3000,
+        )
+        assert app_store.state.screen == AppScreen.DETAIL
+        assert len(win.detail_interface._chapter_buttons) == 2
+        assert win.detail_interface._chapter_buttons[0].isEnabled() is True
+        assert win.detail_interface._chapter_buttons[1].isEnabled() is False
+
+        # Toggle bookmark -> persists in repo
+        win.detail_interface.bookmark_btn.click()
+        qtbot.waitUntil(lambda: repo.is_bookmarked("s1"), timeout=2000)
+
+        # Open readable chapter -> switches to READER & hides navigation bar
+        win.detail_interface._chapter_buttons[0].click()
+        qtbot.waitUntil(lambda: app_store.state.screen == AppScreen.READER, timeout=3000)
+        assert win.navigationInterface.isVisible() is False
+
+        # Back button restores navigation bar & returns to DETAIL
+        win.reader_back_btn.click()
+        assert app_store.state.screen == AppScreen.DETAIL
+        assert win.navigationInterface.isVisible() is True
+    finally:
+        win.close()
+        app_store.shutdown()
+        scheduler.shutdown(wait=True)
