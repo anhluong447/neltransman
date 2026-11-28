@@ -6,6 +6,7 @@ from io import BytesIO
 from pathlib import Path
 
 from PIL import Image
+from PySide6.QtCore import Qt
 
 from nelmantrans.application.catalog_use_cases import (
     GetMangaDetailUseCase,
@@ -40,6 +41,8 @@ from nelmantrans.presentation.app import AppScreen, AppStore, SearchMangaIntent
 from nelmantrans.presentation.reader import ReaderStore
 from nelmantrans.presentation.views.main_window import MainWindow
 from nelmantrans.presentation.views.reader_window import QtUiInvoker
+from nelmantrans.presentation.views.widgets.cover_loader import AsyncCoverLoader
+from nelmantrans.presentation.views.widgets.manga_card import MangaCoverCard
 
 
 def _png_bytes(color: tuple[int, int, int]) -> bytes:
@@ -237,7 +240,7 @@ def test_fluent_main_window_explore_detail_bookmark_and_reader_nav(qtbot, tmp_pa
         assert "Frieren Beyond Journey" in win.explore_interface._cards[0].title_label.text()
 
         # Click card -> opens Detail interface
-        win.explore_interface._cards[0].clicked.emit("s1")
+        qtbot.mouseClick(win.explore_interface._cards[0], Qt.MouseButton.LeftButton)
         qtbot.waitUntil(
             lambda: (
                 app_store.state.selected_detail is not None
@@ -427,3 +430,36 @@ def test_settings_persistence_wiring_debounce_and_resume_after_back(qtbot, tmp_p
         app_store.shutdown()
         reader_store.shutdown()
         scheduler.shutdown(wait=True)
+
+
+def test_manga_cover_card_mouse_click_emits_series_selected_without_error(
+    qtbot, capsys
+) -> None:
+    loader = AsyncCoverLoader(fetcher=lambda _u: b"")
+    card = MangaCoverCard(
+        MangaSeries(
+            series_id="s-click",
+            title="Click Test",
+            cover_url="",
+            original_language="ja",
+        ),
+        loader,
+    )
+    qtbot.addWidget(card)
+    card.show()
+    try:
+        received: list[str] = []
+        card.series_selected.connect(received.append)
+
+        qtbot.mouseClick(card, Qt.MouseButton.RightButton)
+        assert received == []
+
+        qtbot.mouseClick(card, Qt.MouseButton.LeftButton)
+        assert received == ["s-click"]
+
+        captured = capsys.readouterr()
+        assert "TypeError" not in captured.err
+        assert "Traceback" not in captured.err
+    finally:
+        card.close()
+        loader.shutdown()

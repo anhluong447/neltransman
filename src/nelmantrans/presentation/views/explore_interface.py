@@ -140,7 +140,7 @@ class ExploreInterface(ScrollArea):
 
         for series in state.explore_items:
             card = MangaCoverCard(series, self._cover_loader, self._grid_host)
-            card.clicked.connect(
+            card.series_selected.connect(
                 lambda sid: self._store.dispatch(OpenMangaDetailIntent(sid))
             )
             self._flow.addWidget(card)
