@@ -1,0 +1,97 @@
+"""Immutable MVI state definitions for the manga reader presentation layer."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, replace
+from enum import StrEnum
+
+from nelmantrans.domain.models import GlossaryEntry, TranslatedBox
+
+
+class ReaderMode(StrEnum):
+    """Display layout modes supported by the reader."""
+
+    SINGLE = "single"
+    DOUBLE = "double"
+    LONG_STRIP = "long_strip"
+
+
+class PageStatus(StrEnum):
+    """Translation lifecycle status of a single page in the reader."""
+
+    IDLE = "idle"
+    TRANSLATING = "translating"
+    READY = "ready"
+    ERROR = "error"
+
+
+@dataclass(frozen=True)
+class PageViewModel:
+    """Immutable UI view-model for one manga page."""
+
+    page_index: int
+    page_hash: str
+    original_bytes: bytes
+    translated_bytes: bytes | None = None
+    boxes: tuple[TranslatedBox, ...] = ()
+    status: PageStatus = PageStatus.IDLE
+    from_cache: bool = False
+    warnings: tuple[str, ...] = ()
+    error_message: str = ""
+
+    @classmethod
+    def from_raw(cls, page_index: int, raw_bytes: bytes) -> PageViewModel:
+        return cls(
+            page_index=page_index,
+            page_hash=hashlib.sha256(raw_bytes).hexdigest(),
+            original_bytes=raw_bytes,
+        )
+
+
+@dataclass(frozen=True)
+class ReaderState:
+    """Single immutable state tree rendered by the reader view."""
+
+    series_id: str = ""
+    series_title: str = "NelManTrans"
+    chapter_id: str = ""
+    chapter_label: str = ""
+    pages: tuple[PageViewModel, ...] = ()
+    current_index: int = 0
+    mode: ReaderMode = ReaderMode.SINGLE
+    peek_original: bool = False
+    sidebar_open: bool = False
+    fullscreen: bool = True
+    glossary: tuple[GlossaryEntry, ...] = ()
+    chapter_summary: str = ""
+    toast_message: str = ""
+
+    @property
+    def total_pages(self) -> int:
+        return len(self.pages)
+
+    @property
+    def current_page(self) -> PageViewModel | None:
+        if 0 <= self.current_index < len(self.pages):
+            return self.pages[self.current_index]
+        return None
+
+    @property
+    def visible_pages(self) -> tuple[PageViewModel, ...]:
+        if not self.pages:
+            return ()
+        if self.mode == ReaderMode.LONG_STRIP:
+            return self.pages
+        if self.mode == ReaderMode.DOUBLE:
+            end = min(len(self.pages), self.current_index + 2)
+            return self.pages[self.current_index : end]
+        page = self.current_page
+        return (page,) if page is not None else ()
+
+    def with_page(self, index: int, updated: PageViewModel) -> ReaderState:
+        if not (0 <= index < len(self.pages)):
+            return self
+        new_pages = list(self.pages)
+        new_pages[index] = updated
+        return replace(self, pages=tuple(new_pages))

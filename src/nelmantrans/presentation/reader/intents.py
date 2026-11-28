@@ -1,0 +1,114 @@
+"""Immutable MVI intents representing user actions and async translation events."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from nelmantrans.application.dtos import TranslatedPageArtifact
+from nelmantrans.domain.models import GlossaryEntry
+from nelmantrans.presentation.reader.state import ReaderMode
+
+
+@dataclass(frozen=True)
+class LoadChapterIntent:
+    series_id: str
+    series_title: str
+    chapter_id: str
+    chapter_label: str
+    page_images: tuple[bytes, ...]
+    initial_index: int = 0
+    glossary: tuple[GlossaryEntry, ...] = ()
+    chapter_summary: str = ""
+
+
+@dataclass(frozen=True)
+class NavigateToPageIntent:
+    page_index: int
+
+
+@dataclass(frozen=True)
+class NextPageIntent:
+    pass
+
+
+@dataclass(frozen=True)
+class PrevPageIntent:
+    pass
+
+
+@dataclass(frozen=True)
+class SetPeekOriginalIntent:
+    peeking: bool
+
+
+@dataclass(frozen=True)
+class ToggleSidebarIntent:
+    pass
+
+
+@dataclass(frozen=True)
+class ToggleFullscreenIntent:
+    pass
+
+
+@dataclass(frozen=True)
+class SwitchModeIntent:
+    mode: ReaderMode
+
+
+@dataclass(frozen=True)
+class RetranslateCurrentPageIntent:
+    pass
+
+
+@dataclass(frozen=True)
+class EditBoxIntent:
+    page_index: int
+    box_id: int
+    new_vi_text: str
+
+
+@dataclass(frozen=True)
+class UpsertGlossaryIntent:
+    entry: GlossaryEntry
+
+
+@dataclass(frozen=True)
+class PageTranslationCompletedIntent:
+    page_index: int
+    artifact: TranslatedPageArtifact
+
+
+@dataclass(frozen=True)
+class PageTranslationFailedIntent:
+    page_index: int
+    error: str
+
+
+@dataclass(frozen=True)
+class GlossaryLoadedIntent:
+    entries: tuple[GlossaryEntry, ...]
+
+
+@dataclass(frozen=True)
+class DismissToastIntent:
+    pass
+
+
+type ReaderIntent = (
+    LoadChapterIntent
+    | NavigateToPageIntent
+    | NextPageIntent
+    | PrevPageIntent
+    | SetPeekOriginalIntent
+    | ToggleSidebarIntent
+    | ToggleFullscreenIntent
+    | SwitchModeIntent
+    | RetranslateCurrentPageIntent
+    | EditBoxIntent
+    | UpsertGlossaryIntent
+    | PageTranslationCompletedIntent
+    | PageTranslationFailedIntent
+    | GlossaryLoadedIntent
+    | DismissToastIntent
+)
