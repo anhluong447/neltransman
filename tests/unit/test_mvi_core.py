@@ -73,3 +73,18 @@ def test_mvi_store_dispatches_pure_transitions_and_effects() -> None:
     assert store.state == _CounterState(page_index=3, peek_original=False)
     assert len(observed_states) == 3
     assert len(observed_effects) == 1
+
+
+def test_mvi_store_skips_listener_notification_on_noop_transition() -> None:
+    noop_calls: list[_CounterState] = []
+
+    def _noop_reducer(state: _CounterState, intent: _NextPageIntent):
+        if intent.step == 0:
+            return state, ()
+        return _CounterState(page_index=state.page_index + intent.step), ()
+
+    s = Store(initial_state=_CounterState(page_index=0), reducer=_noop_reducer)
+    s.subscribe(noop_calls.append, emit_current=True)
+    for _ in range(5):
+        s.dispatch(_NextPageIntent(step=0))
+    assert len(noop_calls) == 1

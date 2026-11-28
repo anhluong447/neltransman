@@ -109,9 +109,14 @@ class AppContainer:
             reader_store=self.reader_store,
             ui_invoker=ui_invoker,
         )
+        self._closed = False
 
     def close(self) -> None:
-        self.app_store.shutdown()
+        if self._closed:
+            return
+        self._closed = True
+        self.app_store.shutdown(wait=True)
+        self.reader_store.shutdown(wait=True)
         self.scheduler.shutdown(wait=True)
         self.translator.close()
         self.catalog.close()

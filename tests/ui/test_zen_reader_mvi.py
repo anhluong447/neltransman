@@ -186,7 +186,10 @@ def test_zen_reader_hud_autohide_peek_and_bubble_click_edit(qtbot, tmp_path: Pat
         zen._active_edit_input.setText("Chào buổi sáng nhé!")
         zen._active_save_btn.click()
 
-        assert store.state.pages[0].boxes[0].vi == "Chào buổi sáng nhé!"
+        qtbot.waitUntil(
+            lambda: store.state.pages[0].boxes[0].vi == "Chào buổi sáng nhé!",
+            timeout=2000,
+        )
 
         # Spacebar peek original
         qtbot.keyPress(zen, Qt.Key.Key_Space)
@@ -201,4 +204,5 @@ def test_zen_reader_hud_autohide_peek_and_bubble_click_edit(qtbot, tmp_path: Pat
         assert back_calls == 1
     finally:
         zen.close()
+        store.shutdown(wait=True)
         scheduler.shutdown(wait=True)

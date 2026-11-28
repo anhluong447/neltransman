@@ -33,6 +33,9 @@ class CatalogQuery:
     offset: int = 0
 
 
+_RTL_LANGUAGES = frozenset({"ja"})
+
+
 @dataclass(frozen=True)
 class MangaSeries:
     """Normalized manga series metadata independent of remote API schema."""
@@ -50,9 +53,9 @@ class MangaSeries:
 
     @property
     def default_reading_direction(self) -> ReadingDirection:
-        if self.original_language in ("ko", "en"):
-            return ReadingDirection.LTR
-        return ReadingDirection.RTL
+        if self.original_language.strip().lower() in _RTL_LANGUAGES:
+            return ReadingDirection.RTL
+        return ReadingDirection.LTR
 
 
 @dataclass(frozen=True)

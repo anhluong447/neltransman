@@ -45,9 +45,16 @@ def find_box_at_point(
     *,
     padding: int = 4,
 ) -> DetectedBox | None:
-    """Return the first DetectedBox containing (ix, iy) within an optional padding tolerance."""
+    """Return the smallest/closest DetectedBox containing (ix, iy) within optional padding."""
+    best: DetectedBox | None = None
+    best_rank: tuple[int, float] | None = None
     for box in boxes:
         b = box.bbox
         if (b.x - padding) <= ix <= (b.x2 + padding) and (b.y - padding) <= iy <= (b.y2 + padding):
-            return box
-    return None
+            area = b.width * b.height
+            dist_sq = (ix - b.center_x) ** 2 + (iy - b.center_y) ** 2
+            rank = (area, dist_sq)
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+                best = box
+    return best

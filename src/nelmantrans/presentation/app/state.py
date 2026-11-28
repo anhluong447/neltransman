@@ -43,13 +43,17 @@ class AppState:
     query: CatalogQuery = CatalogQuery()
     explore_items: tuple[MangaSeries, ...] = ()
     explore_loading: bool = False
+    search_request_id: int = 0
     selected_detail: MangaDetailResult | None = None
     detail_loading: bool = False
+    detail_request_id: int = 0
     detail_language_filter: str = ""
     chapter_loading: bool = False
+    chapter_request_id: int = 0
     active_series: MangaSeries | None = None
     active_chapter: ChapterInfo | None = None
     active_chapter_list: tuple[ChapterInfo, ...] = ()
+    series_direction_override: str = ""
     bookmarks: tuple[MangaSeries, ...] = ()
     history: tuple[ReadingProgress, ...] = ()
     settings: AppSettings = AppSettings()

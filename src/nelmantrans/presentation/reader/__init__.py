@@ -9,6 +9,7 @@ from nelmantrans.presentation.reader.effects import (
     TranslatePageEffect,
     UpsertGlossaryEffect,
 )
+from nelmantrans.presentation.reader.image_store import PageImageStore
 from nelmantrans.presentation.reader.intents import (
     DismissToastIntent,
     EditBoxIntent,
@@ -21,7 +22,9 @@ from nelmantrans.presentation.reader.intents import (
     PrevPageIntent,
     ReaderIntent,
     RetranslateCurrentPageIntent,
+    RetranslatePageIntent,
     SetPeekOriginalIntent,
+    SetPreferHighQualityIntent,
     SwitchModeIntent,
     ToggleFullscreenIntent,
     ToggleSidebarIntent,
@@ -45,6 +48,7 @@ __all__ = [
     "LoadGlossaryEffect",
     "NavigateToPageIntent",
     "NextPageIntent",
+    "PageImageStore",
     "PageStatus",
     "PageTranslationCompletedIntent",
     "PageTranslationFailedIntent",
@@ -56,7 +60,9 @@ __all__ = [
     "ReaderState",
     "ReaderStore",
     "RetranslateCurrentPageIntent",
+    "RetranslatePageIntent",
     "SetPeekOriginalIntent",
+    "SetPreferHighQualityIntent",
     "ShowToastEffect",
     "SwitchChapterSchedulerEffect",
     "SwitchModeIntent",

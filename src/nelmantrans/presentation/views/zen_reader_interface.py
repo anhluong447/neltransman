@@ -55,8 +55,13 @@ class ZenFadeCanvas(FadePageCanvas):
 
     bubble_clicked = Signal(int, int, QPoint)
 
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        image_resolver: Callable[[str, bool], bytes | None] | None = None,
+    ) -> None:
+        super().__init__(parent, image_resolver=image_resolver)
         self._page_vm: PageViewModel | None = None
         self.setMouseTracking(True)
 
@@ -373,7 +378,10 @@ class ZenReaderInterface(QWidget):
 
     def _ensure_canvas_count(self, count: int, *, vertical: bool) -> None:
         while len(self._canvases) < count:
-            canvas = ZenFadeCanvas(self._page_row_widget)
+            canvas = ZenFadeCanvas(
+                self._page_row_widget,
+                image_resolver=lambda h, tr: self._store.get_page_bytes(h, translated=tr),
+            )
             canvas.bubble_clicked.connect(self._on_bubble_clicked)
             self._canvases.append(canvas)
         while len(self._canvases) > count:

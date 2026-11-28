@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from nelmantrans.application.dtos import JobPriority, PageInput
+from nelmantrans.application.dtos import JobPriority
 from nelmantrans.domain.models import GlossaryEntry
 
 
@@ -16,8 +16,16 @@ class SwitchChapterSchedulerEffect:
 @dataclass(frozen=True)
 class TranslatePageEffect:
     page_index: int
-    page: PageInput
+    page_hash: str
+    series_id: str
+    series_title: str
+    chapter_id: str
+    chapter_label: str
+    source_language: str
+    reading_direction: str
+    recent_lines: tuple[str, ...]
     priority: JobPriority
+    generation: int = 1
     force_retranslate: bool = False
     high_quality: bool = False
 
@@ -26,9 +34,11 @@ class TranslatePageEffect:
 class EditBoxEffect:
     page_index: int
     page_hash: str
-    original_bytes: bytes
     box_id: int
     new_vi_text: str
+    reading_direction: str = "rtl"
+    chapter_id: str = ""
+    generation: int = 0
 
 
 @dataclass(frozen=True)

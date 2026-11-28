@@ -21,6 +21,7 @@ class LoadChapterIntent:
     reading_direction: str = "rtl"
     glossary: tuple[GlossaryEntry, ...] = ()
     chapter_summary: str = ""
+    prefer_high_quality: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,16 @@ class RetranslateCurrentPageIntent:
 
 
 @dataclass(frozen=True)
+class RetranslatePageIntent:
+    page_index: int
+
+
+@dataclass(frozen=True)
+class SetPreferHighQualityIntent:
+    prefer_high_quality: bool
+
+
+@dataclass(frozen=True)
 class EditBoxIntent:
     page_index: int
     box_id: int
@@ -79,12 +90,16 @@ class UpsertGlossaryIntent:
 class PageTranslationCompletedIntent:
     page_index: int
     artifact: TranslatedPageArtifact
+    chapter_id: str = ""
+    generation: int = 0
 
 
 @dataclass(frozen=True)
 class PageTranslationFailedIntent:
     page_index: int
     error: str
+    chapter_id: str = ""
+    generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -107,6 +122,8 @@ type ReaderIntent = (
     | ToggleFullscreenIntent
     | SwitchModeIntent
     | RetranslateCurrentPageIntent
+    | RetranslatePageIntent
+    | SetPreferHighQualityIntent
     | EditBoxIntent
     | UpsertGlossaryIntent
     | PageTranslationCompletedIntent

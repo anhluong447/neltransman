@@ -30,6 +30,13 @@ def test_manga_series_and_chapter_info_external_flag() -> None:
     )
     assert manhwa.default_reading_direction == ReadingDirection.LTR
 
+    manhua = MangaSeries(
+        series_id="m3",
+        title="Sample Manhua",
+        original_language="zh",
+    )
+    assert manhua.default_reading_direction == ReadingDirection.LTR
+
     internal_ch = ChapterInfo(
         chapter_id="c1",
         series_id="m1",
@@ -67,3 +74,32 @@ def test_catalog_query_and_reading_progress_defaults() -> None:
         total_pages=20,
     )
     assert prog.page_index == 4
+
+
+def test_group_chapters_numeric_order_dedup_and_oneshot_last() -> None:
+    from nelmantrans.domain.chapter_order import group_chapters
+
+    chapters = (
+        ChapterInfo("c_oneshot", "m1", "", language="en", pages_count=30),
+        ChapterInfo("c10_5", "m1", "10.5", language="en", pages_count=8),
+        ChapterInfo("c10", "m1", "10", language="en", pages_count=15),
+        ChapterInfo("c9", "m1", "9", language="en", pages_count=14),
+        ChapterInfo("c1_vi", "m1", "1", language="vi", pages_count=20),
+        ChapterInfo("c1_g1", "m1", "1", language="en", scanlation_group="GroupA", pages_count=18),
+        ChapterInfo("c1_g2", "m1", "1", language="en", scanlation_group="GroupB", pages_count=22),
+        ChapterInfo("c2_en", "m1", "2", language="en", scanlation_group="GroupB", pages_count=19),
+    )
+
+    en_grouped = group_chapters(chapters, preferred_language="en", preferred_group="GroupA")
+    assert [c.chapter_id for c in en_grouped] == [
+        "c1_g1",
+        "c2_en",
+        "c9",
+        "c10",
+        "c10_5",
+        "c_oneshot",
+    ]
+
+    # Without preferred_group, highest pages_count wins
+    en_auto = group_chapters(chapters, preferred_language="en")
+    assert en_auto[0].chapter_id == "c1_g2"

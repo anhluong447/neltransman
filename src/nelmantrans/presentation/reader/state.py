@@ -28,12 +28,11 @@ class PageStatus(StrEnum):
 
 @dataclass(frozen=True)
 class PageViewModel:
-    """Immutable UI view-model for one manga page."""
+    """Immutable UI view-model for one manga page (image buffers live in PageImageStore)."""
 
     page_index: int
     page_hash: str
-    original_bytes: bytes
-    translated_bytes: bytes | None = None
+    has_translated: bool = False
     detected_boxes: tuple[DetectedBox, ...] = ()
     image_size: tuple[int, int] = (0, 0)
     boxes: tuple[TranslatedBox, ...] = ()
@@ -41,13 +40,13 @@ class PageViewModel:
     from_cache: bool = False
     warnings: tuple[str, ...] = ()
     error_message: str = ""
+    generation: int = 0
 
     @classmethod
     def from_raw(cls, page_index: int, raw_bytes: bytes) -> PageViewModel:
         return cls(
             page_index=page_index,
             page_hash=hashlib.sha256(raw_bytes).hexdigest(),
-            original_bytes=raw_bytes,
         )
 
 
@@ -59,8 +58,10 @@ class ReaderState:
     series_title: str = "NelManTrans"
     chapter_id: str = ""
     chapter_label: str = ""
+    chapter_generation: int = 0
     source_language: str = "auto"
     reading_direction: str = "rtl"
+    prefer_high_quality: bool = False
     pages: tuple[PageViewModel, ...] = ()
     current_index: int = 0
     mode: ReaderMode = ReaderMode.SINGLE

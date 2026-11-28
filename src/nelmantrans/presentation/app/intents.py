@@ -27,11 +27,13 @@ class SearchMangaIntent:
 @dataclass(frozen=True)
 class ExploreLoadedIntent:
     items: tuple[MangaSeries, ...]
+    request_id: int = 0
 
 
 @dataclass(frozen=True)
 class ExploreFailedIntent:
     error: str
+    request_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -42,11 +44,14 @@ class OpenMangaDetailIntent:
 @dataclass(frozen=True)
 class DetailLoadedIntent:
     detail: MangaDetailResult
+    request_id: int = 0
+    direction_override: str = ""
 
 
 @dataclass(frozen=True)
 class DetailFailedIntent:
     error: str
+    request_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -80,6 +85,7 @@ class LibraryLoadedIntent:
 class OpenRemoteChapterIntent:
     chapter: ChapterInfo
     initial_index: int = 0
+    series: MangaSeries | None = None
 
 
 @dataclass(frozen=True)
@@ -87,11 +93,15 @@ class RemoteChapterLoadedIntent:
     chapter: ChapterInfo
     page_images: tuple[bytes, ...]
     initial_index: int = 0
+    series: MangaSeries | None = None
+    request_id: int = 0
+    page_errors: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True)
 class RemoteChapterFailedIntent:
     error: str
+    request_id: int = 0
 
 
 @dataclass(frozen=True)
@@ -102,6 +112,18 @@ class SaveReadingProgressIntent:
 @dataclass(frozen=True)
 class UpdateSettingsIntent:
     settings: AppSettings
+
+
+@dataclass(frozen=True)
+class SetSeriesReadingDirectionIntent:
+    series_id: str
+    direction: str
+
+
+@dataclass(frozen=True)
+class SeriesDirectionLoadedIntent:
+    series_id: str
+    direction: str
 
 
 @dataclass(frozen=True)
@@ -145,5 +167,7 @@ type AppIntent = (
     | BackFromReaderIntent
     | NextChapterIntent
     | PrevChapterIntent
+    | SetSeriesReadingDirectionIntent
+    | SeriesDirectionLoadedIntent
     | ClearErrorIntent
 )
