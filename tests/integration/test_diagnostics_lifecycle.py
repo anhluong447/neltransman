@@ -41,3 +41,26 @@ def test_worker_hooks_are_restored(tmp_path, monkeypatch):
     data = next(tmp_path.glob("session-*/nelmantrans.jsonl")).read_text(encoding="utf-8")
     assert data.count('"event":"runtime.worker_exception"') == 1
     assert "TOP_SECRET" not in data
+
+
+def test_failed_cleanup_reports_nonzero_and_runs_remaining_components(tmp_path, monkeypatch):
+    completed = []
+
+    def fails():
+        raise OSError("TOP_SECRET")
+
+    def run_app(*args):
+        main._close_components((
+            ("bridge", fails), ("window", lambda: completed.append("window")),
+        ))
+        return 0
+
+    monkeypatch.setattr(main, "_run_app", run_app)
+    assert main.main(["--log-dir", str(tmp_path)]) == 1
+    assert completed == ["window"]
+    log_file = next(tmp_path.glob("session-*/nelmantrans.jsonl"))
+    rows = [json.loads(line) for line in log_file.read_text(encoding="utf-8").splitlines()]
+    assert [row["event"] for row in rows] == [
+        "startup.begin", "shutdown.component_failed", "shutdown.component_closed",
+        "shutdown.failed",
+    ]

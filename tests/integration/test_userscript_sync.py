@@ -75,7 +75,10 @@ const context = {
       if (opts.onerror) opts.onerror(new Error("offline"));
       return;
     }
-    if (opts.onload) opts.onload({ status: 200, responseText: "{}" });
+    if (opts.onload) opts.onload({
+      status: 200,
+      responseText: JSON.stringify({request_id: "bridge-0123456789abcdef0123456789abcdef"}),
+    });
   },
 };
 
@@ -193,3 +196,6 @@ function resolveFetchFor(chapterId) {
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert json.loads(proc.stdout.strip())["ok"] is True
+    assert "bridge.sync.retry" in proc.stderr
+    assert "bridge-0123456789abcdef0123456789abcdef" in proc.stderr
+    assert "test-tok" not in proc.stderr

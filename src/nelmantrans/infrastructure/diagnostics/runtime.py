@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import sys
 from collections import Counter, deque
@@ -30,6 +31,7 @@ _LEVEL_LOCK = Lock()
 _SAVED_LEVELS: dict[str, int] = {}
 _SAVED_PROPAGATION: dict[str, bool] = {}
 _SEGMENT_NAMES = ("nelmantrans.jsonl", *(f"nelmantrans.jsonl.{i}" for i in range(1, 4)))
+_SESSION_NAME = re.compile(r"session-\d{8}T\d{6}-[0-9a-f]{32}")
 
 
 class _DiagnosticsHandler(logging.Handler):
@@ -45,7 +47,8 @@ class _DiagnosticsHandler(logging.Handler):
 def _refresh_logger_level(logger: logging.Logger) -> None:
     levels = [h.level for h in logger.handlers if isinstance(h, _DiagnosticsHandler)]
     if levels:
-        logger.setLevel(min(levels))
+        floor = logging.NOTSET if logger.name == "nelmantrans" else logging.WARNING
+        logger.setLevel(max(floor, min(levels)))
     else:
         logger.setLevel(_SAVED_LEVELS.pop(logger.name, logger.level))
 
@@ -134,9 +137,14 @@ class DiagnosticsRuntime:
     @staticmethod
     def _prune_closed_sessions(log_dir: Path) -> None:
         cutoff = time() - 7 * 24 * 60 * 60
+        root = log_dir.resolve()
         for folder in log_dir.glob("session-*"):
+            if not _SESSION_NAME.fullmatch(folder.name):
+                continue
+            if folder.is_symlink() or folder.is_junction() or folder.resolve().parent != root:
+                continue
             marker = folder / ".closed"
-            if folder.is_symlink() or not marker.is_file() or marker.stat().st_mtime >= cutoff:
+            if not marker.is_file() or marker.is_symlink() or marker.stat().st_mtime >= cutoff:
                 continue
             for name in _SEGMENT_NAMES:
                 (folder / name).unlink(missing_ok=True)
@@ -235,9 +243,11 @@ class DiagnosticsRuntime:
     def _write(self, item: DiagnosticRecord) -> None:
         with self._cv:
             self._ring.append(item)
+        if self.file_available:
+            self._write_file(item)
         self._terminal(item)
-        if not self.file_available:
-            return
+
+    def _write_file(self, item: DiagnosticRecord) -> None:
         try:
             line = item.json_line()
             if len(line) > self._segment_bytes:
@@ -330,7 +340,11 @@ class DiagnosticsRuntime:
                     logger.propagate = _SAVED_PROPAGATION.pop(name)
         self._worker.join(2.0)
         if self._worker.is_alive():
-            self._terminal(self._make_internal("diagnostics.drain_timeout", logging.WARNING))
+            # A blocked sink may be the reason for the timeout. Record it without sink I/O.
+            item = self._make_internal("diagnostics.drain_timeout", logging.WARNING)
+            with self._cv:
+                self._seq += 1
+                self._ring.append(replace(item, seq=self._seq))
         self._handler.close()
 
     def __enter__(self) -> DiagnosticsRuntime:

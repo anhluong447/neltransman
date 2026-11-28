@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import asyncio
+
 import httpx
 from fastapi.testclient import TestClient
 
 from nelmantrans.domain.catalog_models import CatalogQuery
-from nelmantrans.infrastructure.bridge.http_server import create_bridge_app
+from nelmantrans.infrastructure.bridge.http_server import (
+    BridgeConfig,
+    create_bridge_app,
+    default_fetch_images,
+)
 from nelmantrans.infrastructure.catalog import MangaDexApiClient
 from nelmantrans.infrastructure.diagnostics import start_diagnostics
 
@@ -56,3 +62,32 @@ def test_bridge_trace_has_safe_rejection_and_success_metadata(tmp_path):
         sync = next(row for row in records if row.event == "bridge.sync.completed")
         assert sync.context["request_id"] == request_id
         assert "TOP_SECRET" not in str(records)
+
+
+def test_bridge_trace_identifies_failed_page_in_a_partial_download(tmp_path):
+    def handler(request):
+        if request.url.path.endswith("ok.png"):
+            return httpx.Response(200, content=b"image", headers={"Content-Type": "image/png"})
+        return httpx.Response(404)
+
+    async def fetch():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            return await default_fetch_images(
+                ["https://fixture.invalid/ok.png", "https://fixture.invalid/TOP_SECRET.png"],
+                config=BridgeConfig(
+                    allowed_hosts=("fixture.invalid",),
+                    allow_private_ips=True,
+                    report_at_home=False,
+                ),
+                http_client=client, request_id="bridge-partial",
+            )
+
+    with start_diagnostics(tmp_path, "INFO") as runtime:
+        assert asyncio.run(fetch()) == (b"image", b"")
+        assert runtime.flush()
+        rows = runtime.read_since(0).records
+        failed = next(row for row in rows if row.event == "bridge.page.failed")
+        assert failed.context["trace_id"] == "bridge-partial"
+        assert failed.context["page_index"] == 1
+        assert failed.context["status_code"] == 404
+        assert "TOP_SECRET" not in str(rows)

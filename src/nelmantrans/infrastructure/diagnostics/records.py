@@ -35,6 +35,18 @@ _BOOL_FIELDS = frozenset({
     "model_present", "cli_present", "bridge_enabled", "from_cache", "force", "high_quality",
     "schema_valid", "cacheable", "session_reused", "partial", "translation_available",
 })
+_SOURCE_LANGUAGES = frozenset(
+    "auto all ar az bg bn ca cs da de el en es es-la et fa fi fr he hi hu id it "
+    "ja ja-ro ka kk ko ko-ro lt mn ms my ne nl no pl pt pt-br ro ru sk sl sr sv ta "
+    "th tl tr uk ur vi zh zh-hk zh-ro".split()
+)
+_ENUM_FIELDS = {
+    "source_language": _SOURCE_LANGUAGES,
+    "reading_direction": frozenset({"rtl", "ltr"}),
+    "cache_status": frozenset({
+        "hit", "miss", "partial", "bypassed", "incompatible", "memory_hit", "disk_hit",
+    }),
+}
 
 _MESSAGES = {
     "pipeline.stage.success": "Hoàn tất bước xử lý",
@@ -103,6 +115,9 @@ def _safe_context(fields: Mapping[str, object]) -> Mapping[str, object]:
                 safe[name] = value.lower()
             elif value:
                 safe[name] = sha256(value[:512].encode("utf-8", "replace")).hexdigest()[:16]
+        elif name in _ENUM_FIELDS and isinstance(value, str):
+            key = value.lower() if len(value) <= 20 else ""
+            safe[name] = key if key in _ENUM_FIELDS[name] else "other"
         elif name in _TEXT_FIELDS and (atom := _atom(value)) is not None:
             safe[name] = atom
         elif name in _BOOL_FIELDS and isinstance(value, bool):

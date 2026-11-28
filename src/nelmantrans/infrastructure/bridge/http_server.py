@@ -265,14 +265,23 @@ async def default_fetch_images(
     config: BridgeConfig | None = None,
     http_client: httpx.AsyncClient | None = None,
     dns_resolver: DnsResolver | None = None,
+    request_id: str = "",
 ) -> tuple[bytes, ...]:
     """Download page images under allowlist/SSRF, redirect, size, and concurrency controls."""
     cfg = config or BridgeConfig()
     if len(urls) > cfg.max_pages:
         raise ValueError(f"Too many page URLs ({len(urls)} > {cfg.max_pages})")
 
-    for url in urls:
-        validate_image_url(url, cfg, dns_resolver)
+    context = {"request_id": request_id, "trace_id": request_id} if request_id else {}
+    for index, url in enumerate(urls):
+        try:
+            validate_image_url(url, cfg, dns_resolver)
+        except ValueError:
+            log_event(
+                _LOG, "bridge.page.rejected", level=logging.WARNING, **context,
+                page_index=index, reason="image_policy",
+            )
+            raise
 
     headers = {
         "User-Agent": "NelManTrans/0.2 (local desktop manga reader)",
@@ -281,16 +290,35 @@ async def default_fetch_images(
     sem = asyncio.Semaphore(max(1, cfg.max_concurrency))
 
     async def _run_with_client(client: httpx.AsyncClient) -> tuple[bytes, ...]:
-        async def _guarded(u: str) -> tuple[bytes, str | None]:
+        async def _guarded(index: int, url: str) -> tuple[bytes, str | None]:
             async with sem:
+                started = time.perf_counter()
                 try:
-                    return await _fetch_single_image(client, u, cfg, dns_resolver), None
+                    image = await _fetch_single_image(client, url, cfg, dns_resolver)
                 except ValueError:
+                    log_event(
+                        _LOG, "bridge.page.rejected", level=logging.WARNING, **context,
+                        page_index=index, reason="image_policy",
+                    )
                     raise
                 except Exception as exc:
+                    status = (
+                        exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                    )
+                    log_event(
+                        _LOG, "bridge.page.failed", level=logging.WARNING, **context,
+                        page_index=index, status_code=status, reason=type(exc).__name__,
+                        duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                    )
                     return b"", str(exc)
+                log_event(
+                    _LOG, "bridge.page.fetched", **context, page_index=index,
+                    bytes_count=len(image),
+                    duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                )
+                return image, None
 
-        outcomes = await asyncio.gather(*(_guarded(u) for u in urls))
+        outcomes = await asyncio.gather(*(_guarded(index, url) for index, url in enumerate(urls)))
         images = tuple(img for img, _ in outcomes)
         errors = [err for _, err in outcomes if err is not None]
         if errors and not any(images):
@@ -319,11 +347,6 @@ def create_bridge_app(
     """Create the FastAPI app with token auth, SSRF guardrails, and MangaDex CORS."""
     cfg = config or BridgeConfig()
     app = FastAPI(title="NelManTrans Local Bridge", version="0.2.0")
-
-    async def _default_fetcher(urls: list[str]) -> tuple[bytes, ...]:
-        return await default_fetch_images(urls, config=cfg)
-
-    fetcher = image_fetcher or _default_fetcher
 
     @app.middleware("http")
     async def trace_bridge(request: Request, call_next):
@@ -387,7 +410,12 @@ def create_bridge_app(
         }
         started = time.perf_counter()
         try:
-            images = await fetcher(payload.page_urls)
+            if image_fetcher is None:
+                images = await default_fetch_images(
+                    payload.page_urls, config=cfg, request_id=request_id,
+                )
+            else:
+                images = await image_fetcher(payload.page_urls)
         except ValueError as exc:
             log_event(
                 _LOG, "bridge.sync.rejected", level=logging.WARNING, reason="image_policy",

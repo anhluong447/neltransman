@@ -234,6 +234,12 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
                         reading_direction=effect.reading_direction,
                     )
                 except Exception as exc:
+                    log_event(
+                        _LOG, "reader.operation.failed", level=logging.ERROR,
+                        operation="edit_box", chapter_id=effect.chapter_id,
+                        page_index=effect.page_index, generation=effect.generation,
+                        exc_info=True,
+                    )
                     msg = str(exc)
                     self._run_on_ui(
                         lambda m=msg: self.dispatch(

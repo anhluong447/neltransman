@@ -84,20 +84,31 @@ def _python_exception_hooks() -> Iterator[None]:
         sys.excepthook, threading.excepthook, sys.unraisablehook = previous
 
 
-def _close_component(name: str, close: Callable[[], None]) -> None:
-    started = perf_counter()
-    try:
-        close()
-    except Exception:
-        log_event(
-            _LOG, "shutdown.component_failed", level=logging.ERROR, exc_info=True,
-            component_name=name, duration_ms=round((perf_counter() - started) * 1000, 2),
-        )
-    else:
-        log_event(
-            _LOG, "shutdown.component_closed", level=logging.INFO,
-            component_name=name, duration_ms=round((perf_counter() - started) * 1000, 2),
-        )
+class _ShutdownError(ExceptionGroup):
+    """One or more desktop components failed to close."""
+
+
+def _close_components(components: tuple[tuple[str, Callable[[], object] | None], ...]) -> None:
+    failures: list[Exception] = []
+    for name, close in components:
+        if close is None:
+            continue
+        started = perf_counter()
+        try:
+            close()
+        except Exception as exc:
+            failures.append(exc)
+            log_event(
+                _LOG, "shutdown.component_failed", level=logging.ERROR, exc_info=True,
+                component_name=name, duration_ms=round((perf_counter() - started) * 1000, 2),
+            )
+        else:
+            log_event(
+                _LOG, "shutdown.component_closed", level=logging.INFO,
+                component_name=name, duration_ms=round((perf_counter() - started) * 1000, 2),
+            )
+    if failures:
+        raise _ShutdownError("Desktop cleanup failed", failures)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -129,6 +140,9 @@ def main(argv: list[str] | None = None) -> int:
         except KeyboardInterrupt:
             log_event(_LOG, "shutdown.interrupted", level=logging.WARNING)
             return 130
+        except _ShutdownError:
+            log_event(_LOG, "shutdown.failed", level=logging.ERROR, exc_info=True)
+            return 1
         except Exception:
             log_event(_LOG, "startup.failed", level=logging.ERROR, exc_info=True)
             return 1
@@ -320,12 +334,11 @@ def _run_desktop(
         log_event(_LOG, "shutdown.event_loop_exited", level=logging.INFO, exit_code=result)
         return result
     finally:
-        if bridge is not None:
-            _close_component("bridge", bridge.stop)
-        if window is not None:
-            _close_component("window", window.close)
-        if container is not None:
-            _close_component("container", container.close)
+        _close_components((
+            ("bridge", bridge.stop if bridge is not None else None),
+            ("window", window.close if window is not None else None),
+            ("container", container.close if container is not None else None),
+        ))
 
 
 if __name__ == "__main__":

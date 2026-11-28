@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
-from threading import Event
+import os
+from threading import Event, Thread
 
 from nelmantrans.infrastructure.diagnostics import start_diagnostics
 
@@ -32,7 +33,10 @@ def test_structured_log_redacts_all_sinks(tmp_path, capsys):
                 "TOP_SECRET should not pass as a generic exception message",
                 extra={
                     "event": "pipeline.stage.failed",
-                    "context": {"token": "TOP_SECRET", "request_id": "request-1"},
+                    "context": {
+                        "token": "TOP_SECRET", "request_id": "request-1",
+                        "source_language": "TOP_SECRET",
+                    },
                 },
             )
         emit("pipeline.stage.success")
@@ -41,6 +45,7 @@ def test_structured_log_redacts_all_sinks(tmp_path, capsys):
         assert rows[0]["schema_version"] == 1
         assert rows[0]["trace_id"] == "task-7"
         assert rows[0]["request_id"] == "request-1"
+        assert rows[0]["source_language"] == "other"
         assert rows[0]["error"][0]["type"] == "RuntimeError"
         assert rows[0]["error"][0]["frames"]
         assert rows[1]["message"] == "Hoàn tất bước xử lý"
@@ -100,3 +105,40 @@ def test_ring_cursor_reports_gap(tmp_path):
         assert [row.seq for row in batch.records] == [3, 4]
         assert batch.dropped == 2
         assert rt.read_since(batch.next_seq).records[0].seq == 5
+
+
+def test_close_does_not_wait_on_blocked_terminal_after_timeout(tmp_path, monkeypatch):
+    rt = start_diagnostics(tmp_path, "DEBUG")
+    writing, release, finished = Event(), Event(), Event()
+
+    def blocked(_):
+        writing.set()
+        release.wait(8)
+
+    def close():
+        rt.close()
+        finished.set()
+
+    monkeypatch.setattr(rt, "_terminal", blocked)
+    emit("runtime.test")
+    assert writing.wait(2)
+    closer = Thread(target=close)
+    closer.start()
+    try:
+        assert finished.wait(3)
+        assert any(row.event == "diagnostics.drain_timeout" for row in rt.read_since(0).records)
+    finally:
+        release.set()
+        closer.join(2)
+
+
+def test_retention_leaves_unrecognized_folders_alone(tmp_path):
+    unrelated = tmp_path / "session-not-owned-by-nelmantrans"
+    unrelated.mkdir()
+    marker = unrelated / ".closed"
+    marker.touch()
+    os.utime(marker, (1, 1))
+    data = unrelated / "nelmantrans.jsonl"
+    data.write_bytes(b"other data")
+    with start_diagnostics(tmp_path, "DEBUG"):
+        assert data.read_bytes() == b"other data"

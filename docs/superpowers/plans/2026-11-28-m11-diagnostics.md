@@ -3,11 +3,11 @@
 > **For agentic workers:** Use superpowers:executing-plans to implement task by task. Steps use checkboxes for tracking.
 
 **Mục tiêu.** Hiển thị log chi tiết của ứng dụng trong terminal, file xoay vòng và bảng Chẩn đoán, với dấu vết nối được một thao tác xuyên các thread.
- 
+
 **Kiến trúc.** Module logging theo từng nhóm chức năng ghi sự kiện có kiểu. Composition cài runtime logging, một worker ghi các sink và UI chỉ đọc snapshot đã lọc qua cổng được inject.
- 
+
 **Stack.** Python >=3.12, stdlib `logging`, PySide6/QFluentWidgets hiện có, pytest và pytest-qt.
- 
+
 **Spec.** [M11 Diagnostics Design](../specs/2026-11-28-m11-diagnostics-design.md)
 
 ## Ràng buộc chung
