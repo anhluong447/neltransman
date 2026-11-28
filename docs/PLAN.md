@@ -257,6 +257,14 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
   6. **WP6 — Zen Reader UX, Progress Debounce & Settings:** Double Spread đúng thứ tự LTR/RTL, Long Strip đồng bộ 2 chiều, glossary refresh theo nội dung, Flyout sửa/dịch lại đúng trang mục tiêu, `focusOutEvent` nhả Space-peek, debounce lưu tiến độ & flush khi đóng, lưu bền & nối thật `default_source_language`, `prefer_high_quality`, override `reading_direction` theo bộ truyện.
   7. **WP7 — Packaging/README/Architecture Boundary Tests:** Đóng gói schema JSON vào `nelmantrans.resources` (`importlib.resources`), thư mục dữ liệu ghi được ngoài checkout, cảnh báo thiếu ONNX/`agy` lúc khởi động, viết `README.md` + Third-Party Licenses (`GPLv3`), siết test ranh giới kiến trúc với relative/package/`importlib` imports, kiểm chứng wheel ngoài repo.
 
+### Post-Milestone Audit & Kết quả kiểm chứng M10 (`m10-hardening`)
+- **Kiểm chứng trên Windows 11 (đã gỡ `PYTHONIOENCODING`, `PYTHONUTF8`; đặt `QT_QPA_PLATFORM=offscreen`):**
+  - `.\.venv\Scripts\ruff.exe check src tests benchmarks`: **`All checks passed!`**
+  - `.\.venv\Scripts\pytest.exe -v`: **`74 passed`** (gồm unit, integration, Node userscript VM test `test_userscript_sync.py`, PySide6/Fluent UI `pytest-qt`, Clean Architecture AST negative tests, ONNX detector thật trên `sample_page_01.jpg`, và E2E).
+  - **Wheel smoke check ngoài repo (`uv build --offline --wheel`):** build ra `nelmantrans-0.1.0-py3-none-any.whl`, kiểm tra zip chứa `nelmantrans/resources/manga_page_translation.schema.json`, giải nén vào `%TEMP%` ngoài repo → `get_translation_schema_path().exists() == True`, `resolve_default_data_dir()` trỏ đúng `%LOCALAPPDATA%\NelManTrans`, và `ComicTextDetectorOnnx` detect được `15` khung chữ trên ảnh mẫu.
+- **Phạm vi chưa kiểm chứng trực tiếp bằng dịch vụ ngoài:** độ trễ/chất lượng `agy` CLI thật trên chap thực và phản hồi trực tiếp của `https://api.mangadex.network/report` từ IP live (các ca này được kiểm chứng bằng contract test `MockTransport` và giả lập subprocess).
+- **Bài học kiến trúc:** tách `PageImageStore` khỏi `ReaderState` và giữ `request_id`/`generation` thuần trong reducer giúp MVI không bao giờ giữ blob lớn trong snapshot bất biến và chặn triệt để race condition khi chuyển màn hình hoặc chuyển chương nhanh.
+
 ---
 
 ## Phụ lục: Kết quả Phase 0 Benchmark (M0)
