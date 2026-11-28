@@ -244,6 +244,21 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
 
 ---
 
+## Giai đoạn 3: Hardening & Bug Fixes hậu M9 (M10)
+
+> Nguồn ticket QC: `NelManTrans-M9-hardening-ticket.md` & `NMT-HARDEN-1-ticket.md` (đã đối chiếu trực tiếp với mã nguồn `dd201dc` — toàn bộ lỗi được xác nhận hợp lý và gom thành 7 gói việc).
+
+- **M10 (`m10-hardening`):**
+  1. **WP1 — SQLite/Cache/LTR/Glossary:** Transaction rollback nguyên tử (`with self._conn:`), `PRAGMA user_version` migrations v1→v3, `prune_detections`, thống nhất `resolve_reading_order` ở đường LTR cache-hit/edit/Zen Reader, metadata cache (`pipeline_version`, `model_tier`, `source_language`, `reading_direction`, `status=partial`), bảo vệ `glossary.origin="user"`, chọn lọc glossary liên quan khi vượt 40 mục & sanitize chống prompt poisoning.
+  2. **WP2 — Renderer/Slicing/UTF-8:** Sửa `fit_vietnamese_text` chọn font nhỏ nhất khi tràn khung, đồng bộ `ImageOps.exif_transpose`, webtoon long-strip slicing (`plan_slices`, `merge_slice_boxes`) cho ảnh tỷ lệ dài, ép `PYTHONUTF8=1`/`PYTHONIOENCODING=utf-8` ở subprocess `agy` (Windows UTF-8 safe).
+  3. **WP3 — Async Race/Scheduler/ImageStore/Chapter Grouping:** Request-ID & thế hệ tác vụ chặn phản hồi cũ ghi đè/nhảy màn hình sai truyện, dedup tác vụ đang chạy + sentinel shutdown an toàn trong `PrefetchScheduler`, `PageImageStore` (LRU theo byte) tách khỏi `ReaderState`, `group_chapters` + natural sort ảnh local, `zh` mặc định `ltr`, đẩy I/O nặng khỏi UI thread & `Store.dispatch` bỏ qua listener khi state không đổi.
+  4. **WP4 — MangaDex Pagination/@Home/Caches:** Phân trang `get_chapter_feed` vượt mốc 100 chương, tách rate limiter API khỏi luồng tải ảnh song song, gửi báo cáo `POST https://api.mangadex.network/report`, tách cache đĩa cho bìa (atomic + giới hạn byte) khỏi cache RAM cho trang, chịu lỗi từng trang khi tải chương.
+  5. **WP5 — Bridge Security & Userscript Sync:** Token `X-NelManTrans-Token`, allowlist host + kiểm tra IP/redirect chống SSRF, giới hạn trang/dung lượng/đồng thời, `BridgeStartError` khi cổng bận, userscript retry/dedup/sequence guard khi bridge offline hoặc chuyển trang nhanh.
+  6. **WP6 — Zen Reader UX, Progress Debounce & Settings:** Double Spread đúng thứ tự LTR/RTL, Long Strip đồng bộ 2 chiều, glossary refresh theo nội dung, Flyout sửa/dịch lại đúng trang mục tiêu, `focusOutEvent` nhả Space-peek, debounce lưu tiến độ & flush khi đóng, lưu bền & nối thật `default_source_language`, `prefer_high_quality`, override `reading_direction` theo bộ truyện.
+  7. **WP7 — Packaging/README/Architecture Boundary Tests:** Đóng gói schema JSON vào `nelmantrans.resources` (`importlib.resources`), thư mục dữ liệu ghi được ngoài checkout, cảnh báo thiếu ONNX/`agy` lúc khởi động, viết `README.md` + Third-Party Licenses (`GPLv3`), siết test ranh giới kiến trúc với relative/package/`importlib` imports, kiểm chứng wheel ngoài repo.
+
+---
+
 ## Phụ lục: Kết quả Phase 0 Benchmark (M0)
 
 Đã chạy thực tế trên `benchmarks/data/sample_page_01_som.jpg` (6 box) và `sample_page_02_som.jpg` (4 box) bằng `benchmarks/bench_agy_manga.py` với `gemini-3.8-flash-low` (`--effort low`, `--disable-slash-commands`, `--json-schema`, `--add-dir`).
