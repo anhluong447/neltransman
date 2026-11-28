@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import secrets
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from time import perf_counter
 
 from nelmantrans.application.catalog_use_cases import (
     GetMangaDetailUseCase,
@@ -15,6 +16,7 @@ from nelmantrans.application.catalog_use_cases import (
     ManageLibraryUseCase,
     SearchMangaUseCase,
 )
+from nelmantrans.application.diagnostic_context import log_event
 from nelmantrans.application.scheduler import PrefetchScheduler
 from nelmantrans.application.use_cases import (
     EditBoxTranslationUseCase,
@@ -22,6 +24,7 @@ from nelmantrans.application.use_cases import (
     TranslatePageUseCase,
     UpdateGlossaryUseCase,
 )
+from nelmantrans.composition.paths import resolve_default_data_dir as resolve_default_data_dir
 from nelmantrans.infrastructure.catalog import MangaDexApiClient, MangaDexClientConfig
 from nelmantrans.infrastructure.detectors import (
     ComicTextDetectorConfig,
@@ -36,23 +39,7 @@ from nelmantrans.presentation.reader.state import ReaderState
 from nelmantrans.presentation.reader.store import ReaderStore
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-
-
-def resolve_default_data_dir(*, repo_root: Path | None = None) -> Path:
-    """Resolve user-writable data dir (preserves repo ./data in editable checkouts)."""
-    env_dir = os.environ.get("NELMANTRANS_DATA_DIR", "").strip()
-    if env_dir:
-        return Path(env_dir)
-    root = _REPO_ROOT if repo_root is None else Path(repo_root)
-    if (root / "pyproject.toml").exists():
-        return root / "data"
-    if sys.platform == "win32":
-        local_app = os.environ.get("LOCALAPPDATA", "").strip()
-        base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
-        return base / "NelManTrans"
-    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
-    base = Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")
-    return base / "nelmantrans"
+_LOG = logging.getLogger(__name__)
 
 
 def resolve_default_model_path(*, repo_root: Path | None = None) -> Path:
@@ -178,9 +165,28 @@ class AppContainer:
         if self._closed:
             return
         self._closed = True
-        self.app_store.shutdown(wait=True)
-        self.reader_store.shutdown(wait=True)
-        self.scheduler.shutdown(wait=True)
-        self.translator.close()
-        self.catalog.close()
-        self.repository.close()
+        failures: list[Exception] = []
+        for name, close in (
+            ("app_store", self.app_store.shutdown),
+            ("reader_store", self.reader_store.shutdown),
+            ("scheduler", self.scheduler.shutdown),
+            ("translator", self.translator.close),
+            ("catalog", self.catalog.close),
+            ("sqlite", self.repository.close),
+        ):
+            started = perf_counter()
+            try:
+                close()
+            except Exception as exc:
+                failures.append(exc)
+                log_event(
+                    _LOG, "shutdown.component_failed", level=logging.ERROR, exc_info=True,
+                    component_name=name, duration_ms=round((perf_counter() - started) * 1000, 2),
+                )
+            else:
+                log_event(
+                    _LOG, "shutdown.component_closed", level=logging.INFO,
+                    component_name=name, duration_ms=round((perf_counter() - started) * 1000, 2),
+                )
+        if failures:
+            raise ExceptionGroup("Application cleanup failed", failures)

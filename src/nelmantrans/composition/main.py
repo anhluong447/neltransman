@@ -3,25 +3,26 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import re
 import shutil
 import sys
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from time import perf_counter
 
-from PySide6.QtWidgets import QApplication
-
-from nelmantrans.composition.container import (
-    AppConfig,
-    AppContainer,
-    resolve_or_create_bridge_token,
+from nelmantrans import __version__
+from nelmantrans.application.diagnostic_context import (
+    bind_diagnostic_context,
+    get_diagnostic_context,
+    log_event,
 )
-from nelmantrans.domain.catalog_models import ChapterInfo, MangaSeries
-from nelmantrans.infrastructure.bridge.http_server import BridgeStartError, LocalBridgeServer
-from nelmantrans.presentation.app.intents import NavigateScreenIntent, SyncBridgeChapterIntent
-from nelmantrans.presentation.app.state import AppScreen
-from nelmantrans.presentation.reader.intents import LoadChapterIntent, NavigateToPageIntent
-from nelmantrans.presentation.views import MainWindow, QtUiInvoker
+from nelmantrans.composition.paths import resolve_default_data_dir
+from nelmantrans.infrastructure.diagnostics import DiagnosticsRuntime, start_diagnostics
 
+_LOG = logging.getLogger(__name__)
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 _NAT_CHUNK_RE = re.compile(r"(\d+)")
 
@@ -48,6 +49,57 @@ def load_images_from_dir(directory: Path) -> tuple[bytes, ...]:
     return tuple(p.read_bytes() for p in files)
 
 
+def configure_diagnostics(args: argparse.Namespace) -> DiagnosticsRuntime:
+    log_dir = args.log_dir or resolve_default_data_dir() / "logs"
+    return start_diagnostics(log_dir, args.log_level, context_provider=get_diagnostic_context)
+
+
+@contextmanager
+def _python_exception_hooks() -> Iterator[None]:
+    previous = sys.excepthook, threading.excepthook, sys.unraisablehook
+
+    def main_error(exc_type, exc, traceback) -> None:
+        _LOG.error(
+            "Uncaught application error", extra={"event": "runtime.unhandled_exception"},
+            exc_info=(exc_type, exc, traceback),
+        )
+
+    def thread_error(args: threading.ExceptHookArgs) -> None:
+        if args.exc_type is not SystemExit:
+            _LOG.error(
+                "Uncaught worker error", extra={"event": "runtime.worker_exception"},
+                exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+            )
+
+    def unraisable(args) -> None:
+        _LOG.error(
+            "Unraisable runtime error", extra={"event": "runtime.unraisable_exception"},
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    sys.excepthook, threading.excepthook, sys.unraisablehook = main_error, thread_error, unraisable
+    try:
+        yield
+    finally:
+        sys.excepthook, threading.excepthook, sys.unraisablehook = previous
+
+
+def _close_component(name: str, close: Callable[[], None]) -> None:
+    started = perf_counter()
+    try:
+        close()
+    except Exception:
+        log_event(
+            _LOG, "shutdown.component_failed", level=logging.ERROR, exc_info=True,
+            component_name=name, duration_ms=round((perf_counter() - started) * 1000, 2),
+        )
+    else:
+        log_event(
+            _LOG, "shutdown.component_closed", level=logging.INFO,
+            component_name=name, duration_ms=round((perf_counter() - started) * 1000, 2),
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="NelManTrans MangaDex AI Reader")
     parser.add_argument("--dir", type=Path, help="Optional local folder of manga page images")
@@ -60,12 +112,82 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--no-bridge", action="store_true", help="Disable the optional local HTTP bridge"
     )
+    parser.add_argument(
+        "--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO",
+        help="Diagnostic verbosity (default INFO)",
+    )
+    parser.add_argument("--log-dir", type=Path, help="Override the diagnostics directory")
     args = parser.parse_args(argv)
+    with configure_diagnostics(args) as diagnostics, _python_exception_hooks():
+        log_event(
+            _LOG, "startup.begin", level=logging.INFO, app_version=__version__,
+            python_version=".".join(map(str, sys.version_info[:3])), platform=sys.platform,
+            bridge_enabled=not args.no_bridge, level_name=args.log_level,
+        )
+        try:
+            return _run_app(args, argv, diagnostics)
+        except KeyboardInterrupt:
+            log_event(_LOG, "shutdown.interrupted", level=logging.WARNING)
+            return 130
+        except Exception:
+            log_event(_LOG, "startup.failed", level=logging.ERROR, exc_info=True)
+            return 1
+
+
+def _run_app(
+    args: argparse.Namespace, argv: list[str] | None, diagnostics: DiagnosticsRuntime
+) -> int:
+    from PySide6.QtCore import QtMsgType, qInstallMessageHandler
+
+    def qt_message(kind, context, message) -> None:
+        levels = {
+            QtMsgType.QtWarningMsg: logging.WARNING,
+            QtMsgType.QtCriticalMsg: logging.ERROR,
+            QtMsgType.QtFatalMsg: logging.CRITICAL,
+        }
+        if (level := levels.get(kind)) is not None:
+            log_event(_LOG, "runtime.qt_message", level=level, reason=kind.name)
+            if kind == QtMsgType.QtFatalMsg:
+                diagnostics.flush(0.25)
+
+    previous = qInstallMessageHandler(qt_message)
+    try:
+        return _run_desktop(args, argv, diagnostics)
+    finally:
+        qInstallMessageHandler(previous)
+
+
+def _run_desktop(
+    args: argparse.Namespace, argv: list[str] | None, diagnostics: DiagnosticsRuntime
+) -> int:
+    from PySide6.QtCore import QUrl
+    from PySide6.QtGui import QDesktopServices
+    from PySide6.QtWidgets import QApplication
+
+    from nelmantrans.composition.container import (
+        AppConfig,
+        AppContainer,
+        resolve_or_create_bridge_token,
+    )
+    from nelmantrans.domain.catalog_models import ChapterInfo, MangaSeries
+    from nelmantrans.infrastructure.bridge.http_server import BridgeStartError, LocalBridgeServer
+    from nelmantrans.infrastructure.diagnostics.export import export_diagnostics
+    from nelmantrans.presentation.app.intents import NavigateScreenIntent, SyncBridgeChapterIntent
+    from nelmantrans.presentation.app.state import AppScreen
+    from nelmantrans.presentation.reader.intents import LoadChapterIntent, NavigateToPageIntent
+    from nelmantrans.presentation.views import MainWindow, QtUiInvoker
+    from nelmantrans.presentation.views.diagnostics_dialog import DiagnosticsDialog
 
     qt_args = sys.argv if argv is None else [sys.argv[0], *argv]
     app = QApplication.instance() or QApplication(qt_args)
     invoker = QtUiInvoker()
     cfg = AppConfig()
+    model_present = cfg.detector_model_path.exists()
+    cli_present = shutil.which("agy") is not None
+    log_event(
+        _LOG, "startup.dependencies", level=logging.INFO,
+        model_present=model_present, cli_present=cli_present,
+    )
     container: AppContainer | None = None
     window: MainWindow | None = None
     bridge: LocalBridgeServer | None = None
@@ -77,6 +199,15 @@ def main(argv: list[str] | None = None) -> int:
             cover_fetcher=container.catalog.fetch_image,
             auto_load_initial=not bool(args.dir),
         )
+        window.attach_diagnostics(DiagnosticsDialog(
+            diagnostics.read_since,
+            diagnostics.set_level,
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(diagnostics.session_dir))),
+            lambda path: export_diagnostics(
+                diagnostics, path, model_present=model_present, cli_present=cli_present,
+            ),
+            lambda: (diagnostics.level, diagnostics.file_available),
+        ))
 
         def _on_chapter_sync(
             series_id: str,
@@ -87,6 +218,7 @@ def main(argv: list[str] | None = None) -> int:
             initial_index: int,
             source_language: str = "auto",
             original_language: str = "",
+            request_id: str = "",
         ) -> None:
             def _apply() -> None:
                 assert container is not None
@@ -107,15 +239,16 @@ def main(argv: list[str] | None = None) -> int:
                     language=source_language or "auto",
                     pages_count=len(images),
                 )
-                container.app_store.dispatch(
-                    SyncBridgeChapterIntent(
-                        series=series,
-                        chapter=chapter,
-                        chapters=(chapter,),
-                        page_images=images,
-                        initial_index=initial_index,
+                with bind_diagnostic_context(request_id=request_id, trace_id=request_id):
+                    container.app_store.dispatch(
+                        SyncBridgeChapterIntent(
+                            series=series,
+                            chapter=chapter,
+                            chapters=(chapter,),
+                            page_images=images,
+                            initial_index=initial_index,
+                        )
                     )
-                )
 
             invoker.invoke(_apply)
 
@@ -132,7 +265,7 @@ def main(argv: list[str] | None = None) -> int:
             bridge = LocalBridgeServer(
                 on_chapter_sync=_on_chapter_sync,
                 on_page_focus=_on_page_focus,
-                on_chapter_sync_full=_on_chapter_sync,
+                on_chapter_sync_traced=_on_chapter_sync,
                 host=cfg.bridge_host,
                 port=cfg.bridge_port,
                 auth_token=token,
@@ -140,10 +273,14 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 bridge.start()
             except BridgeStartError as exc:
+                log_event(_LOG, "bridge.bind_failed", level=logging.WARNING, exc_info=True)
                 bridge = None
                 window.show_banner("warning", "Local Bridge", f"Không thể bật Local Bridge: {exc}")
+            else:
+                log_event(_LOG, "bridge.listening", level=logging.INFO)
 
-        if not cfg.detector_model_path.exists():
+        if not model_present:
+            log_event(_LOG, "startup.model_missing", level=logging.WARNING)
             window.show_banner(
                 "warning",
                 "Thiếu model nhận diện chữ",
@@ -151,7 +288,8 @@ def main(argv: list[str] | None = None) -> int:
                 "Đặt comictextdetector.pt.onnx vào đó hoặc đặt biến môi trường "
                 "NELMANTRANS_MODEL_PATH.",
             )
-        if shutil.which("agy") is None:
+        if not cli_present:
+            log_event(_LOG, "startup.cli_missing", level=logging.WARNING)
             window.show_banner(
                 "warning",
                 "Thiếu Antigravity CLI (agy)",
@@ -177,14 +315,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             window.show()
 
-        return app.exec()
+        log_event(_LOG, "startup.ready", level=logging.INFO)
+        result = app.exec()
+        log_event(_LOG, "shutdown.event_loop_exited", level=logging.INFO, exit_code=result)
+        return result
     finally:
         if bridge is not None:
-            bridge.stop()
+            _close_component("bridge", bridge.stop)
         if window is not None:
-            window.close()
+            _close_component("window", window.close)
         if container is not None:
-            container.close()
+            _close_component("container", container.close)
 
 
 if __name__ == "__main__":

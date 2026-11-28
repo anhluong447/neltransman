@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import Qt, QTimer
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QWidget
 from qfluentwidgets import (
     FluentIcon,
@@ -34,6 +35,7 @@ from nelmantrans.presentation.app.store import AppStore
 from nelmantrans.presentation.reader.store import ReaderStore
 from nelmantrans.presentation.theme import PALETTE, build_global_qss
 from nelmantrans.presentation.views.detail_interface import MangaDetailInterface
+from nelmantrans.presentation.views.diagnostics_dialog import DiagnosticsDialog
 from nelmantrans.presentation.views.explore_interface import ExploreInterface
 from nelmantrans.presentation.views.library_interface import HistoryInterface, LibraryInterface
 from nelmantrans.presentation.views.settings_interface import SettingsInterface
@@ -197,6 +199,19 @@ class MainWindow(FluentWindow):
 
     def upsert_glossary_entry(self, series_id: str, entry: GlossaryEntry) -> None:
         self._app_store.upsert_glossary(series_id, entry)
+
+    def attach_diagnostics(self, dialog: DiagnosticsDialog) -> None:
+        dialog.setParent(self, dialog.windowFlags())
+
+        def show_diagnostics() -> None:
+            dialog.show()
+            dialog.raise_()
+            dialog.activateWindow()
+
+        self.settings_interface.add_diagnostics_action(show_diagnostics)
+        shortcut = QShortcut(QKeySequence("Ctrl+Shift+L"), self)
+        shortcut.setObjectName("openDiagnostics")
+        shortcut.activated.connect(show_diagnostics)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._flush_pending_progress()
