@@ -75,25 +75,38 @@ class FadePageCanvas(QWidget):
         layout = QStackedLayout(self)
         layout.setStackingMode(QStackedLayout.StackingMode.StackAll)
         layout.setContentsMargins(0, 0, 0, 0)
+        self._stack = layout
 
         self.base_label = QLabel(self)
         self.base_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.base_label.setStyleSheet("background-color: #111115;")
+        self.base_label.setMouseTracking(True)
+        self.base_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self.overlay_label = QLabel(self)
         self.overlay_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.overlay_label.setStyleSheet("background-color: transparent;")
+        self.overlay_label.setMouseTracking(True)
+        self.overlay_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self._opacity = QGraphicsOpacityEffect(self.overlay_label)
         self._opacity.setOpacity(0.0)
+        self._opacity.setEnabled(False)
         self.overlay_label.setGraphicsEffect(self._opacity)
 
         self._fade_anim = QPropertyAnimation(self._opacity, b"opacity", self)
         self._fade_anim.setDuration(240)
         self._fade_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fade_anim.finished.connect(self._on_fade_finished)
 
         layout.addWidget(self.base_label)
         layout.addWidget(self.overlay_label)
+        layout.setCurrentWidget(self.overlay_label)
+        self.overlay_label.raise_()
+
+    def _on_fade_finished(self) -> None:
+        if self._opacity.opacity() >= 0.99:
+            self._opacity.setEnabled(False)
 
     def set_page(self, page: PageViewModel, *, peek_original: bool) -> None:
         page_changed = page.page_hash != self._orig_hash
@@ -130,14 +143,33 @@ class FadePageCanvas(QWidget):
         if peek_original or not self._has_translation:
             self._fade_anim.stop()
             self._opacity.setOpacity(0.0)
+            self._opacity.setEnabled(False)
+            self.overlay_label.hide()
+        elif page_changed:
+            # Already translated before becoming visible (e.g., Loading gate or prefetch):
+            # display immediately without flashing the untranslated original first.
+            self._fade_anim.stop()
+            self._opacity.setOpacity(1.0)
+            self._opacity.setEnabled(False)
+            self.overlay_label.show()
+            self._stack.setCurrentWidget(self.overlay_label)
+            self.overlay_label.raise_()
         elif not had_translation and self._has_translation:
             self._fade_anim.stop()
+            self._opacity.setEnabled(True)
+            self.overlay_label.show()
+            self._stack.setCurrentWidget(self.overlay_label)
+            self.overlay_label.raise_()
             self._fade_anim.setStartValue(0.0)
             self._fade_anim.setEndValue(1.0)
             self._fade_anim.start()
         else:
             self._fade_anim.stop()
             self._opacity.setOpacity(1.0)
+            self._opacity.setEnabled(False)
+            self.overlay_label.show()
+            self._stack.setCurrentWidget(self.overlay_label)
+            self.overlay_label.raise_()
 
     def _refresh_pixmaps(self) -> None:
         target = self.size()

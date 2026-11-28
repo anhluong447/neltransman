@@ -199,30 +199,191 @@ def fit_vietnamese_text(
     return best_overflow_layout
 
 
-def _sample_edge_ring(img_rgb: np.ndarray, bbox: BoundingBox) -> tuple[tuple[int, int, int], float]:
+def _estimate_bubble_background(
+    img_rgb: np.ndarray,
+    bbox: BoundingBox,
+    mask_arr: np.ndarray | None,
+    *,
+    tolerance: float,
+) -> tuple[bool, tuple[int, int, int]]:
+    """Detect whether a text box sits inside a relatively flat speech bubble and pick fill RGB."""
     h, w = img_rgb.shape[:2]
-    pad = 4
+    pad = 6
     ox1 = max(0, bbox.x - pad)
     oy1 = max(0, bbox.y - pad)
     ox2 = min(w, bbox.x2 + pad)
     oy2 = min(h, bbox.y2 + pad)
-
     patch = img_rgb[oy1:oy2, ox1:ox2]
     if patch.size == 0:
-        return (255, 255, 255), 0.0
+        return True, (255, 255, 255)
 
-    mask = np.ones((oy2 - oy1, ox2 - ox1), dtype=bool)
+    ring_mask = np.ones((oy2 - oy1, ox2 - ox1), dtype=bool)
     ix1 = max(0, bbox.x - ox1)
     iy1 = max(0, bbox.y - oy1)
     ix2 = min(ox2 - ox1, bbox.x2 - ox1)
     iy2 = min(oy2 - oy1, bbox.y2 - oy1)
-    if ix2 > ix1 and iy2 > iy1:
-        mask[iy1:iy2, ix1:ix2] = False
+    if ix2 > ix1 + 4 and iy2 > iy1 + 4:
+        ring_mask[iy1 + 2 : iy2 - 2, ix1 + 2 : ix2 - 2] = False
 
-    ring_pixels = patch[mask] if np.any(mask) else patch.reshape(-1, 3)
-    median_rgb = np.median(ring_pixels, axis=0)
+    if mask_arr is not None:
+        local_text = mask_arr[oy1:oy2, ox1:ox2] > 0
+        non_text = ~local_text
+        sample = patch[non_text] if np.any(non_text) else patch[ring_mask]
+    else:
+        sample = patch[ring_mask] if np.any(ring_mask) else patch.reshape(-1, 3)
+
+    if sample.size == 0:
+        sample = patch.reshape(-1, 3)
+
+    sample_f = sample.astype(np.float32)
+    luma = 0.299 * sample_f[:, 0] + 0.587 * sample_f[:, 1] + 0.114 * sample_f[:, 2]
+    chroma = np.max(sample_f, axis=1) - np.min(sample_f, axis=1)
+
+    bright_flat = sample_f[(luma >= 210.0) & (chroma <= 30.0)]
+    dark_flat = sample_f[(luma <= 45.0) & (chroma <= 30.0)]
+
+    if len(bright_flat) >= max(12, int(0.32 * len(sample_f))):
+        med = np.median(bright_flat, axis=0)
+        bg = (int(med[0]), int(med[1]), int(med[2]))
+        return True, bg
+
+    if len(dark_flat) >= max(12, int(0.35 * len(sample_f))):
+        med = np.median(dark_flat, axis=0)
+        bg = (int(med[0]), int(med[1]), int(med[2]))
+        return True, bg
+
+    ring_pixels = patch[ring_mask] if np.any(ring_mask) else sample
+    med = np.median(ring_pixels, axis=0)
+    bg = (int(med[0]), int(med[1]), int(med[2]))
+    dist = np.linalg.norm(ring_pixels.astype(np.float32) - np.array(bg, dtype=np.float32), axis=1)
+    flat_ratio = float(np.mean(dist <= tolerance))
     std_mean = float(np.mean(np.std(ring_pixels.astype(np.float32), axis=0)))
-    return (int(median_rgb[0]), int(median_rgb[1]), int(median_rgb[2])), std_mean
+    return (flat_ratio >= 0.72 and std_mean < 28.0), bg
+
+
+def _clean_bubble_interior(
+    canvas_rgb: np.ndarray,
+    base_rgb: np.ndarray,
+    bbox: BoundingBox,
+    bg_color: tuple[int, int, int],
+    mask_arr: np.ndarray | None,
+    *,
+    tolerance: float,
+    max_expand: int,
+) -> BoundingBox:
+    """Fill the interior text inside a flat speech bubble cleanly without leaking out."""
+    h, w = base_rgb.shape[:2]
+    rx1 = max(0, bbox.x - max_expand)
+    ry1 = max(0, bbox.y - 24)
+    rx2 = min(w, bbox.x2 + max_expand)
+    ry2 = min(h, bbox.y2 + 24)
+
+    roi = base_rgb[ry1:ry2, rx1:rx2].astype(np.float32)
+    target = np.array(bg_color, dtype=np.float32)
+    bg_bin = (np.linalg.norm(roi - target, axis=2) <= tolerance).astype(np.uint8)
+
+    bx1 = max(0, bbox.x - rx1)
+    by1 = max(0, bbox.y - ry1)
+    bx2 = min(rx2 - rx1, bbox.x2 - rx1)
+    by2 = min(ry2 - ry1, bbox.y2 - ry1)
+
+    # Identify connected background component(s) touching the inside of bbox
+    num_labels, labels = cv2.connectedComponents(bg_bin, connectivity=8)
+    seed_region = labels[by1:by2, bx1:bx2]
+    touching = [int(lbl) for lbl in np.unique(seed_region) if lbl > 0]
+
+    filled_interior = np.zeros_like(bg_bin)
+    if touching:
+        best_lbl = max(touching, key=lambda lbl: int(np.sum(seed_region == lbl)))
+        comp = (labels == best_lbl).astype(np.uint8) * 255
+        contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if contours:
+            cv2.drawContours(filled_interior, contours, -1, 1, thickness=-1)
+
+    # Guard against leaked open-border bubbles: require interior stays reasonably bounded
+    border_hits = (
+        int(np.sum(filled_interior[0, :] > 0))
+        + int(np.sum(filled_interior[-1, :] > 0))
+        + int(np.sum(filled_interior[:, 0] > 0))
+        + int(np.sum(filled_interior[:, -1] > 0))
+    )
+    perim = 2 * (filled_interior.shape[0] + filled_interior.shape[1])
+    leaked = perim > 0 and border_hits > int(0.55 * perim)
+
+    if leaked or int(np.sum(filled_interior)) < max(16, (bx2 - bx1) * (by2 - by1) // 3):
+        expanded = _expand_bubble_horizontally(
+            base_rgb, bbox, bg_color, tolerance=tolerance, max_expand=max_expand
+        )
+        ex1 = max(rx1, expanded.x) - rx1
+        ex2 = min(rx2, expanded.x2) - rx1
+        clean_mask = np.zeros_like(bg_bin)
+        clean_mask[by1:by2, ex1:ex2] = 1
+        if mask_arr is not None:
+            local_m = (mask_arr[ry1:ry2, rx1:rx2] > 0).astype(np.uint8)
+            dil_m = cv2.dilate(local_m, np.ones((5, 5), dtype=np.uint8), iterations=1)
+            box_gate = np.zeros_like(bg_bin)
+            gate_x1, gate_y1 = max(0, bx1 - 4), max(0, by1 - 4)
+            gate_x2, gate_y2 = min(rx2 - rx1, bx2 + 4), min(ry2 - ry1, by2 + 4)
+            box_gate[gate_y1:gate_y2, gate_x1:gate_x2] = 1
+            clean_mask = np.maximum(clean_mask, dil_m & box_gate)
+        canvas_rgb[ry1:ry2, rx1:rx2][clean_mask > 0] = bg_color
+        return expanded
+
+    # Erase interior text holes + CTD text mask inside the text bbox without eating bubble border
+    clean_roi_mask = np.zeros_like(bg_bin)
+    pad_x1, pad_y1 = max(0, bx1 - 3), max(0, by1 - 3)
+    pad_x2, pad_y2 = min(rx2 - rx1, bx2 + 3), min(ry2 - ry1, by2 + 3)
+    bbox_region = np.zeros_like(bg_bin)
+    bbox_region[pad_y1:pad_y2, pad_x1:pad_x2] = 1
+
+    # Everything inside filled_interior & bbox_region gets flattened cleanly to bg_color
+    clean_roi_mask = filled_interior & bbox_region
+    if mask_arr is not None:
+        local_m = (mask_arr[ry1:ry2, rx1:rx2] > 0).astype(np.uint8)
+        dil_m = cv2.dilate(local_m, np.ones((5, 5), dtype=np.uint8), iterations=1)
+        clean_roi_mask = np.maximum(clean_roi_mask, dil_m & filled_interior & bbox_region)
+
+    # Also erase any isolated text holes slightly outside pad inside the middle of the bubble
+    inner_holes = (filled_interior > 0) & (bg_bin == 0)
+    clean_roi_mask = np.maximum(clean_roi_mask, inner_holes.astype(np.uint8) & bbox_region)
+    # Dilate text mask 1px inside filled_interior so anti-aliased glyph halos vanish cleanly
+    halos = cv2.dilate((bg_bin == 0).astype(np.uint8) & filled_interior, np.ones((3, 3), np.uint8))
+    clean_roi_mask = np.maximum(clean_roi_mask, halos & filled_interior & bbox_region)
+
+    canvas_rgb[ry1:ry2, rx1:rx2][clean_roi_mask > 0] = bg_color
+
+    # Compute largest safe horizontal span inside filled_interior across central rows of bbox
+    mid_y1 = min(by2 - 1, by1 + max(1, (by2 - by1) // 5))
+    mid_y2 = max(mid_y1 + 1, by2 - max(1, (by2 - by1) // 5))
+    band = filled_interior[mid_y1:mid_y2, :]
+    col_ok = np.mean(band > 0, axis=0) >= 0.85
+    cx = max(0, min(col_ok.shape[0] - 1, (bx1 + bx2) // 2))
+    if col_ok[cx]:
+        lx = cx
+        while lx > 0 and col_ok[lx - 1]:
+            lx -= 1
+        rx = cx
+        while rx + 1 < col_ok.shape[0] and col_ok[rx + 1]:
+            rx += 1
+        safe_x1 = rx1 + lx + 3
+        safe_x2 = rx1 + rx - 2
+        if safe_x2 - safe_x1 >= max(bbox.width, 24):
+            draw_box = BoundingBox(
+                x=safe_x1,
+                y=bbox.y,
+                width=safe_x2 - safe_x1,
+                height=bbox.height,
+            )
+            # Also flatten inside the chosen draw_box where it stays inside filled_interior
+            dx1, dx2 = max(0, safe_x1 - rx1), min(rx2 - rx1, safe_x2 - rx1)
+            canvas_rgb[ry1 + by1 : ry1 + by2, rx1 + dx1 : rx1 + dx2][
+                filled_interior[by1:by2, dx1:dx2] > 0
+            ] = bg_color
+            return draw_box
+
+    return _expand_bubble_horizontally(
+        base_rgb, bbox, bg_color, tolerance=tolerance, max_expand=max_expand
+    )
 
 
 def _expand_bubble_horizontally(
@@ -302,24 +463,26 @@ class OpenCvPillowRenderer:
         by_id = {b.id: b for b in translated_boxes}
         canvas = base_rgb.copy()
 
-        # Pass 1: erase/clean original text regions (bubble fill or mask inpaint)
+        # Pass 1: erase/clean original text regions (flood-fill bubble clean or mask inpaint)
         render_specs: list[tuple[BoundingBox, TranslatedBox, bool, tuple[int, int, int]]] = []
         for det in detected_boxes:
             tr = by_id.get(det.id)
             if tr is None or not tr.vi.strip():
                 continue
 
-            bg_color, edge_std = _sample_edge_ring(base_rgb, det.bbox)
-            is_low_variance_bubble = (
-                edge_std < self._config.edge_variance_threshold
-                and tr.box_type != TextBoxType.SFX
+            is_bubble, bg_color = _estimate_bubble_background(
+                base_rgb,
+                det.bbox,
+                mask_arr,
+                tolerance=self._config.color_match_tolerance,
             )
-
-            if is_low_variance_bubble:
-                draw_box = _expand_bubble_horizontally(
+            if is_bubble and tr.box_type != TextBoxType.SFX:
+                draw_box = _clean_bubble_interior(
+                    canvas,
                     base_rgb,
                     det.bbox,
                     bg_color,
+                    mask_arr,
                     tolerance=self._config.color_match_tolerance,
                     max_expand=self._config.max_horizontal_expand_px,
                 )
@@ -332,26 +495,24 @@ class OpenCvPillowRenderer:
         pil_canvas = Image.fromarray(canvas, mode="RGB")
         draw = ImageDraw.Draw(pil_canvas)
 
-        # Pass 2: draw rounded bubble fills + Vietnamese text
+        # Pass 2: draw Vietnamese text cleanly into cleaned bubble or inpainted SFX region
         pad = self._config.bubble_padding_px
         for draw_box, tr, is_bubble, bg_color in render_specs:
-            if is_bubble:
-                radius = max(4, min(14, draw_box.width // 5, draw_box.height // 5))
-                draw.rounded_rectangle(
-                    [draw_box.x, draw_box.y, draw_box.x2, draw_box.y2],
-                    radius=radius,
-                    fill=bg_color,
-                )
 
             inner_w = max(16, draw_box.width - 2 * pad)
             inner_h = max(16, draw_box.height - 2 * pad)
             stroke_ratio = 0.0 if is_bubble else 0.16
+            effective_min_font = (
+                min(self._config.min_font_size, 8)
+                if inner_w < 64
+                else self._config.min_font_size
+            )
 
             layout = fit_vietnamese_text(
                 tr.vi,
                 inner_w,
                 inner_h,
-                min_font_size=self._config.min_font_size,
+                min_font_size=effective_min_font,
                 max_font_size=self._config.max_font_size,
                 line_spacing_ratio=self._config.line_spacing_ratio,
                 stroke_ratio=stroke_ratio,
@@ -415,10 +576,10 @@ class OpenCvPillowRenderer:
         if mask_arr is not None:
             local_mask = mask_arr[y1:y2, x1:x2]
             if np.any(local_mask > 0):
-                kernel = np.ones((3, 3), dtype=np.uint8)
+                kernel = np.ones((5, 5), dtype=np.uint8)
                 dilated = cv2.dilate(local_mask, kernel, iterations=1)
                 cleaned_bgr = cv2.inpaint(
-                    roi_bgr, dilated, inpaintRadius=3, flags=cv2.INPAINT_TELEA
+                    roi_bgr, dilated, inpaintRadius=4, flags=cv2.INPAINT_NS
                 )
                 canvas_rgb[y1:y2, x1:x2] = cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGB)
                 return

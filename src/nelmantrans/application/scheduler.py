@@ -10,10 +10,11 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from time import perf_counter
+from typing import Any
 
 from nelmantrans.application.diagnostic_context import bind_diagnostic_context, log_event
 from nelmantrans.application.dtos import JobPriority, PageInput, TranslatedPageArtifact
-from nelmantrans.application.use_cases import TranslatePageUseCase
+from nelmantrans.application.use_cases import TranslateBatchUseCase, TranslatePageUseCase
 
 _LOG = logging.getLogger(__name__)
 
@@ -22,28 +23,41 @@ _LOG = logging.getLogger(__name__)
 class _QueuedTask:
     priority: int
     seq: int
-    task_key: tuple[str, str, str, str] = field(compare=False, default=("", "", "", ""))
+    task_key: tuple[object, ...] = field(compare=False, default=())
     page: PageInput | None = field(compare=False, default=None)
+    pages: tuple[PageInput, ...] = field(compare=False, default=())
     force_retranslate: bool = field(compare=False, default=False)
     high_quality: bool = field(compare=False, default=False)
-    future: Future[TranslatedPageArtifact] = field(compare=False, default_factory=Future)
+    on_page_done: Callable[[int, TranslatedPageArtifact], None] | None = field(
+        compare=False, default=None
+    )
+    future: Future[Any] = field(compare=False, default_factory=Future)
     cancelled: threading.Event = field(compare=False, default_factory=threading.Event)
     is_stop: bool = field(compare=False, default=False)
     queued_at: float = field(compare=False, default_factory=perf_counter)
 
+    @property
+    def chapter_id(self) -> str:
+        if self.page is not None:
+            return self.page.chapter_id
+        if self.pages:
+            return self.pages[0].chapter_id
+        return ""
+
     def diagnostics(self) -> dict[str, str | int]:
-        assert self.page is not None
+        lead = self.page if self.page is not None else self.pages[0]
         return {
-            "job_id": f"page-{self.seq}",
-            "trace_id": self.page.trace_id or f"page-{self.seq}",
-            "chapter_id": self.page.chapter_id,
-            "page_index": self.page.page_index,
-            "generation": self.page.generation,
+            "job_id": f"batch-{self.seq}" if self.pages else f"page-{self.seq}",
+            "trace_id": lead.trace_id or f"page-{self.seq}",
+            "chapter_id": lead.chapter_id,
+            "page_index": lead.page_index,
+            "generation": lead.generation,
         }
 
 
-def _make_task_key(page: PageInput) -> tuple[str, str, str, str]:
+def _make_task_key(page: PageInput) -> tuple[object, ...]:
     return (
+        "single",
         page.chapter_id,
         page.resolved_hash(),
         page.reading_direction,
@@ -51,24 +65,39 @@ def _make_task_key(page: PageInput) -> tuple[str, str, str, str]:
     )
 
 
+def _make_batch_key(pages: tuple[PageInput, ...]) -> tuple[object, ...]:
+    lead = pages[0]
+    return (
+        "batch",
+        lead.chapter_id,
+        tuple(p.resolved_hash() for p in pages),
+        lead.reading_direction,
+        lead.source_language,
+    )
+
+
 class PrefetchScheduler:
-    """Single-worker priority queue ensuring visible pages preempt prefetch jobs."""
+    """Single-worker priority queue ensuring visible pages/batches preempt prefetch jobs."""
 
     def __init__(
         self,
         translate_use_case: TranslatePageUseCase,
         *,
+        batch_use_case: TranslateBatchUseCase | None = None,
         on_success: Callable[[TranslatedPageArtifact], None] | None = None,
         on_error: Callable[[str, JobPriority, Exception], None] | None = None,
     ) -> None:
         self._use_case = translate_use_case
+        self._batch_use_case = batch_use_case or TranslateBatchUseCase.from_single_use_case(
+            translate_use_case
+        )
         self._on_success = on_success
         self._on_error = on_error
         self._queue: queue.PriorityQueue[_QueuedTask] = queue.PriorityQueue()
         self._seq_gen = itertools.count()
         self._lock = threading.Lock()
-        self._pending_by_key: dict[tuple[str, str, str, str], _QueuedTask] = {}
-        self._inflight_by_key: dict[tuple[str, str, str, str], _QueuedTask] = {}
+        self._pending_by_key: dict[tuple[object, ...], _QueuedTask] = {}
+        self._inflight_by_key: dict[tuple[object, ...], _QueuedTask] = {}
         self._active_chapter_id: str | None = None
         self._stopped = False
         self._worker = threading.Thread(
@@ -82,7 +111,7 @@ class PrefetchScheduler:
         with self._lock:
             self._active_chapter_id = chapter_id
             for key, task in list(self._pending_by_key.items()):
-                if task.page is not None and task.page.chapter_id != chapter_id:
+                if task.chapter_id and task.chapter_id != chapter_id:
                     task.cancelled.set()
                     if not task.future.done():
                         task.future.cancel()
@@ -90,6 +119,64 @@ class PrefetchScheduler:
                     cancelled_count += 1
                     self._log_job("cancelled", task, reason="chapter_switch")
         return cancelled_count
+
+    def submit_batch(
+        self,
+        pages: tuple[PageInput, ...],
+        *,
+        priority: JobPriority = JobPriority.HIGH,
+        force_retranslate: bool = False,
+        high_quality: bool = False,
+        on_page_done: Callable[[int, TranslatedPageArtifact], None] | None = None,
+    ) -> Future[tuple[TranslatedPageArtifact, ...]]:
+        """Schedule a 1..5 page batch translation job with priority preemption and dedup."""
+        if not pages:
+            done: Future[tuple[TranslatedPageArtifact, ...]] = Future()
+            done.set_result(())
+            return done
+
+        key = _make_batch_key(pages)
+        lead = pages[0]
+        with self._lock:
+            if self._stopped:
+                log_event(_LOG, "scheduler.job.rejected", reason="shutdown")
+                fut: Future[tuple[TranslatedPageArtifact, ...]] = Future()
+                fut.set_exception(RuntimeError("PrefetchScheduler is shut down"))
+                return fut
+
+            if not force_retranslate:
+                inflight = self._inflight_by_key.get(key)
+                if inflight is not None and not inflight.cancelled.is_set() and (
+                    not high_quality or inflight.high_quality
+                ):
+                    self._log_job("deduplicated", inflight, related_trace_id=lead.trace_id)
+                    return inflight.future
+
+                existing = self._pending_by_key.get(key)
+                if existing is not None and not existing.cancelled.is_set():
+                    if existing.priority <= int(priority) and (
+                        not high_quality or existing.high_quality
+                    ):
+                        self._log_job("deduplicated", existing, related_trace_id=lead.trace_id)
+                        return existing.future
+                    existing.cancelled.set()
+                    self._log_job("superseded", existing, reason="priority_or_quality")
+
+            fut = Future()
+            task = _QueuedTask(
+                priority=int(priority),
+                seq=next(self._seq_gen),
+                task_key=key,
+                pages=pages,
+                force_retranslate=force_retranslate,
+                high_quality=high_quality,
+                on_page_done=on_page_done,
+                future=fut,
+            )
+            self._pending_by_key[key] = task
+            self._queue.put(task)
+            self._log_job("queued", task, pending_count=len(self._pending_by_key))
+            return fut
 
     def submit(
         self,
@@ -155,8 +242,12 @@ class PrefetchScheduler:
             try:
                 if item.is_stop:
                     break
-                assert item.page is not None
-                page_hash = item.page.resolved_hash()
+                is_batch = bool(item.pages)
+                if is_batch:
+                    page_hash = item.pages[0].resolved_hash()
+                else:
+                    assert item.page is not None
+                    page_hash = item.page.resolved_hash()
 
                 with self._lock:
                     current_entry = self._pending_by_key.get(item.task_key)
@@ -170,7 +261,7 @@ class PrefetchScheduler:
 
                     if (
                         self._active_chapter_id is not None
-                        and item.page.chapter_id != self._active_chapter_id
+                        and item.chapter_id != self._active_chapter_id
                     ):
                         item.cancelled.set()
                         if not item.future.done():
@@ -188,19 +279,37 @@ class PrefetchScheduler:
                         "started", item, queue_wait_ms=round((started - item.queued_at) * 1000, 2)
                     )
                     try:
-                        artifact = self._use_case.execute(
-                            item.page,
-                            force_retranslate=item.force_retranslate,
-                            high_quality=item.high_quality,
-                        )
-                        self._log_job(
-                            "finished", item, outcome="completed",
-                            duration_ms=round((perf_counter() - started) * 1000, 2),
-                        )
-                        if not item.future.done():
-                            item.future.set_result(artifact)
-                        if self._on_success is not None:
-                            self._on_success(artifact)
+                        if is_batch:
+                            artifacts = self._batch_use_case.execute(
+                                item.pages,
+                                force_retranslate=item.force_retranslate,
+                                high_quality=item.high_quality,
+                                on_page_done=item.on_page_done,
+                            )
+                            self._log_job(
+                                "finished", item, outcome="completed",
+                                duration_ms=round((perf_counter() - started) * 1000, 2),
+                            )
+                            if not item.future.done():
+                                item.future.set_result(artifacts)
+                            if self._on_success is not None:
+                                for art in artifacts:
+                                    self._on_success(art)
+                        else:
+                            assert item.page is not None
+                            artifact = self._use_case.execute(
+                                item.page,
+                                force_retranslate=item.force_retranslate,
+                                high_quality=item.high_quality,
+                            )
+                            self._log_job(
+                                "finished", item, outcome="completed",
+                                duration_ms=round((perf_counter() - started) * 1000, 2),
+                            )
+                            if not item.future.done():
+                                item.future.set_result(artifact)
+                            if self._on_success is not None:
+                                self._on_success(artifact)
                     except Exception as exc:
                         log_event(
                             _LOG, "scheduler.job.failed", level=logging.ERROR, exc_info=True,

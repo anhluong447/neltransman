@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from nelmantrans.application.catalog_use_cases import MangaDetailResult
 from nelmantrans.domain.catalog_models import (
@@ -96,6 +97,20 @@ class RemoteChapterLoadedIntent:
     series: MangaSeries | None = None
     request_id: int = 0
     page_errors: tuple[tuple[int, str], ...] = ()
+    pre_translated: tuple[tuple[int, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class UpdateChapterLoadingIntent:
+    stage: str
+    done: int = 0
+    total: int = 0
+    request_id: int = 0
+
+
+@dataclass(frozen=True)
+class CancelChapterLoadingIntent:
+    pass
 
 
 @dataclass(frozen=True)
@@ -171,6 +186,8 @@ type AppIntent = (
     | OpenRemoteChapterIntent
     | RemoteChapterLoadedIntent
     | RemoteChapterFailedIntent
+    | UpdateChapterLoadingIntent
+    | CancelChapterLoadingIntent
     | SaveReadingProgressIntent
     | UpdateSettingsIntent
     | BackFromReaderIntent

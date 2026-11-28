@@ -6,6 +6,7 @@ from nelmantrans.presentation.reader.effects import (
     ReaderEffect,
     ShowToastEffect,
     SwitchChapterSchedulerEffect,
+    TranslateBatchEffect,
     TranslatePageEffect,
     UpsertGlossaryEffect,
 )
@@ -68,6 +69,7 @@ __all__ = [
     "SwitchModeIntent",
     "ToggleFullscreenIntent",
     "ToggleSidebarIntent",
+    "TranslateBatchEffect",
     "TranslatePageEffect",
     "UpsertGlossaryEffect",
     "UpsertGlossaryIntent",

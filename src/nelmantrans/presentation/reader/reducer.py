@@ -11,6 +11,7 @@ from nelmantrans.presentation.reader.effects import (
     ReaderEffect,
     ShowToastEffect,
     SwitchChapterSchedulerEffect,
+    TranslateBatchEffect,
     TranslatePageEffect,
     UpsertGlossaryEffect,
 )
@@ -84,46 +85,104 @@ def _make_translate_effect(
     )
 
 
+BATCH_SIZE = 5
+
+
+def _make_batch_effect(
+    state: ReaderState,
+    batch_pages: list[PageViewModel],
+    *,
+    priority: JobPriority,
+    force_retranslate: bool = False,
+    high_quality: bool | None = None,
+) -> TranslateBatchEffect:
+    use_hq = state.prefer_high_quality if high_quality is None else high_quality
+    first_idx = batch_pages[0].page_index
+    return TranslateBatchEffect(
+        pages=tuple((p.page_index, p.page_hash, p.generation) for p in batch_pages),
+        series_id=state.series_id,
+        series_title=state.series_title,
+        chapter_id=state.chapter_id,
+        chapter_label=state.chapter_label,
+        source_language=state.source_language,
+        reading_direction=state.reading_direction,
+        recent_lines=_build_recent_lines(state, first_idx),
+        priority=priority,
+        force_retranslate=force_retranslate,
+        high_quality=use_hq,
+    )
+
+
 def _schedule_visible_and_prefetch(
     state: ReaderState,
     *,
-    prefetch_count: int = 2,
+    batch_size: int = BATCH_SIZE,
 ) -> tuple[ReaderState, tuple[ReaderEffect, ...]]:
+    """Keep the current 5-page batch HIGH priority and quietly roll the next 5-page batch."""
     if not state.pages:
         return state, ()
 
     effects: list[ReaderEffect] = []
     pages = list(state.pages)
+    total = len(pages)
 
-    high_indices = [state.current_index]
-    if state.mode == ReaderMode.DOUBLE and state.current_index + 1 < len(pages):
-        high_indices.append(state.current_index + 1)
+    visible_indices = [state.current_index]
+    if state.mode == ReaderMode.DOUBLE and state.current_index + 1 < total:
+        visible_indices.append(state.current_index + 1)
 
-    for idx in high_indices:
-        p = pages[idx]
-        if p.status in (PageStatus.IDLE, PageStatus.ERROR):
-            updated = replace(
-                p,
-                status=PageStatus.TRANSLATING,
-                error_message="",
-                generation=p.generation + 1,
-            )
-            pages[idx] = updated
-            effects.append(_make_translate_effect(state, updated, priority=JobPriority.HIGH))
-        elif p.status == PageStatus.TRANSLATING:
-            # Ensure priority upgrade if already queued as prefetch
-            effects.append(_make_translate_effect(state, p, priority=JobPriority.HIGH))
+    high_batch_ids = sorted({idx // batch_size for idx in visible_indices})
+    for b_idx in high_batch_ids:
+        start = b_idx * batch_size
+        end = min(total, start + batch_size)
+        to_run: list[PageViewModel] = []
+        for idx in range(start, end):
+            p = pages[idx]
+            if p.status in (PageStatus.IDLE, PageStatus.ERROR):
+                updated = replace(
+                    p,
+                    status=PageStatus.TRANSLATING,
+                    error_message="",
+                    generation=p.generation + 1,
+                )
+                pages[idx] = updated
+                to_run.append(updated)
+        if to_run:
+            effects.append(_make_batch_effect(state, to_run, priority=JobPriority.HIGH))
+        else:
+            # Upgrade any already-queued pages in this batch that are still visible
+            visible_translating = [
+                pages[idx]
+                for idx in visible_indices
+                if idx // batch_size == b_idx and pages[idx].status == PageStatus.TRANSLATING
+            ]
+            if visible_translating:
+                effects.append(
+                    _make_batch_effect(state, visible_translating, priority=JobPriority.HIGH)
+                )
 
-    last_visible = high_indices[-1]
-    for offset in range(1, prefetch_count + 1):
-        idx = last_visible + offset
-        if idx >= len(pages):
+    # Quietly prefetch the next unfinished 5-page batch so user never hits a stall
+    start_after = max(high_batch_ids) + 1
+    num_batches = (total + batch_size - 1) // batch_size
+    for b_idx in range(start_after, num_batches):
+        start = b_idx * batch_size
+        end = min(total, start + batch_size)
+        batch_slice = pages[start:end]
+        if all(p.status == PageStatus.READY for p in batch_slice):
+            continue
+        if any(p.status == PageStatus.TRANSLATING for p in batch_slice):
+            # Already translating this prefetch batch; wait until it finishes before next one
             break
-        p = pages[idx]
-        if p.status == PageStatus.IDLE:
-            updated = replace(p, status=PageStatus.TRANSLATING, generation=p.generation + 1)
-            pages[idx] = updated
-            effects.append(_make_translate_effect(state, updated, priority=JobPriority.PREFETCH))
+        idle_pages = [p for p in batch_slice if p.status == PageStatus.IDLE]
+        if idle_pages:
+            updated_batch: list[PageViewModel] = []
+            for p in idle_pages:
+                upd = replace(p, status=PageStatus.TRANSLATING, generation=p.generation + 1)
+                pages[p.page_index] = upd
+                updated_batch.append(upd)
+            effects.append(
+                _make_batch_effect(state, updated_batch, priority=JobPriority.PREFETCH)
+            )
+            break
 
     return replace(state, pages=tuple(pages)), tuple(effects)
 
@@ -160,10 +219,27 @@ def reduce_reader(
     """Pure state transition function for the manga reader MVI loop."""
     if isinstance(intent, LoadChapterIntent):
         err_map = dict(intent.page_errors)
+        pre_map = dict(intent.pre_translated)
         raw_pages: list[PageViewModel] = []
         for idx, raw in enumerate(intent.page_images):
             vm = PageViewModel.from_raw(idx, raw)
-            if idx in err_map or not raw:
+            if idx in pre_map:
+                art = pre_map[idx]
+                tr = art.translation
+                det = art.detection
+                has_total_failure = not tr.boxes and bool(tr.warnings)
+                if not has_total_failure:
+                    vm = replace(
+                        vm,
+                        has_translated=bool(art.rendered_image_bytes),
+                        detected_boxes=det.boxes,
+                        image_size=(det.image_width, det.image_height),
+                        boxes=tr.boxes,
+                        status=PageStatus.READY,
+                        from_cache=art.from_cache,
+                        warnings=tr.warnings,
+                    )
+            if vm.status != PageStatus.READY and (idx in err_map or not raw):
                 vm = replace(
                     vm,
                     status=PageStatus.ERROR,
@@ -177,6 +253,10 @@ def reduce_reader(
             if intent.prefer_high_quality is None
             else intent.prefer_high_quality
         )
+        summary = intent.chapter_summary
+        for pre_art in pre_map.values():
+            if pre_art.translation.summary:
+                summary = pre_art.translation.summary
         next_state = replace(
             state,
             series_id=intent.series_id,
@@ -191,7 +271,7 @@ def reduce_reader(
             current_index=idx,
             peek_original=False,
             glossary=intent.glossary,
-            chapter_summary=intent.chapter_summary,
+            chapter_summary=summary,
             toast_message="",
         )
         effects: list[ReaderEffect] = [
@@ -315,6 +395,8 @@ def reduce_reader(
             effects.append(LoadGlossaryEffect(series_id=state.series_id))
         if has_total_failure and idx == state.current_index:
             effects.append(ShowToastEffect(f"Lỗi dịch trang {idx + 1}: {updated.error_message}"))
+        next_state, sched_fx = _schedule_visible_and_prefetch(next_state)
+        effects.extend(sched_fx)
         return next_state, tuple(effects)
 
     if isinstance(intent, PageTranslationFailedIntent):

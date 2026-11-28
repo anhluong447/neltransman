@@ -32,6 +32,11 @@ from qfluentwidgets import (
 )
 
 from nelmantrans.domain.catalog_models import ChapterInfo
+from nelmantrans.domain.chapter_order import (
+    ChapterVariantGroup,
+    format_chapter_variant_label,
+    group_chapters_with_variants,
+)
 from nelmantrans.domain.models import GlossaryCategory, GlossaryEntry
 from nelmantrans.presentation.app.intents import (
     FilterDetailLanguageIntent,
@@ -101,9 +106,11 @@ class MangaDetailInterface(ScrollArea):
         self._get_glossary = get_glossary
         self._cover_url = ""
         self._chapter_buttons: list[PushButton] = []
+        self._chapter_combos: list[ComboBox] = []
         self._last_chapter_sig: tuple[object, ...] | None = None
         self._last_lang_options: tuple[str, ...] = ()
         self._all_chapters: tuple[ChapterInfo, ...] = ()
+        self._all_groups: tuple[ChapterVariantGroup, ...] = ()
         self._rendered_chapter_count: int = 0
         self._current_series = None
         self._current_series_id = ""
@@ -253,6 +260,7 @@ class MangaDetailInterface(ScrollArea):
         self.setWidget(self._container)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.enableTransparentBackground()
 
         self._cover_loader.cover_loaded.connect(self._on_cover_loaded)
         self.lang_filter_combo.currentIndexChanged.connect(self._on_lang_filter_changed)
@@ -430,14 +438,20 @@ class MangaDetailInterface(ScrollArea):
             self.lang_filter_combo.blockSignals(False)
 
     def _render_chapters(self, chapters: tuple[ChapterInfo, ...], *, series=None) -> None:
-        sig = tuple((c.chapter_id, c.is_readable) for c in chapters)
+        groups = group_chapters_with_variants(chapters)
+        sig = tuple(
+            (g.chapter_number, tuple((v.chapter_id, v.is_readable) for v in g.variants))
+            for g in groups
+        )
         if sig == self._last_chapter_sig:
             return
         self._last_chapter_sig = sig
         self._all_chapters = chapters
+        self._all_groups = groups
         self._current_series = series
         self._rendered_chapter_count = 0
         self._chapter_buttons.clear()
+        self._chapter_combos.clear()
 
         while self.chapters_list_layout.count():
             item = self.chapters_list_layout.takeAt(0)
@@ -445,7 +459,7 @@ class MangaDetailInterface(ScrollArea):
             if w is not None:
                 w.deleteLater()
 
-        initial_end = min(_CHAPTER_PAGE_SIZE, len(chapters))
+        initial_end = min(_CHAPTER_PAGE_SIZE, len(groups))
         self._append_chapter_cards(0, initial_end)
         self._update_chapter_footer()
         self._sync_chapter_container_geometry()
@@ -457,29 +471,63 @@ class MangaDetailInterface(ScrollArea):
 
     def _append_chapter_cards(self, start: int, end: int) -> None:
         series = self._current_series
-        for ch in self._all_chapters[start:end]:
+        for group in self._all_groups[start:end]:
             card = CardWidget(self.chapters_host)
-            card.setMinimumHeight(56)
+            card.setMinimumHeight(60)
             card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             row = QHBoxLayout(card)
             row.setContentsMargins(14, 10, 14, 10)
             row.setSpacing(10)
 
-            title_lbl = StrongBodyLabel(ch.display_label, card)
-            group_txt = ch.scanlation_group or "MangaDex"
-            meta_lbl = CaptionLabel(
-                f"[{ch.language.upper()}] • {group_txt} • {ch.pages_count} trang", card
-            )
+            title_lbl = StrongBodyLabel(group.display_label, card)
+            variant_count = len(group.variants)
+            initial_ch = group.variants[0]
+
+            def _meta_text(ch: ChapterInfo, total_v: int = variant_count) -> str:
+                grp = ch.scanlation_group or "MangaDex"
+                return (
+                    f"[{ch.language.upper()}] • {grp} • {ch.pages_count} trang"
+                    f" • {total_v} bản dịch"
+                )
+
+            meta_lbl = CaptionLabel(_meta_text(initial_ch), card)
             meta_lbl.setStyleSheet(f"color: {PALETTE.text_secondary};")
 
-            btn = PushButton("Đọc" if ch.is_readable else "Ngoài MangaDex", card)
-            btn.setEnabled(ch.is_readable)
-            if ch.is_readable:
-                btn.clicked.connect(
-                    lambda _checked=False, chapter=ch, ser=series: self._store.dispatch(
-                        OpenRemoteChapterIntent(chapter, series=ser)
-                    )
-                )
+            variant_combo = ComboBox(card)
+            variant_combo.setMinimumWidth(210)
+            for v in group.variants:
+                variant_combo.addItem(format_chapter_variant_label(v), userData=v)
+
+            btn = PushButton("Đọc" if initial_ch.is_readable else "Ngoài MangaDex", card)
+            btn.setEnabled(initial_ch.is_readable)
+
+            def _on_variant_changed(
+                _idx: int,
+                combo: ComboBox = variant_combo,
+                m_lbl: CaptionLabel = meta_lbl,
+                read_btn: PushButton = btn,
+            ) -> None:
+                chosen = combo.currentData()
+                if not isinstance(chosen, ChapterInfo):
+                    return
+                m_lbl.setText(_meta_text(chosen))
+                read_btn.setText("Đọc" if chosen.is_readable else "Ngoài MangaDex")
+                read_btn.setEnabled(chosen.is_readable)
+
+            def _on_read_clicked(
+                _checked: bool = False,
+                combo: ComboBox = variant_combo,
+                fallback: ChapterInfo = initial_ch,
+                ser=series,
+            ) -> None:
+                chosen = combo.currentData()
+                target = chosen if isinstance(chosen, ChapterInfo) else fallback
+                if target.is_readable:
+                    self._store.dispatch(OpenRemoteChapterIntent(target, series=ser))
+
+            variant_combo.currentIndexChanged.connect(_on_variant_changed)
+            btn.clicked.connect(_on_read_clicked)
+            self._chapter_combos.append(variant_combo)
             self._chapter_buttons.append(btn)
 
             col = QVBoxLayout()
@@ -487,12 +535,14 @@ class MangaDetailInterface(ScrollArea):
             col.addWidget(title_lbl)
             col.addWidget(meta_lbl)
             row.addLayout(col, 1)
+            row.addWidget(variant_combo)
             row.addWidget(btn)
             self.chapters_list_layout.addWidget(card)
         self._rendered_chapter_count = end
 
     def _update_chapter_footer(self) -> None:
-        total = len(self._all_chapters)
+        total = len(self._all_groups)
+        total_variants = len(self._all_chapters)
         if total == 0:
             self.chapters_status_label.setText(
                 "Không có chương đọc trực tiếp trên MangaDex cho bộ lọc hiện tại. "
@@ -502,12 +552,12 @@ class MangaDetailInterface(ScrollArea):
             return
 
         self.chapters_status_label.setText(
-            f"Hiển thị {self._rendered_chapter_count} / {total} chương"
+            f"Hiển thị {self._rendered_chapter_count} / {total} tập ({total_variants} bản dịch)"
         )
         remaining = total - self._rendered_chapter_count
         if remaining > 0:
             self.load_more_btn.setText(
-                f"Tải thêm chương ({self._rendered_chapter_count}/{total})"
+                f"Tải thêm tập ({self._rendered_chapter_count}/{total})"
             )
             self.load_more_btn.show()
         else:
@@ -515,7 +565,7 @@ class MangaDetailInterface(ScrollArea):
 
     def _on_load_more_chapters(self) -> None:
         next_end = min(
-            self._rendered_chapter_count + _CHAPTER_PAGE_SIZE, len(self._all_chapters)
+            self._rendered_chapter_count + _CHAPTER_PAGE_SIZE, len(self._all_groups)
         )
         if next_end > self._rendered_chapter_count:
             self._append_chapter_cards(self._rendered_chapter_count, next_end)

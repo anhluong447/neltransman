@@ -4,10 +4,51 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
+from dataclasses import dataclass
 
 from nelmantrans.domain.catalog_models import ChapterInfo
 
 _NUMERIC_PARTS_RE = re.compile(r"\d+(?:\.\d+)?")
+_LANG_ORDER = (
+    "vi",
+    "en",
+    "ja",
+    "zh",
+    "zh-hk",
+    "ko",
+    "fr",
+    "es",
+    "es-la",
+    "pt-br",
+    "ru",
+    "id",
+    "th",
+)
+
+
+@dataclass(frozen=True)
+class ChapterVariantGroup:
+    """All available language/scanlation translations sharing the same chapter number."""
+
+    chapter_number: str
+    title: str
+    variants: tuple[ChapterInfo, ...]
+
+    @property
+    def display_label(self) -> str:
+        num = self.chapter_number.strip() or "?"
+        base = f"Ch. {num}"
+        if self.title.strip():
+            return f"{base} — {self.title.strip()}"
+        return base
+
+
+def format_chapter_variant_label(chapter: ChapterInfo) -> str:
+    """Format a chapter variant concisely for selection dropdowns (e.g. 'EN - Nhóm A')."""
+    lang = (chapter.language.strip() or "?").upper()
+    group = chapter.scanlation_group.strip() or "MangaDex"
+    suffix = f" ({chapter.pages_count} tr)" if chapter.is_readable else " (Ngoài MangaDex)"
+    return f"{lang} - {group}{suffix}"
 
 
 def chapter_sort_key(chapter: ChapterInfo) -> tuple[int, tuple[float, ...], str, str]:
@@ -67,3 +108,87 @@ def group_chapters(
     chosen.extend(oneshots)
     chosen.sort(key=chapter_sort_key)
     return tuple(chosen)
+
+
+def _variant_sort_key(
+    ch: ChapterInfo,
+    *,
+    preferred_language: str,
+    preferred_group: str,
+) -> tuple[object, ...]:
+    lang = ch.language.strip().casefold()
+    pref_l = preferred_language.strip().casefold()
+    pref_g = preferred_group.strip().casefold()
+    lang_rank = (
+        0
+        if (pref_l and lang == pref_l)
+        else (1 + _LANG_ORDER.index(lang) if lang in _LANG_ORDER else 1 + len(_LANG_ORDER))
+    )
+    group_name = ch.scanlation_group.strip().casefold()
+    group_pref = 0 if (pref_g and group_name == pref_g) else 1
+    return (
+        0 if ch.is_readable else 1,
+        lang_rank,
+        lang,
+        group_pref,
+        group_name,
+        -ch.pages_count,
+        ch.chapter_id,
+    )
+
+
+def group_chapters_with_variants(
+    chapters: Iterable[ChapterInfo],
+    *,
+    preferred_language: str = "",
+    preferred_group: str = "",
+    readable_only: bool = False,
+) -> tuple[ChapterVariantGroup, ...]:
+    """Group all translations of the same chapter number while keeping variant choices."""
+    pref_lang = preferred_language.strip().casefold()
+    filtered = [
+        ch
+        for ch in chapters
+        if (not pref_lang or ch.language.strip().casefold() == pref_lang)
+        and (not readable_only or ch.is_readable)
+    ]
+
+    by_number: dict[str, list[ChapterInfo]] = {}
+    oneshots: list[ChapterInfo] = []
+    for ch in filtered:
+        num = ch.chapter_number.strip()
+        if not num:
+            oneshots.append(ch)
+        else:
+            by_number.setdefault(num, []).append(ch)
+
+    groups: list[ChapterVariantGroup] = []
+    for num, raw_variants in by_number.items():
+        ordered = tuple(
+            sorted(
+                raw_variants,
+                key=lambda c: _variant_sort_key(
+                    c, preferred_language=preferred_language, preferred_group=preferred_group
+                ),
+            )
+        )
+        title = next((c.title.strip() for c in ordered if c.title.strip()), "")
+        groups.append(
+            ChapterVariantGroup(
+                chapter_number=num,
+                title=title,
+                variants=ordered,
+            )
+        )
+
+    for ch in oneshots:
+        groups.append(
+            ChapterVariantGroup(
+                chapter_number=ch.chapter_number,
+                title=ch.title.strip(),
+                variants=(ch,),
+            )
+        )
+
+    groups.sort(key=lambda g: chapter_sort_key(g.variants[0]))
+    return tuple(groups)

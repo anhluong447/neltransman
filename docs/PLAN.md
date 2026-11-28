@@ -287,6 +287,45 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
   `WinError 10013` khi kết nối qua HTTPX. Chưa đánh giá lượt dịch qua dịch vụ
   `agy` thực trong môi trường này.
 
+## Giai đoạn 5 — Pipeline Batch-5, xóa bong bóng & Reader UX (M12)
+
+- **M12 (`m12-batch5-pipeline-ux`)** nâng cấp trọn luồng đọc theo yêu cầu thực tế
+  theo kiến trúc [tổng quan v2](2026-11-28-reader-pipeline-v2.md) và
+  [plan M12](superpowers/plans/2026-11-28-batch5-pipeline-ux-overhaul.md):
+  - **Chọn tập theo từng chương (`Detail`)**: gộp các bản dịch cùng số chương
+    thành một dòng với `ComboBox` (`EN - Nhóm A`, `EN - Nhóm B`, `VI - ...`) và nút
+    `Đọc` cập nhật theo lựa chọn hiện tại.
+  - **Màn hình Loading & Cổng Batch-5**: khi bấm `Đọc`, app chuyển sang
+    `AppScreen.LOADING` (`LoadingInterface` có nút hủy), tải trang, chạy ONNX
+    detect, bỏ qua trang bìa/0-box khỏi lượt gọi `agy`, gom tối đa 5 trang có
+    chữ thành một lệnh `TranslateBatchUseCase` (`manga_batch_translation.schema.json`),
+    render xong 5 trang đầu mới mở Reader, và tiếp tục nạp ngầm các lô 5 trang
+    tiếp theo (bao gồm phần dư 1–4 trang cuối) qua `PrefetchScheduler.submit_batch`.
+  - **Xóa bong bóng & render trực tiếp (`PIPELINE_VERSION = 3`)**: ước lượng nền
+    bong bóng + connected-component interior cleaning bảo toàn viền đen của thoại,
+    bổ sung `INPAINT_NS` cho SFX và co cỡ chữ linh hoạt cho khung dọc hẹp.
+  - **Reader UX "1 phát ăn luôn"**: gỡ popup chỉnh từng khung khi click bong bóng;
+    sửa `FadePageCanvas` z-order/opacity và `ScrollArea` nền tối đồng nhất; giữ
+    tiêu điểm bàn phím cho phím mũi tên/Space; rê chuột gọi HUD, 1 click ẩn/hiện
+    HUD; và hiện `corner_loading_pill` ở góc trên phải nếu người đọc tua nhanh
+    hơn lô đang dịch ngầm.
+
+### Kiểm chứng hậu milestone M12
+
+- **Kiểm tra tĩnh & bộ test tự động**: `ruff check src tests benchmarks` đạt
+  (`All checks passed!`); toàn bộ bộ test offline đạt **100 passed, 1 skipped**
+  (bao gồm unit tests `test_batch_pipeline.py`, `test_packaging_and_paths.py`,
+  integration, E2E và UI interaction).
+- **Kiểm thử MangaDex live (`NELMANTRANS_LIVE_TEST=1`)**:
+  `test_live_mangadex_explore_detail_reader_and_library_flow` đạt **1 passed**
+  (11.39s) qua luồng Explore -> Search -> Detail variant ComboBox -> Loading ->
+  MangaDex@Home -> Reader -> Library -> History.
+- **Kiểm chứng tương tác trực quan E2E**: chạy `MainWindow` với ONNX
+  `ComicTextDetectorOnnx` thật trên `sample_page_01.jpg`, chụp và đối chiếu
+  trực quan từng màn hình (Explore, Detail dropdown, Loading gate, Reader trang
+  đã xóa bong bóng & điền tiếng Việt kèm HUD, tua nhanh hiện `corner_loading_pill`
+  và tự biến mất + fade-in khi batch 2 hoàn tất).
+
 ## Phụ lục: Kết quả Phase 0 Benchmark (M0)
 
 Đã chạy thực tế trên `benchmarks/data/sample_page_01_som.jpg` (6 box) và `sample_page_02_som.jpg` (4 box) bằng `benchmarks/bench_agy_manga.py` với `gemini-3.8-flash-low` (`--effort low`, `--disable-slash-commands`, `--json-schema`, `--add-dir`).

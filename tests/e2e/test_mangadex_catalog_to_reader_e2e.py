@@ -264,7 +264,7 @@ def test_mangadex_catalog_to_zen_reader_full_e2e(qtbot, tmp_path: Path, diagnost
 
         ch = app_store.state.selected_detail.chapters[0]
         app_store.dispatch(OpenRemoteChapterIntent(ch))
-        qtbot.waitUntil(lambda: app_store.state.screen == AppScreen.READER, timeout=3000)
+        qtbot.waitUntil(lambda: app_store.state.screen == AppScreen.READER, timeout=20000)
         qtbot.waitUntil(
             lambda: all(p.status == PageStatus.READY for p in reader_store.state.pages),
             timeout=20000,

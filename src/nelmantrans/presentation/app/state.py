@@ -21,6 +21,7 @@ class AppScreen(StrEnum):
     LIBRARY = "library"
     HISTORY = "history"
     DETAIL = "detail"
+    LOADING = "loading"
     READER = "reader"
     SETTINGS = "settings"
 
@@ -50,6 +51,10 @@ class AppState:
     detail_language_filter: str = ""
     chapter_loading: bool = False
     chapter_request_id: int = 0
+    loading_title: str = ""
+    loading_stage: str = ""
+    loading_done: int = 0
+    loading_total: int = 0
     active_series: MangaSeries | None = None
     active_chapter: ChapterInfo | None = None
     active_chapter_list: tuple[ChapterInfo, ...] = ()

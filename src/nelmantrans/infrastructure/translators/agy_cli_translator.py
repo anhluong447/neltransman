@@ -17,15 +17,17 @@ from typing import Any
 
 from nelmantrans.domain.glossary import select_relevant_glossary
 from nelmantrans.domain.models import (
+    BatchTranslationItem,
     DetectedBox,
     PageTranslationResult,
     TranslationContext,
 )
-from nelmantrans.domain.validation import parse_translation_payload
+from nelmantrans.domain.validation import parse_batch_translation_payload, parse_translation_payload
 from nelmantrans.infrastructure.diagnostics.records import log_event
-from nelmantrans.resources import get_translation_schema_path
+from nelmantrans.resources import get_batch_translation_schema_path, get_translation_schema_path
 
 _DEFAULT_SCHEMA_PATH = get_translation_schema_path()
+_DEFAULT_BATCH_SCHEMA_PATH = get_batch_translation_schema_path()
 _LOG = logging.getLogger(__name__)
 
 
@@ -38,6 +40,7 @@ class AgyTranslatorConfig:
     hq_model: str = "gemini-4-neon-medium"
     hq_effort: str = "medium"
     schema_path: Path = _DEFAULT_SCHEMA_PATH
+    batch_schema_path: Path = _DEFAULT_BATCH_SCHEMA_PATH
     work_dir: Path | None = None
     max_turns_per_session: int = 12
     turn_timeout_seconds: float = 90.0
@@ -290,6 +293,63 @@ def build_manga_translation_prompt(
     )
 
 
+def build_manga_batch_translation_prompt(
+    *,
+    items: tuple[tuple[int, Path, tuple[DetectedBox, ...]], ...],
+    context: TranslationContext,
+) -> str:
+    """Build one cohesive multi-page Set-of-Mark translation prompt for up to 5 pages."""
+    selected_glossary = select_relevant_glossary(
+        context.glossary,
+        hints=(context.chapter_summary, *context.recent_lines),
+        limit=40,
+    )
+    glossary_items = [
+        {"src": g.src, "vi": g.vi, "category": g.category.value, "note": g.note}
+        for g in selected_glossary
+    ]
+    glossary_json = json.dumps(glossary_items, ensure_ascii=False)
+    summary_text = context.chapter_summary.strip() or "(Chưa có tóm tắt chương)"
+    recent_text = (
+        "\n".join(f"- {line}" for line in context.recent_lines[-6:])
+        if context.recent_lines
+        else "(Chưa có câu thoại gần đây)"
+    )
+    lang_hint = _SOURCE_LANG_LABELS.get(
+        context.source_language.lower(),
+        "ngôn ngữ gốc trên ảnh (tự động nhận diện Nhật/Anh/Trung/Hàn)",
+    )
+    order_hint = (
+        "trái sang phải, trên xuống dưới"
+        if context.reading_direction.lower() == "ltr"
+        else "phải sang trái, trên xuống dưới"
+    )
+    pages_desc = "\n".join(
+        f"- page_index={pidx}: file ảnh `{img_p}` | "
+        f"các box ID ({order_hint}): {[b.id for b in bxs]}"
+        for pidx, img_p, bxs in items
+    )
+    return (
+        "Bạn là biên dịch viên truyện tranh chuyên nghiệp sang tiếng Việt tự nhiên, "
+        "xưng hô thống nhất xuyên suốt các trang, đúng vai vế và cảm xúc nhân vật.\n"
+        f"Bộ truyện: {context.series_title} | Chương: {context.chapter_label}\n"
+        f"Ngôn ngữ nguồn: {lang_hint}\n"
+        f"Tóm tắt chương hiện tại: {summary_text}\n"
+        f"Các câu gần nhất trước lô này:\n{recent_text}\n"
+        f"Glossary bộ truyện: {glossary_json}\n"
+        f"Danh sách {len(items)} trang cần dịch trong lô này:\n{pages_desc}\n"
+        "Yêu cầu:\n"
+        "- Trả về mảng `pages` chứa ĐỦ tất cả `page_index` được liệt kê ở trên.\n"
+        "- Với mỗi trang, chỉ dịch đúng các box ID đã liệt kê và giữ nguyên ID.\n"
+        "- Phân loại `type`: `dialogue`, `sfx`, hoặc `narration`.\n"
+        "- Chép ngắn gọn chữ gốc vào `src` và dịch tự nhiên sang tiếng Việt vào `vi`.\n"
+        "- KHÔNG bọc SFX hay thoại bằng ký tự markdown như `*...*` hay `**...**`.\n"
+        "- Cập nhật `chapter_summary` và `glossary_updates` nếu xuất hiện tên riêng/"
+        "thuật ngữ mới.\n"
+        "- Chỉ trả về JSON khớp schema, không thêm lời giải thích."
+    )
+
+
 class AgyCliTranslator:
     """PageTranslatorPort adapter backed by persistent agy CLI stream-json workers."""
 
@@ -308,7 +368,7 @@ class AgyCliTranslator:
                     stale.unlink(missing_ok=True)
             except OSError:
                 pass
-        self._workers: dict[tuple[str, str], _StreamWorker] = {}
+        self._workers: dict[tuple[str, str, str], _StreamWorker] = {}
         self._lock = threading.Lock()
         self.last_metrics: TurnMetrics | None = None
 
@@ -330,8 +390,10 @@ class AgyCliTranslator:
         shutil.copy2(resolved, staged)
         return staged, staged
 
-    def _get_or_reset_worker(self, model: str, effort: str) -> tuple[_StreamWorker, bool]:
-        key = (model, effort)
+    def _get_or_reset_worker(
+        self, model: str, effort: str, *, schema_mode: str = "single"
+    ) -> tuple[_StreamWorker, bool]:
+        key = (model, effort, schema_mode)
         worker = self._workers.get(key)
         reset_triggered = False
 
@@ -344,19 +406,24 @@ class AgyCliTranslator:
             reset_triggered = True
 
         if worker is None:
+            schema_p = (
+                self._config.batch_schema_path
+                if schema_mode == "batch"
+                else self._config.schema_path
+            )
             worker = _StreamWorker(
                 command=self._config.command,
                 model=model,
                 effort=effort,
-                schema_path=self._config.schema_path,
+                schema_path=schema_p,
                 allowed_dir=self._work_dir,
             )
             self._workers[key] = worker
 
         return worker, reset_triggered
 
-    def _drop_worker(self, model: str, effort: str) -> None:
-        key = (model, effort)
+    def _drop_worker(self, model: str, effort: str, *, schema_mode: str = "single") -> None:
+        key = (model, effort, schema_mode)
         worker = self._workers.pop(key, None)
         if worker is not None:
             worker.close()
@@ -396,7 +463,9 @@ class AgyCliTranslator:
                 for attempt in range(2):
                     started = time.perf_counter()
                     try:
-                        worker, reset_triggered = self._get_or_reset_worker(model, effort)
+                        worker, reset_triggered = self._get_or_reset_worker(
+                            model, effort, schema_mode="single"
+                        )
                     except Exception:
                         log_event(
                             _LOG, "agy.worker.start_failed", level=logging.ERROR,
@@ -464,7 +533,7 @@ class AgyCliTranslator:
                             **worker.diagnostics(),
                         )
                         last_exc = exc
-                        self._drop_worker(model, effort)
+                        self._drop_worker(model, effort, schema_mode="single")
                         if attempt == 1:
                             break
 
@@ -479,6 +548,137 @@ class AgyCliTranslator:
         finally:
             if temp_copy is not None:
                 temp_copy.unlink(missing_ok=True)
+
+    def translate_batch(
+        self,
+        items: tuple[BatchTranslationItem, ...],
+        context: TranslationContext,
+        *,
+        high_quality: bool = False,
+    ) -> dict[int, PageTranslationResult]:
+        """Translate a batch of 1..5 non-empty pages in a single agy turn."""
+        if not items:
+            return {}
+        if len(items) == 1:
+            it = items[0]
+            return {
+                it.page_index: self.translate_page(
+                    it.annotated_image_path,
+                    it.boxes,
+                    context,
+                    it.page_hash,
+                    high_quality=high_quality,
+                )
+            }
+
+        model = self._config.hq_model if high_quality else self._config.live_model
+        effort = self._config.hq_effort if high_quality else self._config.live_effort
+        staged_entries: list[tuple[int, Path, tuple[DetectedBox, ...]]] = []
+        temp_copies: list[Path] = []
+        for it in items:
+            staged_p, tmp_p = self._stage_image_if_needed(Path(it.annotated_image_path))
+            if tmp_p is not None:
+                temp_copies.append(tmp_p)
+            staged_entries.append((it.page_index, staged_p, it.boxes))
+
+        page_specs = tuple(
+            (it.page_index, it.page_hash, tuple(b.id for b in it.boxes)) for it in items
+        )
+        prompt = build_manga_batch_translation_prompt(
+            items=tuple(staged_entries),
+            context=context,
+        )
+        results: dict[int, PageTranslationResult] | None = None
+        last_exc: Exception | None = None
+        batch_timeout = max(self._config.turn_timeout_seconds, 120.0)
+        try:
+            with self._lock:
+                for attempt in range(2):
+                    started = time.perf_counter()
+                    try:
+                        worker, reset_triggered = self._get_or_reset_worker(
+                            model, effort, schema_mode="batch"
+                        )
+                    except Exception:
+                        log_event(
+                            _LOG, "agy.worker.start_failed", level=logging.ERROR,
+                            model=model, effort=effort, attempt=attempt + 1, exc_info=True,
+                        )
+                        raise
+                    log_event(
+                        _LOG, "agy.batch.started", attempt=attempt + 1, model=model,
+                        effort=effort, page_count=len(items), session_reused=not reset_triggered,
+                    )
+                    try:
+                        result_obj, delta_usage, wall_s, cli_s = worker.send_turn(
+                            prompt, timeout_seconds=batch_timeout
+                        )
+                        self.last_metrics = TurnMetrics(
+                            model=model,
+                            effort=effort,
+                            wall_seconds=wall_s,
+                            cli_delta_seconds=cli_s,
+                            input_tokens=delta_usage["input_tokens"],
+                            cached_tokens=delta_usage["cache_read_tokens"],
+                            output_tokens=delta_usage["output_tokens"],
+                            thinking_tokens=delta_usage["thinking_tokens"],
+                            turn_in_session=worker.turns_completed,
+                            session_reset_triggered=reset_triggered,
+                        )
+                        raw_payload = result_obj.get("structured_output")
+                        if raw_payload is None:
+                            raw_payload = result_obj.get("response", "")
+                        results = parse_batch_translation_payload(
+                            raw_payload, page_specs=page_specs, model_used=model
+                        )
+                        log_event(
+                            _LOG, "agy.batch.finished",
+                            duration_ms=round(wall_s * 1000, 2),
+                            cli_duration_ms=round(cli_s * 1000, 2),
+                            page_count=len(items),
+                            completed_pages=sum(1 for r in results.values() if r.boxes),
+                        )
+                        break
+                    except (RuntimeError, TimeoutError) as exc:
+                        log_event(
+                            _LOG, "agy.batch.failed", level=logging.WARNING, exc_info=True,
+                            model=model, attempt=attempt + 1, page_count=len(items),
+                            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                        )
+                        last_exc = exc
+                        self._drop_worker(model, effort, schema_mode="batch")
+                        if attempt == 1:
+                            break
+        finally:
+            for tmp_p in temp_copies:
+                tmp_p.unlink(missing_ok=True)
+
+        if results is None:
+            results = {
+                it.page_index: PageTranslationResult(
+                    page_hash=it.page_hash,
+                    boxes=(),
+                    summary=context.chapter_summary,
+                    glossary_updates=(),
+                    model_used=model,
+                    warnings=(f"agy batch failed: {last_exc}",),
+                    status="partial",
+                )
+                for it in items
+            }
+
+        # Fallback single-page retry ONLY for pages inside the batch that returned 0 boxes
+        for it in items:
+            cur = results.get(it.page_index)
+            if cur is None or not cur.boxes:
+                results[it.page_index] = self.translate_page(
+                    it.annotated_image_path,
+                    it.boxes,
+                    context,
+                    it.page_hash,
+                    high_quality=high_quality,
+                )
+        return results
 
     def close(self) -> None:
         """Close all persistent agy workers and clean up staged temp workspace if owned."""

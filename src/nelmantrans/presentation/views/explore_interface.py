@@ -96,6 +96,7 @@ class ExploreInterface(ScrollArea):
         self.setWidget(self._container)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.enableTransparentBackground()
 
         self.search_btn.clicked.connect(self._emit_search)
         self.search_edit.searchSignal.connect(lambda _txt: self._emit_search())

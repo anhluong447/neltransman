@@ -23,6 +23,7 @@ class LoadChapterIntent:
     chapter_summary: str = ""
     prefer_high_quality: bool | None = None
     page_errors: tuple[tuple[int, str], ...] = ()
+    pre_translated: tuple[tuple[int, TranslatedPageArtifact], ...] = ()
 
 
 @dataclass(frozen=True)

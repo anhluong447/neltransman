@@ -1,14 +1,15 @@
-"""Zen Manga Reader interface with auto-hiding floating HUD and click-on-bubble Flyout."""
+"""Zen Manga Reader interface with easy-to-wake HUD, arrow key navigation, and corner loader."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer
 from PySide6.QtGui import QFocusEvent, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
+    QLineEdit,
     QScrollArea,
     QSlider,
     QTableWidgetItem,
@@ -19,9 +20,7 @@ from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
     ComboBox,
-    Flyout,
-    FlyoutAnimationType,
-    FlyoutViewBase,
+    IndeterminateProgressRing,
     InfoBar,
     InfoBarPosition,
     LineEdit,
@@ -31,30 +30,30 @@ from qfluentwidgets import (
     TableWidget,
 )
 
-from nelmantrans.domain.geometry import find_box_at_point, widget_point_to_image_point
 from nelmantrans.domain.models import GlossaryCategory, GlossaryEntry
 from nelmantrans.presentation.reader.effects import ReaderEffect, ShowToastEffect
 from nelmantrans.presentation.reader.intents import (
-    EditBoxIntent,
     NavigateToPageIntent,
     NextPageIntent,
     PrevPageIntent,
     RetranslateCurrentPageIntent,
-    RetranslatePageIntent,
     SetPeekOriginalIntent,
     SwitchModeIntent,
     UpsertGlossaryIntent,
 )
-from nelmantrans.presentation.reader.state import PageViewModel, ReaderMode, ReaderState
+from nelmantrans.presentation.reader.state import (
+    PageStatus,
+    PageViewModel,
+    ReaderMode,
+    ReaderState,
+)
 from nelmantrans.presentation.reader.store import ReaderStore
 from nelmantrans.presentation.theme import PALETTE
 from nelmantrans.presentation.views.reader_window import FadePageCanvas
 
 
 class ZenFadeCanvas(FadePageCanvas):
-    """FadePageCanvas with accurate letterboxed click-to-bubble hit-testing."""
-
-    bubble_clicked = Signal(int, int, QPoint)
+    """FadePageCanvas configured with full mouse tracking for parent HUD wake."""
 
     def __init__(
         self,
@@ -65,84 +64,40 @@ class ZenFadeCanvas(FadePageCanvas):
         super().__init__(parent, image_resolver=image_resolver)
         self._page_vm: PageViewModel | None = None
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
     def set_page(self, page: PageViewModel, *, peek_original: bool) -> None:
         self._page_vm = page
         super().set_page(page, peek_original=peek_original)
 
-    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        if (
-            event.button() == Qt.MouseButton.LeftButton
-            and self._page_vm is not None
-            and self._page_vm.detected_boxes
-        ):
-            img_w, img_h = self._page_vm.image_size
-            if img_w <= 0 or img_h <= 0:
-                if not self._orig_pixmap.isNull():
-                    img_w = self._orig_pixmap.width()
-                    img_h = self._orig_pixmap.height()
-            pos = event.position()
-            mapped = widget_point_to_image_point(
-                pos.x(), pos.y(), self.width(), self.height(), img_w, img_h
-            )
-            if mapped is not None:
-                hit = find_box_at_point(self._page_vm.detected_boxes, mapped[0], mapped[1])
-                if hit is not None:
-                    self.bubble_clicked.emit(
-                        self._page_vm.page_index,
-                        hit.id,
-                        event.globalPosition().toPoint(),
-                    )
-                    event.accept()
-                    return
-        super().mousePressEvent(event)
 
+class _ReaderScrollArea(QScrollArea):
+    """Scroll area that never steals Left/Right/PageUp/PageDown/Space from the reader."""
 
-class _BubbleEditFlyoutView(FlyoutViewBase):
-    """Lightweight Fluent flyout content for editing a clicked bubble inline."""
-
-    def __init__(
-        self,
-        *,
-        box_id: int,
-        src_text: str,
-        vi_text: str,
-        on_save: Callable[[str], None],
-        on_retranslate: Callable[[], None],
-        parent: QWidget | None = None,
-    ) -> None:
+    def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setFixedWidth(320)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 12, 14, 12)
-        layout.setSpacing(8)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.viewport().setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMouseTracking(True)
+        self.viewport().setMouseTracking(True)
 
-        layout.addWidget(StrongBodyLabel(f"Chỉnh sửa khung [{box_id}]", self))
-        if src_text:
-            src_lbl = CaptionLabel(f"Gốc: {src_text}", self)
-            src_lbl.setWordWrap(True)
-            src_lbl.setStyleSheet(f"color: {PALETTE.text_secondary};")
-            layout.addWidget(src_lbl)
-
-        self.edit_input = LineEdit(self)
-        self.edit_input.setText(vi_text)
-        self.edit_input.setPlaceholderText("Nhập bản dịch tiếng Việt...")
-        layout.addWidget(self.edit_input)
-
-        btn_row = QHBoxLayout()
-        self.retranslate_btn = PushButton("Dịch lại Pro", self)
-        self.save_btn = PrimaryPushButton("Lưu & Render", self)
-        self.save_btn.clicked.connect(lambda: on_save(self.edit_input.text()))
-        self.edit_input.returnPressed.connect(lambda: on_save(self.edit_input.text()))
-        self.retranslate_btn.clicked.connect(on_retranslate)
-        btn_row.addWidget(self.retranslate_btn)
-        btn_row.addStretch(1)
-        btn_row.addWidget(self.save_btn)
-        layout.addLayout(btn_row)
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if event.key() in (
+            Qt.Key.Key_Left,
+            Qt.Key.Key_Right,
+            Qt.Key.Key_PageUp,
+            Qt.Key.Key_PageDown,
+            Qt.Key.Key_Space,
+            Qt.Key.Key_Home,
+            Qt.Key.Key_End,
+        ):
+            event.ignore()
+            return
+        super().keyPressEvent(event)
 
 
 class ZenReaderInterface(QWidget):
-    """Distraction-free Zen Manga Reader with floating auto-hide HUD and bubble Flyout."""
+    """Distraction-free Zen Manga Reader with responsive HUD, arrow nav, and corner loader."""
 
     def __init__(
         self,
@@ -151,7 +106,7 @@ class ZenReaderInterface(QWidget):
         on_back: Callable[[], None],
         on_next_chapter: Callable[[], None],
         on_prev_chapter: Callable[[], None],
-        hud_idle_ms: int = 2200,
+        hud_idle_ms: int = 3200,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -163,10 +118,6 @@ class ZenReaderInterface(QWidget):
         self._hud_idle_ms = hud_idle_ms
         self._drawer_open = False
         self._last_glossary: tuple[GlossaryEntry, ...] = ()
-        self._active_flyout: Flyout | None = None
-        self._active_edit_input: LineEdit | None = None
-        self._active_save_btn: PrimaryPushButton | None = None
-        self._active_retranslate_btn: PushButton | None = None
         self._syncing_scroll = False
         self._scrolling_from_user = False
         self._last_rendered_index = -1
@@ -181,13 +132,13 @@ class ZenReaderInterface(QWidget):
         outer.setSpacing(0)
 
         # Scrollable manga viewport
-        self.scroll_area = QScrollArea(self)
+        self.scroll_area = _ReaderScrollArea(self)
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-        self.scroll_area.setMouseTracking(True)
 
         self.viewport_container = QWidget(self.scroll_area)
         self.viewport_container.setMouseTracking(True)
+        self.viewport_container.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.viewport_layout = QVBoxLayout(self.viewport_container)
         self.viewport_layout.setContentsMargins(0, 0, 0, 0)
         self.viewport_layout.setSpacing(6)
@@ -195,6 +146,7 @@ class ZenReaderInterface(QWidget):
         self._canvases: list[ZenFadeCanvas] = []
         self._page_row_widget = QWidget(self.viewport_container)
         self._page_row_widget.setMouseTracking(True)
+        self._page_row_widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._page_row_layout = QHBoxLayout(self._page_row_widget)
         self._page_row_layout.setContentsMargins(0, 0, 0, 0)
         self._page_row_layout.setSpacing(6)
@@ -202,6 +154,15 @@ class ZenReaderInterface(QWidget):
 
         self.scroll_area.setWidget(self.viewport_container)
         outer.addWidget(self.scroll_area, 1)
+
+        # Install eventFilter on viewport & containers so mouse/click/key events never get lost
+        for watched in (
+            self.scroll_area,
+            self.scroll_area.viewport(),
+            self.viewport_container,
+            self._page_row_widget,
+        ):
+            watched.installEventFilter(self)
 
         # Optional collapsible Glossary / Info Drawer
         self.drawer_panel = QFrame(self)
@@ -234,6 +195,7 @@ class ZenReaderInterface(QWidget):
 
         # Floating Top HUD Overlay (parented directly to self)
         self.top_hud = QFrame(self)
+        self.top_hud.setMouseTracking(True)
         self.top_hud.setStyleSheet(
             "QFrame { background-color: rgba(24, 26, 32, 232); "
             f"border: 1px solid {PALETTE.border_subtle}; border-radius: 10px; }}"
@@ -273,6 +235,7 @@ class ZenReaderInterface(QWidget):
 
         # Floating Bottom HUD Overlay
         self.bottom_hud = QFrame(self)
+        self.bottom_hud.setMouseTracking(True)
         self.bottom_hud.setStyleSheet(
             "QFrame { background-color: rgba(24, 26, 32, 232); "
             f"border: 1px solid {PALETTE.border_subtle}; border-radius: 10px; }}"
@@ -294,6 +257,23 @@ class ZenReaderInterface(QWidget):
         bot_l.addWidget(self.page_slider, 1)
         bot_l.addWidget(self.next_page_btn)
         bot_l.addWidget(self.status_label)
+
+        # Corner Loading Pill (shown when user flips ahead to an untranslated page)
+        self.corner_loading_pill = QFrame(self)
+        self.corner_loading_pill.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.corner_loading_pill.setStyleSheet(
+            "QFrame { background-color: rgba(24, 26, 32, 224); "
+            f"border: 1px solid {PALETTE.accent}; border-radius: 16px; }}"
+        )
+        pill_l = QHBoxLayout(self.corner_loading_pill)
+        pill_l.setContentsMargins(12, 6, 14, 6)
+        pill_l.setSpacing(8)
+        self._corner_spinner = IndeterminateProgressRing(self.corner_loading_pill)
+        self._corner_spinner.setFixedSize(16, 16)
+        self.corner_loading_label = CaptionLabel("Đang dịch trang...", self.corner_loading_pill)
+        pill_l.addWidget(self._corner_spinner)
+        pill_l.addWidget(self.corner_loading_label)
+        self.corner_loading_pill.hide()
 
         # Idle timer for auto-hiding floating HUD
         self._idle_timer = QTimer(self)
@@ -318,33 +298,61 @@ class ZenReaderInterface(QWidget):
         self._unsub_effect = self._store.register_effect_handler(self._on_effect)
         self.show_hud()
 
+    def focus_reader(self) -> None:
+        """Restore keyboard focus onto ZenReaderInterface so arrow keys and Space always work."""
+        self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
+
     def show_hud(self) -> None:
         self.top_hud.show()
         self.bottom_hud.show()
         self.top_hud.raise_()
         self.bottom_hud.raise_()
+        if self.corner_loading_pill.isVisible():
+            self.corner_loading_pill.raise_()
         self._position_huds()
         self._idle_timer.start(self._hud_idle_ms)
 
-    def _hide_hud(self) -> None:
-        if self._active_flyout is not None:
+    def _hide_hud(self, *, force: bool = False) -> None:
+        if not force and (
+            self.top_hud.underMouse()
+            or self.bottom_hud.underMouse()
+            or self._drawer_open
+        ):
+            self._idle_timer.start(self._hud_idle_ms)
             return
+        self._idle_timer.stop()
         self.top_hud.hide()
         self.bottom_hud.hide()
+        self._position_huds()
+
+    def _toggle_hud(self) -> None:
+        if self.top_hud.isVisible():
+            self._hide_hud(force=True)
+        else:
+            self.show_hud()
 
     def _position_huds(self) -> None:
         avail_w = max(420, self.width() - (self.drawer_panel.width() if self._drawer_open else 0))
         margin = 18
         top_w = max(360, avail_w - 2 * margin)
         self.top_hud.setGeometry(margin, 12, top_w, 48)
-        bot_w = min(680, top_w)
+        bot_w = min(760, top_w)
         bot_x = max(margin, (avail_w - bot_w) // 2)
         self.bottom_hud.setGeometry(bot_x, max(64, self.height() - 56), bot_w, 44)
+        self.corner_loading_pill.adjustSize()
+        pill_w = max(160, self.corner_loading_pill.sizeHint().width())
+        pill_h = max(32, self.corner_loading_pill.sizeHint().height())
+        pill_y = 68 if self.top_hud.isVisible() else 16
+        self.corner_loading_pill.setGeometry(
+            max(margin, avail_w - pill_w - margin), pill_y, pill_w, pill_h
+        )
 
     def _toggle_drawer(self) -> None:
         self._drawer_open = not self._drawer_open
         self.drawer_panel.setVisible(self._drawer_open)
         self._position_huds()
+        if not self._drawer_open:
+            self.focus_reader()
 
     def _on_mode_changed(self, idx: int) -> None:
         raw = self.mode_combo.itemData(idx)
@@ -353,6 +361,7 @@ class ZenReaderInterface(QWidget):
                 self._store.dispatch(SwitchModeIntent(ReaderMode(raw)))
             except ValueError:
                 pass
+        self.focus_reader()
 
     def _on_slider_changed(self, value: int) -> None:
         if value != self._store.state.current_index:
@@ -419,10 +428,11 @@ class ZenReaderInterface(QWidget):
                 self._page_row_widget,
                 image_resolver=lambda h, tr: self._store.get_page_bytes(h, translated=tr),
             )
-            canvas.bubble_clicked.connect(self._on_bubble_clicked)
+            canvas.installEventFilter(self)
             self._canvases.append(canvas)
         while len(self._canvases) > count:
             c = self._canvases.pop()
+            c.removeEventFilter(self)
             c.setParent(None)
             c.deleteLater()
 
@@ -445,77 +455,38 @@ class ZenReaderInterface(QWidget):
                 self._page_row_layout.addWidget(canvas, 1)
                 canvas.show()
 
-    def _on_bubble_clicked(self, page_index: int, box_id: int, global_pos: QPoint) -> None:
-        state = self._store.state
-        if not (0 <= page_index < state.total_pages):
-            return
-        opened_chapter_id = state.chapter_id
-        page = state.pages[page_index]
-        tr_box = next((b for b in page.boxes if b.id == box_id), None)
-        src_txt = tr_box.src if tr_box else ""
-        vi_txt = tr_box.vi if tr_box else ""
-
-        if self._active_flyout is not None:
-            self._active_flyout.close()
-            self._active_flyout = None
-
-        def _save(new_vi: str) -> None:
-            if self._store.state.chapter_id == opened_chapter_id:
-                self._store.dispatch(EditBoxIntent(page_index, box_id, new_vi))
-            if self._active_flyout is not None:
-                self._active_flyout.close()
-                self._active_flyout = None
-
-        def _retranslate() -> None:
-            if self._store.state.chapter_id == opened_chapter_id:
-                self._store.dispatch(RetranslatePageIntent(page_index))
-            if self._active_flyout is not None:
-                self._active_flyout.close()
-                self._active_flyout = None
-
-        view = _BubbleEditFlyoutView(
-            box_id=box_id,
-            src_text=src_txt,
-            vi_text=vi_txt,
-            on_save=_save,
-            on_retranslate=_retranslate,
-        )
-        self._active_edit_input = view.edit_input
-        self._active_save_btn = view.save_btn
-        self._active_retranslate_btn = view.retranslate_btn
-
-        sender = self.sender()
-        target: QWidget = (
-            sender
-            if isinstance(sender, QWidget)
-            else (self._canvases[0] if self._canvases else self)
-        )
-        flyout = Flyout.make(
-            view=view,
-            target=target,
-            parent=self,
-            aniType=FlyoutAnimationType.NONE,
-            isDeleteOnClose=True,
-        )
-        self._active_flyout = flyout
-        flyout.closed.connect(self._on_flyout_closed)
-
-    def _on_flyout_closed(self) -> None:
-        self._active_flyout = None
-        self._active_edit_input = None
-        self._active_save_btn = None
-        self._active_retranslate_btn = None
-        self._idle_timer.start(self._hud_idle_ms)
-
     def render_state(self, state: ReaderState) -> None:
         self.title_label.setText(f"{state.series_title} — {state.chapter_label}".strip(" —"))
         cur = state.current_page
         status_txt = cur.status.value if cur is not None else "idle"
         peek_txt = " [GỐC]" if state.peek_original else ""
+        bg_translating = any(
+            p.status == PageStatus.TRANSLATING for p in state.pages
+        )
+        bg_suffix = " • Đang nạp ngầm..." if bg_translating and status_txt == "ready" else ""
         self.status_label.setText(
             f"Trang {state.current_index + 1 if state.total_pages else 0}/{state.total_pages}"
-            f" ({status_txt}){peek_txt}"
+            f" ({status_txt}){peek_txt}{bg_suffix}"
         )
+
+        # Corner loading indicator whenever visible page is still translating
+        pending_visible = next(
+            (
+                p
+                for p in state.visible_pages
+                if p.status in (PageStatus.IDLE, PageStatus.TRANSLATING)
+            ),
+            None,
+        )
+        if pending_visible is not None:
+            self.corner_loading_label.setText(
+                f"Đang dịch trang {pending_visible.page_index + 1}..."
+            )
+            self.corner_loading_pill.show()
+            self.corner_loading_pill.raise_()
+            self._position_huds()
+        else:
+            self.corner_loading_pill.hide()
 
         self.page_slider.blockSignals(True)
         self.page_slider.setMaximum(max(0, state.total_pages - 1))
@@ -572,52 +543,111 @@ class ZenReaderInterface(QWidget):
                 self.glossary_table.setItem(row, 1, QTableWidgetItem(entry.vi))
                 self.glossary_table.setItem(row, 2, QTableWidgetItem(entry.category.value))
 
-    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
-        self.show_hud()
-        super().mouseMoveEvent(event)
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
+        etype = event.type()
+        if etype in (QEvent.Type.MouseMove, QEvent.Type.HoverMove):
+            self.show_hud()
+            return False
+        if etype == QEvent.Type.MouseButtonPress and isinstance(event, QMouseEvent):
+            if event.button() == Qt.MouseButton.LeftButton:
+                self.focus_reader()
+                self._toggle_hud()
+                return True
+        if etype == QEvent.Type.KeyPress and isinstance(event, QKeyEvent):
+            if not isinstance(self.window().focusWidget(), QLineEdit):
+                if self._handle_reader_key_press(event):
+                    return True
+        if etype == QEvent.Type.KeyRelease and isinstance(event, QKeyEvent):
+            if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
+                if not isinstance(self.window().focusWidget(), QLineEdit):
+                    self._store.dispatch(SetPeekOriginalIntent(False))
+                    event.accept()
+                    return True
+        return super().eventFilter(obj, event)
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        self._position_huds()
-
-    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+    def _handle_reader_key_press(self, event: QKeyEvent) -> bool:
         key = event.key()
         if key == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._store.dispatch(SetPeekOriginalIntent(True))
-            return
+            event.accept()
+            return True
         if key in (Qt.Key.Key_Right, Qt.Key.Key_PageDown):
             self._store.dispatch(NextPageIntent())
-            return
+            event.accept()
+            return True
         if key in (Qt.Key.Key_Left, Qt.Key.Key_PageUp):
             self._store.dispatch(PrevPageIntent())
-            return
+            event.accept()
+            return True
+        if key == Qt.Key.Key_Home:
+            self._store.dispatch(NavigateToPageIntent(0))
+            event.accept()
+            return True
+        if key == Qt.Key.Key_End and self._store.state.total_pages > 0:
+            self._store.dispatch(NavigateToPageIntent(self._store.state.total_pages - 1))
+            event.accept()
+            return True
         if key == Qt.Key.Key_Tab:
             self._toggle_drawer()
-            return
+            event.accept()
+            return True
         if key == Qt.Key.Key_R:
             self._store.dispatch(RetranslateCurrentPageIntent())
-            return
+            event.accept()
+            return True
         if key == Qt.Key.Key_Escape:
-            if self._active_flyout is not None:
-                self._active_flyout.close()
-                return
             if self._drawer_open:
                 self._toggle_drawer()
-                return
+                event.accept()
+                return True
             self._on_back()
-            return
+            event.accept()
+            return True
         if key == Qt.Key.Key_F11:
             win = self.window()
             if win.isFullScreen():
                 win.showNormal()
             else:
                 win.showFullScreen()
+            event.accept()
+            return True
+        return False
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.show_hud()
+        self.focus_reader()
+        self._position_huds()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        self.show_hud()
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.focus_reader()
+            self._toggle_hud()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._position_huds()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        self._idle_timer.stop()
+        super().hideEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        if self._handle_reader_key_press(event):
             return
         super().keyPressEvent(event)
 
     def keyReleaseEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._store.dispatch(SetPeekOriginalIntent(False))
+            event.accept()
             return
         super().keyReleaseEvent(event)
 
@@ -628,9 +658,6 @@ class ZenReaderInterface(QWidget):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._idle_timer.stop()
-        if self._active_flyout is not None:
-            self._active_flyout.close()
-            self._active_flyout = None
         self._unsub_state()
         self._unsub_effect()
         super().closeEvent(event)

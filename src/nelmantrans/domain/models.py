@@ -117,3 +117,13 @@ class PageTranslationResult:
     source_language: str = "auto"
     reading_direction: str = "rtl"
     status: str = "complete"
+
+
+@dataclass(frozen=True)
+class BatchTranslationItem:
+    """Single page entry bundled into a multi-page batch translation command."""
+
+    page_index: int
+    page_hash: str
+    annotated_image_path: str
+    boxes: tuple[DetectedBox, ...]
