@@ -326,6 +326,38 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
   đã xóa bong bóng & điền tiếng Việt kèm HUD, tua nhanh hiện `corner_loading_pill`
   và tự biến mất + fade-in khi batch 2 hoàn tất).
 
+## Giai đoạn 6 — Ổn định pipeline đọc M13
+
+Nhánh `m13-reader-pipeline-hardening` bắt đầu từ `develop@e252ad0`.
+[Checklist M13](superpowers/plans/2026-11-29-m13-reader-pipeline-hardening.md)
+và [thiết kế](superpowers/specs/2026-11-29-m13-reader-pipeline-hardening-design.md)
+ghi lại các trường hợp tái hiện và tiêu chí nghiệm thu.
+
+- Trang lỗi giữ ảnh gốc và chờ lệnh dịch lại. Một trang lỗi không làm batch mất
+  kết quả đã có. Khi lật trang, scheduler tăng độ ưu tiên của batch hiện hữu.
+- Reader kiểm tra phiên chương và thế hệ trang trước khi cập nhật state hoặc
+  lưu ảnh đã render. Bộ đệm ảnh có vùng tạm trên đĩa cho ảnh vượt giới hạn RAM.
+  Quay lại khỏi Reader, đổi chương và đóng ứng dụng giải phóng vùng tạm.
+- Hủy cổng mở chương giải phóng luồng điều phối. AGY áp dụng timeout và hủy
+  cho cả lúc gửi prompt lẫn lúc chờ phản hồi. Log ghi cùng mã job cho batch
+  và gắn đúng chỉ số, thế hệ trang cho từng thao tác.
+
+### Kiểm chứng hậu milestone M13
+
+- Suite đầy đủ bằng venv dự án đạt **118 passed, 1 skipped**. Ruff và ba test
+  ranh giới Clean Architecture/MVI đều đạt. Test chạy detector ONNX với ảnh
+  manga thật, SQLite qua luồng mở lại chương, Qt offscreen và AGY subprocess giả.
+- Review độc lập kiểm tra thoát Reader, chỉnh ô thoại ở thế hệ 0, lỗi dịch dự
+  phòng, hủy khi kẹt ghi stdin và đọc lại ảnh khi dùng Space. Các đường lỗi
+  này có test tự động.
+- Lần chạy MangaDex live dừng do socket Windows `WinError 10013`. AGY thật
+  chưa được kiểm chứng trong phiên này. Kết nối GitHub cổng 443 thất bại khi
+  push nhánh, nên bước mở PR vào `develop` còn chờ kết nối.
+- Hướng kiểm chứng cho M14 là đo RSS và độ trễ cuộn Long Strip trên chương dài.
+  Bộ đệm 128 MiB áp dụng cho ảnh mã hóa trong Reader. Ảnh giải mã trong Qt và
+  dữ liệu giữ trong hàng đợi có vòng đời riêng. Detector và renderer native
+  nhận hủy giữa các bước, còn HTTP đang chạy chịu timeout của adapter.
+
 ## Phụ lục: Kết quả Phase 0 Benchmark (M0)
 
 Đã chạy thực tế trên `benchmarks/data/sample_page_01_som.jpg` (6 box) và `sample_page_02_som.jpg` (4 box) bằng `benchmarks/bench_agy_manga.py` với `gemini-3.8-flash-low` (`--effort low`, `--disable-slash-commands`, `--json-schema`, `--add-dir`).
