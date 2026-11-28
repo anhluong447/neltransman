@@ -116,6 +116,14 @@ def test_search_detail_bookmark_and_chapter_open_transitions() -> None:
     s8, _ = reduce_app(s7, BackFromReaderIntent())
     assert s8.screen == AppScreen.DETAIL
 
+    # Opening a different series resets stale detail_language_filter from the previous series
+    s9, fx9 = reduce_app(s8, OpenMangaDetailIntent("m2"))
+    assert s9.detail_language_filter == ""
+    assert any(
+        isinstance(e, FetchDetailEffect) and e.series_id == "m2" and e.languages == ()
+        for e in fx9
+    )
+
 
 def test_explore_error_and_navigation_preserve_state() -> None:
     s0 = AppState(explore_loading=True)

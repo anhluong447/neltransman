@@ -9,6 +9,7 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
+    QSizePolicy,
     QStackedWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -44,6 +45,42 @@ from nelmantrans.presentation.app.store import AppStore
 from nelmantrans.presentation.theme import PALETTE
 from nelmantrans.presentation.views.widgets.cover_loader import AsyncCoverLoader
 
+_CHAPTER_PAGE_SIZE = 60
+_PREFERRED_LANG_ORDER = (
+    "vi",
+    "en",
+    "ja",
+    "zh",
+    "zh-hk",
+    "ko",
+    "fr",
+    "es",
+    "es-la",
+    "pt-br",
+    "ru",
+    "id",
+    "th",
+    "de",
+    "it",
+)
+_LANG_LABELS: dict[str, str] = {
+    "vi": "Tiếng Việt (vi)",
+    "en": "Tiếng Anh (en)",
+    "ja": "Raw Nhật (ja)",
+    "zh": "Raw Trung (zh)",
+    "zh-hk": "Trung phồn thể (zh-hk)",
+    "ko": "Raw Hàn (ko)",
+    "fr": "Tiếng Pháp (fr)",
+    "es": "Tiếng Tây Ban Nha (es)",
+    "es-la": "Tây Ban Nha LA (es-la)",
+    "pt-br": "Bồ Đào Nha BR (pt-br)",
+    "ru": "Tiếng Nga (ru)",
+    "id": "Tiếng Indonesia (id)",
+    "th": "Tiếng Thái (th)",
+    "de": "Tiếng Đức (de)",
+    "it": "Tiếng Ý (it)",
+}
+
 
 class MangaDetailInterface(ScrollArea):
     """Displays manga hero metadata, language-filtered chapter list, and series glossary."""
@@ -64,7 +101,11 @@ class MangaDetailInterface(ScrollArea):
         self._get_glossary = get_glossary
         self._cover_url = ""
         self._chapter_buttons: list[PushButton] = []
-        self._last_chapter_sig: tuple[object, ...] = ()
+        self._last_chapter_sig: tuple[object, ...] | None = None
+        self._last_lang_options: tuple[str, ...] = ()
+        self._all_chapters: tuple[ChapterInfo, ...] = ()
+        self._rendered_chapter_count: int = 0
+        self._current_series = None
         self._current_series_id = ""
 
         self._container = QWidget(self)
@@ -139,11 +180,6 @@ class MangaDetailInterface(ScrollArea):
         lang_row = QHBoxLayout()
         lang_row.addWidget(StrongBodyLabel("Ngôn ngữ chương:", chapters_tab))
         self.lang_filter_combo = ComboBox(chapters_tab)
-        self.lang_filter_combo.addItem("Tất cả ngôn ngữ", userData="")
-        self.lang_filter_combo.addItem("Raw Nhật (ja)", userData="ja")
-        self.lang_filter_combo.addItem("Tiếng Anh (en)", userData="en")
-        self.lang_filter_combo.addItem("Raw Trung (zh)", userData="zh")
-        self.lang_filter_combo.addItem("Raw Hàn (ko)", userData="ko")
         lang_row.addWidget(self.lang_filter_combo)
         lang_row.addSpacing(14)
         lang_row.addWidget(StrongBodyLabel("Chiều đọc:", chapters_tab))
@@ -155,12 +191,24 @@ class MangaDetailInterface(ScrollArea):
         lang_row.addStretch(1)
         ch_layout.addLayout(lang_row)
 
+        self.chapters_status_label = CaptionLabel("", chapters_tab)
+        self.chapters_status_label.setWordWrap(True)
+        self.chapters_status_label.setStyleSheet(f"color: {PALETTE.text_secondary};")
+        ch_layout.addWidget(self.chapters_status_label)
+
         self.chapters_host = QWidget(chapters_tab)
         self.chapters_list_layout = QVBoxLayout(self.chapters_host)
         self.chapters_list_layout.setContentsMargins(0, 0, 0, 0)
         self.chapters_list_layout.setSpacing(6)
         ch_layout.addWidget(self.chapters_host)
+
+        self.load_more_btn = PushButton("Tải thêm chương", chapters_tab)
+        self.load_more_btn.hide()
+        self.load_more_btn.clicked.connect(self._on_load_more_chapters)
+        ch_layout.addWidget(self.load_more_btn, alignment=Qt.AlignmentFlag.AlignCenter)
         ch_layout.addStretch(1)
+
+        self._sync_language_filter_options((), "")
 
         # Tab 2: Series Glossary
         glossary_tab = QWidget(self.tab_stack)
@@ -331,11 +379,10 @@ class MangaDetailInterface(ScrollArea):
                 if cached is not None:
                     self._set_cover_pixmap(cached)
 
-        lang_idx = self.lang_filter_combo.findData(state.detail_language_filter)
-        if lang_idx >= 0 and self.lang_filter_combo.currentIndex() != lang_idx:
-            self.lang_filter_combo.blockSignals(True)
-            self.lang_filter_combo.setCurrentIndex(lang_idx)
-            self.lang_filter_combo.blockSignals(False)
+        self._sync_language_filter_options(
+            series.available_languages, state.detail_language_filter
+        )
+        self.read_cta_btn.setEnabled(any(c.is_readable for c in detail.chapters))
 
         dir_idx = self.dir_combo.findData(state.series_direction_override)
         if dir_idx >= 0 and self.dir_combo.currentIndex() != dir_idx:
@@ -346,11 +393,50 @@ class MangaDetailInterface(ScrollArea):
         self._populate_glossary_table(self._get_glossary(series.series_id))
         self._render_chapters(detail.chapters, series=series)
 
+    def _sync_language_filter_options(
+        self, available_languages: tuple[str, ...], active_filter: str
+    ) -> None:
+        raw_codes = (
+            list(available_languages)
+            if available_languages
+            else ["vi", "en", "ja", "zh", "ko"]
+        )
+        active = active_filter.strip().lower()
+        if active:
+            raw_codes.append(active)
+
+        unique_codes = {c.strip().lower() for c in raw_codes if c and c.strip()}
+        order_map = {code: idx for idx, code in enumerate(_PREFERRED_LANG_ORDER)}
+        ordered = tuple(
+            sorted(unique_codes, key=lambda c: (order_map.get(c, len(order_map)), c))
+        )
+
+        if ordered != self._last_lang_options or self.lang_filter_combo.count() == 0:
+            self._last_lang_options = ordered
+            self.lang_filter_combo.blockSignals(True)
+            self.lang_filter_combo.clear()
+            self.lang_filter_combo.addItem("Tất cả ngôn ngữ", userData="")
+            for code in ordered:
+                label = _LANG_LABELS.get(code, f"{code.upper()} ({code})")
+                self.lang_filter_combo.addItem(label, userData=code)
+            self.lang_filter_combo.blockSignals(False)
+
+        lang_idx = self.lang_filter_combo.findData(active)
+        if lang_idx < 0:
+            lang_idx = 0
+        if self.lang_filter_combo.currentIndex() != lang_idx:
+            self.lang_filter_combo.blockSignals(True)
+            self.lang_filter_combo.setCurrentIndex(lang_idx)
+            self.lang_filter_combo.blockSignals(False)
+
     def _render_chapters(self, chapters: tuple[ChapterInfo, ...], *, series=None) -> None:
         sig = tuple((c.chapter_id, c.is_readable) for c in chapters)
         if sig == self._last_chapter_sig:
             return
         self._last_chapter_sig = sig
+        self._all_chapters = chapters
+        self._current_series = series
+        self._rendered_chapter_count = 0
         self._chapter_buttons.clear()
 
         while self.chapters_list_layout.count():
@@ -359,8 +445,22 @@ class MangaDetailInterface(ScrollArea):
             if w is not None:
                 w.deleteLater()
 
-        for ch in chapters:
+        initial_end = min(_CHAPTER_PAGE_SIZE, len(chapters))
+        self._append_chapter_cards(0, initial_end)
+        self._update_chapter_footer()
+        self._sync_chapter_container_geometry()
+
+    def _sync_chapter_container_geometry(self) -> None:
+        self.chapters_host.updateGeometry()
+        self.tab_stack.updateGeometry()
+        self._container.adjustSize()
+
+    def _append_chapter_cards(self, start: int, end: int) -> None:
+        series = self._current_series
+        for ch in self._all_chapters[start:end]:
             card = CardWidget(self.chapters_host)
+            card.setMinimumHeight(56)
+            card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             row = QHBoxLayout(card)
             row.setContentsMargins(14, 10, 14, 10)
             row.setSpacing(10)
@@ -389,3 +489,35 @@ class MangaDetailInterface(ScrollArea):
             row.addLayout(col, 1)
             row.addWidget(btn)
             self.chapters_list_layout.addWidget(card)
+        self._rendered_chapter_count = end
+
+    def _update_chapter_footer(self) -> None:
+        total = len(self._all_chapters)
+        if total == 0:
+            self.chapters_status_label.setText(
+                "Không có chương đọc trực tiếp trên MangaDex cho bộ lọc hiện tại. "
+                "Thử chuyển sang 'Tất cả ngôn ngữ'."
+            )
+            self.load_more_btn.hide()
+            return
+
+        self.chapters_status_label.setText(
+            f"Hiển thị {self._rendered_chapter_count} / {total} chương"
+        )
+        remaining = total - self._rendered_chapter_count
+        if remaining > 0:
+            self.load_more_btn.setText(
+                f"Tải thêm chương ({self._rendered_chapter_count}/{total})"
+            )
+            self.load_more_btn.show()
+        else:
+            self.load_more_btn.hide()
+
+    def _on_load_more_chapters(self) -> None:
+        next_end = min(
+            self._rendered_chapter_count + _CHAPTER_PAGE_SIZE, len(self._all_chapters)
+        )
+        if next_end > self._rendered_chapter_count:
+            self._append_chapter_cards(self._rendered_chapter_count, next_end)
+            self._update_chapter_footer()
+            self._sync_chapter_container_geometry()

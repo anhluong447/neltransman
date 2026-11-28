@@ -15,6 +15,8 @@ from nelmantrans.infrastructure.catalog.mangadex_client import (
 
 
 def test_mangadex_search_detail_feed_at_home_and_title_fallback(tmp_path: Path) -> None:
+    feed_params: list[httpx.QueryParams] = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         path = request.url.path
         if path == "/manga":
@@ -62,6 +64,7 @@ def test_mangadex_search_detail_feed_at_home_and_title_fallback(tmp_path: Path) 
                 },
             )
         if path == "/manga/m-1/feed":
+            feed_params.append(request.url.params)
             return httpx.Response(
                 200,
                 json={
@@ -125,6 +128,12 @@ def test_mangadex_search_detail_feed_at_home_and_title_fallback(tmp_path: Path) 
         assert chapters[0].is_readable is True
         assert chapters[0].scanlation_group == "RawGroup"
         assert chapters[1].is_readable is False
+        assert feed_params[0].get("includeExternalUrl") == "0"
+        assert feed_params[0].get("includeEmptyPages") == "0"
+
+        client.get_chapter_feed("m-1", include_external=True)
+        assert feed_params[1].get("includeExternalUrl") == "1"
+        assert "includeEmptyPages" not in feed_params[1]
 
         urls = client.get_chapter_page_urls("ch-1")
         assert urls == (
@@ -232,6 +241,7 @@ def test_mangadex_pagination_at_home_reporting_and_separated_caches(tmp_path: Pa
         assert total_mem <= 2000
 
         # @Home reports posted for non-mangadex.org URLs with exact cached/bytes fields
+        client.flush_reports()
         assert len(reports) == 40
         p0_rep = next(r for r in reports if str(r["url"]).endswith("/p0.png"))
         assert p0_rep["success"] is True
@@ -243,6 +253,7 @@ def test_mangadex_pagination_at_home_reporting_and_separated_caches(tmp_path: Pa
             client.fetch_image("https://node1.mangadex.network/data/hash/fail.png")
         except httpx.HTTPError:
             pass
+        client.flush_reports()
         assert any(
             str(r["url"]).endswith("/fail.png") and r["success"] is False for r in reports
         )
@@ -254,4 +265,5 @@ def test_mangadex_pagination_at_home_reporting_and_separated_caches(tmp_path: Pa
         cover_files = list(cover_dir.glob("*.bin"))
         assert len(cover_files) == 1
         assert sum(p.stat().st_size for p in cover_files) <= 1000
+        client.flush_reports()
         assert len(reports) == rep_before_covers
