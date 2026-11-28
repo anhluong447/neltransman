@@ -81,11 +81,23 @@ CREATE TABLE IF NOT EXISTS reading_progress (
     cover_url TEXT NOT NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS series_preferences (
+    series_id TEXT PRIMARY KEY,
+    reading_direction TEXT NOT NULL
+);
 """
+
+CURRENT_SCHEMA_VERSION = 3
 
 
 class SqliteMangaRepository:
-    """Thread-safe SQLite (WAL) repository for translations, detections, and glossaries."""
+    """Thread-safe SQLite (WAL) repository with atomic transactions and sequential migrations."""
 
     def __init__(self, db_path: Path | str) -> None:
         self._db_path = Path(db_path)
@@ -96,7 +108,43 @@ class SqliteMangaRepository:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
-            self._conn.executescript(_SCHEMA_SQL)
+            self._run_migrations()
+
+    def _column_names(self, table: str) -> set[str]:
+        rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
+        return {str(r["name"]) for r in rows}
+
+    def _run_migrations(self) -> None:
+        self._conn.executescript(_SCHEMA_SQL)
+        version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+
+        if version < 2:
+            with self._conn:
+                tr_cols = self._column_names("page_translations")
+                alter_defs = (
+                    ("pipeline_version", "INTEGER NOT NULL DEFAULT 1"),
+                    ("model_tier", "TEXT NOT NULL DEFAULT 'live'"),
+                    ("source_language", "TEXT NOT NULL DEFAULT 'auto'"),
+                    ("reading_direction", "TEXT NOT NULL DEFAULT 'rtl'"),
+                    ("status", "TEXT NOT NULL DEFAULT 'complete'"),
+                )
+                for col_name, col_sql in alter_defs:
+                    if col_name not in tr_cols:
+                        self._conn.execute(
+                            f"ALTER TABLE page_translations ADD COLUMN {col_name} {col_sql}"
+                        )
+            self._conn.execute("PRAGMA user_version = 2")
+            self._conn.commit()
+            version = 2
+
+        if version < 3:
+            with self._conn:
+                gl_cols = self._column_names("series_glossary")
+                if "origin" not in gl_cols:
+                    self._conn.execute(
+                        "ALTER TABLE series_glossary ADD COLUMN origin TEXT NOT NULL DEFAULT 'llm'"
+                    )
+            self._conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
             self._conn.commit()
 
     def get_translation(self, page_hash: str) -> PageTranslationResult | None:
@@ -124,10 +172,12 @@ class SqliteMangaRepository:
                 vi=str(g["vi"]),
                 category=GlossaryCategory(g["category"]),
                 note=str(g.get("note", "")),
+                origin=str(g.get("origin", "llm")),
             )
             for g in json.loads(row["glossary_updates_json"])
         )
         warnings = tuple(str(w) for w in json.loads(row["warnings_json"]))
+        row_keys = set(row.keys())
         return PageTranslationResult(
             page_hash=str(row["page_hash"]),
             boxes=boxes,
@@ -135,6 +185,15 @@ class SqliteMangaRepository:
             glossary_updates=glossary_updates,
             model_used=str(row["model_used"]),
             warnings=warnings,
+            pipeline_version=int(row["pipeline_version"]) if "pipeline_version" in row_keys else 1,
+            model_tier=str(row["model_tier"]) if "model_tier" in row_keys else "live",
+            source_language=(
+                str(row["source_language"]) if "source_language" in row_keys else "auto"
+            ),
+            reading_direction=(
+                str(row["reading_direction"]) if "reading_direction" in row_keys else "rtl"
+            ),
+            status=str(row["status"]) if "status" in row_keys else "complete",
         )
 
     def save_translation(self, result: PageTranslationResult) -> None:
@@ -157,6 +216,7 @@ class SqliteMangaRepository:
                     "vi": g.vi,
                     "category": g.category.value,
                     "note": g.note,
+                    "origin": g.origin,
                 }
                 for g in result.glossary_updates
             ],
@@ -165,30 +225,42 @@ class SqliteMangaRepository:
         warnings_json = json.dumps(list(result.warnings), ensure_ascii=False)
 
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO page_translations (
-                    page_hash, boxes_json, summary, glossary_updates_json, model_used, warnings_json
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO page_translations (
+                        page_hash, boxes_json, summary, glossary_updates_json, model_used,
+                        warnings_json, pipeline_version, model_tier, source_language,
+                        reading_direction, status
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(page_hash) DO UPDATE SET
+                        boxes_json = excluded.boxes_json,
+                        summary = excluded.summary,
+                        glossary_updates_json = excluded.glossary_updates_json,
+                        model_used = excluded.model_used,
+                        warnings_json = excluded.warnings_json,
+                        pipeline_version = excluded.pipeline_version,
+                        model_tier = excluded.model_tier,
+                        source_language = excluded.source_language,
+                        reading_direction = excluded.reading_direction,
+                        status = excluded.status,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        result.page_hash,
+                        boxes_json,
+                        result.summary,
+                        glossary_json,
+                        result.model_used,
+                        warnings_json,
+                        int(result.pipeline_version),
+                        result.model_tier,
+                        result.source_language,
+                        result.reading_direction,
+                        result.status,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(page_hash) DO UPDATE SET
-                    boxes_json = excluded.boxes_json,
-                    summary = excluded.summary,
-                    glossary_updates_json = excluded.glossary_updates_json,
-                    model_used = excluded.model_used,
-                    warnings_json = excluded.warnings_json,
-                    updated_at = CURRENT_TIMESTAMP
-                """,
-                (
-                    result.page_hash,
-                    boxes_json,
-                    result.summary,
-                    glossary_json,
-                    result.model_used,
-                    warnings_json,
-                ),
-            )
-            self._conn.commit()
 
     def get_detection(self, page_hash: str) -> DetectionOutput | None:
         with self._lock:
@@ -241,34 +313,34 @@ class SqliteMangaRepository:
             ensure_ascii=False,
         )
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO page_detections (
-                    page_hash, boxes_json, mask_png_bytes, image_width, image_height
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO page_detections (
+                        page_hash, boxes_json, mask_png_bytes, image_width, image_height
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(page_hash) DO UPDATE SET
+                        boxes_json = excluded.boxes_json,
+                        mask_png_bytes = excluded.mask_png_bytes,
+                        image_width = excluded.image_width,
+                        image_height = excluded.image_height,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        page_hash,
+                        boxes_json,
+                        detection.mask_png_bytes,
+                        detection.image_width,
+                        detection.image_height,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(page_hash) DO UPDATE SET
-                    boxes_json = excluded.boxes_json,
-                    mask_png_bytes = excluded.mask_png_bytes,
-                    image_width = excluded.image_width,
-                    image_height = excluded.image_height,
-                    updated_at = CURRENT_TIMESTAMP
-                """,
-                (
-                    page_hash,
-                    boxes_json,
-                    detection.mask_png_bytes,
-                    detection.image_width,
-                    detection.image_height,
-                ),
-            )
-            self._conn.commit()
 
     def get_glossary(self, series_id: str) -> tuple[GlossaryEntry, ...]:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT src, vi, category, note
+                SELECT src, vi, category, note, origin
                 FROM series_glossary
                 WHERE series_id = ?
                 ORDER BY sort_order ASC
@@ -282,6 +354,7 @@ class SqliteMangaRepository:
                 vi=str(r["vi"]),
                 category=GlossaryCategory(r["category"]),
                 note=str(r["note"]),
+                origin=str(r["origin"]) if "origin" in r.keys() else "llm",
             )
             for r in rows
         )
@@ -292,7 +365,7 @@ class SqliteMangaRepository:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT src, vi, category, note
+                SELECT src, vi, category, note, origin
                 FROM series_glossary
                 WHERE series_id = ?
                 ORDER BY sort_order ASC
@@ -305,33 +378,38 @@ class SqliteMangaRepository:
                     vi=str(r["vi"]),
                     category=GlossaryCategory(r["category"]),
                     note=str(r["note"]),
+                    origin=str(r["origin"]) if "origin" in r.keys() else "llm",
                 )
                 for r in rows
             )
             merged = merge_glossary(existing, updates)
-
-            self._conn.execute("DELETE FROM series_glossary WHERE series_id = ?", (series_id,))
-            self._conn.executemany(
-                """
-                INSERT INTO series_glossary (
-                    series_id, norm_key, src, vi, category, note, sort_order
+            params = [
+                (
+                    series_id,
+                    entry.src.casefold(),
+                    entry.src,
+                    entry.vi,
+                    entry.category.value,
+                    entry.note,
+                    entry.origin,
+                    idx,
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (
-                        series_id,
-                        entry.src.casefold(),
-                        entry.src,
-                        entry.vi,
-                        entry.category.value,
-                        entry.note,
-                        idx,
+                for idx, entry in enumerate(merged)
+            ]
+
+            with self._conn:
+                self._conn.execute(
+                    "DELETE FROM series_glossary WHERE series_id = ?", (series_id,)
+                )
+                self._conn.executemany(
+                    """
+                    INSERT INTO series_glossary (
+                        series_id, norm_key, src, vi, category, note, origin, sort_order
                     )
-                    for idx, entry in enumerate(merged)
-                ],
-            )
-            self._conn.commit()
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    params,
+                )
             return merged
 
     def get_chapter_summary(self, chapter_id: str) -> str:
@@ -344,58 +422,60 @@ class SqliteMangaRepository:
 
     def save_chapter_summary(self, chapter_id: str, summary: str) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO chapter_summaries (chapter_id, summary)
-                VALUES (?, ?)
-                ON CONFLICT(chapter_id) DO UPDATE SET
-                    summary = excluded.summary,
-                    updated_at = CURRENT_TIMESTAMP
-                """,
-                (chapter_id, summary),
-            )
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO chapter_summaries (chapter_id, summary)
+                    VALUES (?, ?)
+                    ON CONFLICT(chapter_id) DO UPDATE SET
+                        summary = excluded.summary,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (chapter_id, summary),
+                )
 
     def save_bookmark(self, series: MangaSeries) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO library_series (
-                    series_id, title, description, author, status, original_language,
-                    available_languages_json, cover_url, tags_json, year
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO library_series (
+                        series_id, title, description, author, status, original_language,
+                        available_languages_json, cover_url, tags_json, year
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(series_id) DO UPDATE SET
+                        title = excluded.title,
+                        description = excluded.description,
+                        author = excluded.author,
+                        status = excluded.status,
+                        original_language = excluded.original_language,
+                        available_languages_json = excluded.available_languages_json,
+                        cover_url = excluded.cover_url,
+                        tags_json = excluded.tags_json,
+                        year = excluded.year,
+                        saved_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        series.series_id,
+                        series.title,
+                        series.description,
+                        series.author,
+                        series.status,
+                        series.original_language,
+                        json.dumps(list(series.available_languages), ensure_ascii=False),
+                        series.cover_url,
+                        json.dumps(list(series.tags), ensure_ascii=False),
+                        series.year,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(series_id) DO UPDATE SET
-                    title = excluded.title,
-                    description = excluded.description,
-                    author = excluded.author,
-                    status = excluded.status,
-                    original_language = excluded.original_language,
-                    available_languages_json = excluded.available_languages_json,
-                    cover_url = excluded.cover_url,
-                    tags_json = excluded.tags_json,
-                    year = excluded.year,
-                    saved_at = CURRENT_TIMESTAMP
-                """,
-                (
-                    series.series_id,
-                    series.title,
-                    series.description,
-                    series.author,
-                    series.status,
-                    series.original_language,
-                    json.dumps(list(series.available_languages), ensure_ascii=False),
-                    series.cover_url,
-                    json.dumps(list(series.tags), ensure_ascii=False),
-                    series.year,
-                ),
-            )
-            self._conn.commit()
 
     def remove_bookmark(self, series_id: str) -> None:
         with self._lock:
-            self._conn.execute("DELETE FROM library_series WHERE series_id = ?", (series_id,))
-            self._conn.commit()
+            with self._conn:
+                self._conn.execute(
+                    "DELETE FROM library_series WHERE series_id = ?", (series_id,)
+                )
 
     def list_bookmarks(self) -> tuple[MangaSeries, ...]:
         with self._lock:
@@ -428,33 +508,96 @@ class SqliteMangaRepository:
 
     def save_reading_progress(self, progress: ReadingProgress) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO reading_progress (
-                    series_id, series_title, chapter_id, chapter_label,
-                    page_index, total_pages, cover_url
+            with self._conn:
+                self._conn.execute(
+                    """
+                    INSERT INTO reading_progress (
+                        series_id, series_title, chapter_id, chapter_label,
+                        page_index, total_pages, cover_url
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(series_id) DO UPDATE SET
+                        series_title = excluded.series_title,
+                        chapter_id = excluded.chapter_id,
+                        chapter_label = excluded.chapter_label,
+                        page_index = excluded.page_index,
+                        total_pages = excluded.total_pages,
+                        cover_url = excluded.cover_url,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        progress.series_id,
+                        progress.series_title,
+                        progress.chapter_id,
+                        progress.chapter_label,
+                        progress.page_index,
+                        progress.total_pages,
+                        progress.cover_url,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(series_id) DO UPDATE SET
-                    series_title = excluded.series_title,
-                    chapter_id = excluded.chapter_id,
-                    chapter_label = excluded.chapter_label,
-                    page_index = excluded.page_index,
-                    total_pages = excluded.total_pages,
-                    cover_url = excluded.cover_url,
-                    updated_at = CURRENT_TIMESTAMP
-                """,
-                (
-                    progress.series_id,
-                    progress.series_title,
-                    progress.chapter_id,
-                    progress.chapter_label,
-                    progress.page_index,
-                    progress.total_pages,
-                    progress.cover_url,
-                ),
-            )
-            self._conn.commit()
+
+    def prune_detections(self, max_rows: int = 500) -> int:
+        keep = max(0, int(max_rows))
+        with self._lock:
+            with self._conn:
+                cur = self._conn.execute(
+                    """
+                    DELETE FROM page_detections
+                    WHERE page_hash NOT IN (
+                        SELECT page_hash FROM page_detections
+                        ORDER BY updated_at DESC, rowid DESC
+                        LIMIT ?
+                    )
+                    """,
+                    (keep,),
+                )
+                return int(cur.rowcount or 0)
+
+    def get_app_settings(self) -> dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT key, value FROM app_settings").fetchall()
+        return {str(r["key"]): str(r["value"]) for r in rows}
+
+    def save_app_settings(self, values: dict[str, str]) -> None:
+        items = [(str(k), str(v)) for k, v in values.items()]
+        with self._lock:
+            with self._conn:
+                self._conn.executemany(
+                    """
+                    INSERT INTO app_settings (key, value)
+                    VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    items,
+                )
+
+    def get_series_reading_direction(self, series_id: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT reading_direction FROM series_preferences WHERE series_id = ?",
+                (series_id,),
+            ).fetchone()
+        return str(row["reading_direction"]) if row is not None else None
+
+    def save_series_reading_direction(self, series_id: str, direction: str) -> None:
+        norm = direction.strip().lower()
+        with self._lock:
+            with self._conn:
+                if not norm:
+                    self._conn.execute(
+                        "DELETE FROM series_preferences WHERE series_id = ?",
+                        (series_id,),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        INSERT INTO series_preferences (series_id, reading_direction)
+                        VALUES (?, ?)
+                        ON CONFLICT(series_id) DO UPDATE SET
+                            reading_direction = excluded.reading_direction
+                        """,
+                        (series_id, norm),
+                    )
 
     def get_reading_progress(self, series_id: str) -> ReadingProgress | None:
         with self._lock:

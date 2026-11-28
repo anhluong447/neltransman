@@ -12,7 +12,6 @@ import onnxruntime as ort
 
 from nelmantrans.domain.models import BoundingBox, DetectedBox, TextBoxType
 from nelmantrans.domain.ports import DetectionOutput
-from nelmantrans.domain.reading_order import sort_boxes_manga_order
 
 _DEFAULT_MODEL_PATH = Path(__file__).resolve().parents[4] / "models" / "comictextdetector.pt.onnx"
 
@@ -165,7 +164,17 @@ class ComicTextDetectorOnnx:
                         )
                     )
 
-        sorted_boxes = sort_boxes_manga_order(detected_boxes)
+        detected_boxes.sort(key=lambda b: (b.bbox.y, b.bbox.x))
+        raw_boxes = tuple(
+            DetectedBox(
+                id=i + 1,
+                bbox=b.bbox,
+                box_type=b.box_type,
+                is_vertical=b.is_vertical,
+                confidence=b.confidence,
+            )
+            for i, b in enumerate(detected_boxes)
+        )
 
         # Postprocess segmentation mask: crop padding and resize back to original resolution.
         seg = np.squeeze(seg_raw)
@@ -176,7 +185,7 @@ class ComicTextDetectorOnnx:
         mask_png_bytes = mask_buf.tobytes() if ok else None
 
         return DetectionOutput(
-            boxes=sorted_boxes,
+            boxes=raw_boxes,
             mask_png_bytes=mask_png_bytes,
             image_width=im_w,
             image_height=im_h,

@@ -114,3 +114,85 @@ def test_sqlite_repository_crud_wal_and_glossary_merge(tmp_path: Path) -> None:
 
         repo.save_chapter_summary("ch_1", "Tóm tắt chương 1")
         assert repo.get_chapter_summary("ch_1") == "Tóm tắt chương 1"
+
+
+def test_sqlite_transaction_rollback_migrations_and_pruning(tmp_path: Path) -> None:
+    import sqlite3
+
+    # 1) Legacy v1 DB migrates cleanly to v3 while preserving rows
+    legacy_db = tmp_path / "legacy_v1.db"
+    with sqlite3.connect(legacy_db) as raw:
+        raw.executescript(
+            """
+            CREATE TABLE page_translations (
+                page_hash TEXT PRIMARY KEY,
+                boxes_json TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                glossary_updates_json TEXT NOT NULL,
+                model_used TEXT NOT NULL,
+                warnings_json TEXT NOT NULL
+            );
+            CREATE TABLE series_glossary (
+                series_id TEXT NOT NULL,
+                norm_key TEXT NOT NULL,
+                src TEXT NOT NULL,
+                vi TEXT NOT NULL,
+                category TEXT NOT NULL,
+                note TEXT NOT NULL,
+                sort_order INTEGER NOT NULL,
+                PRIMARY KEY (series_id, norm_key)
+            );
+            INSERT INTO series_glossary VALUES ('s1', 'k1', '麻美', 'Asami', 'character', '', 0);
+            """
+        )
+
+    with SqliteMangaRepository(legacy_db) as repo:
+        user_ver = repo._conn.execute("PRAGMA user_version").fetchone()[0]
+        assert user_ver >= 3
+        entries = repo.get_glossary("s1")
+        assert len(entries) == 1
+        assert entries[0].vi == "Asami"
+        assert entries[0].origin == "llm"
+
+        # 2) Failed merge_glossary rolls back DELETE even after a subsequent commit
+        class _BadCategory:
+            value = "term"
+
+        class _BrokenEntry:
+            src = "broken"
+            vi = "bad"
+            category = "not-an-enum"  # missing .value -> fails during SQLite param binding
+            note = ""
+            origin = "llm"
+
+        # First store valid user glossary
+        repo.merge_glossary(
+            "s_tx",
+            (GlossaryEntry(src="a", vi="1", origin="user"), GlossaryEntry(src="b", vi="2")),
+        )
+        try:
+            repo.merge_glossary("s_tx", (_BrokenEntry(),))  # type: ignore[arg-type]
+        except Exception:
+            pass
+        # Unrelated commit must NOT commit dangling DELETE from failed merge_glossary
+        repo.save_chapter_summary("ch_other", "ok")
+        assert [g.src for g in repo.get_glossary("s_tx")] == ["a", "b"]
+
+        # 3) Detection pruning & settings persistence
+        det = DetectionOutput(
+            boxes=(DetectedBox(id=1, bbox=BoundingBox(0, 0, 10, 10)),),
+            mask_png_bytes=b"x" * 100,
+            image_width=100,
+            image_height=100,
+        )
+        for i in range(5):
+            repo.save_detection(f"h_{i}", det)
+        removed = repo.prune_detections(max_rows=2)
+        assert removed == 3
+        remaining = repo._conn.execute("SELECT COUNT(*) FROM page_detections").fetchone()[0]
+        assert remaining == 2
+
+        repo.save_app_settings({"default_source_language": "zh", "prefer_high_quality": "1"})
+        assert repo.get_app_settings()["default_source_language"] == "zh"
+        repo.save_series_reading_direction("s_tx", "ltr")
+        assert repo.get_series_reading_direction("s_tx") == "ltr"

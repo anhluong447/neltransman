@@ -68,6 +68,7 @@ def test_parse_translation_payload_handles_partial_corruption_and_malformed_json
     )
     assert [b.id for b in res.boxes] == [1]
     assert len(res.warnings) == 3
+    assert res.status == "partial"
 
     corrupt = parse_translation_payload(
         "not json at all",

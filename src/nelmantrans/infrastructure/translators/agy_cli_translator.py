@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from nelmantrans.domain.glossary import select_relevant_glossary
 from nelmantrans.domain.models import (
     DetectedBox,
     PageTranslationResult,
@@ -229,9 +230,14 @@ def build_manga_translation_prompt(
 ) -> str:
     """Build a concise, context-rich prompt for Set-of-Mark manga translation."""
     box_ids = [b.id for b in boxes]
+    selected_glossary = select_relevant_glossary(
+        context.glossary,
+        hints=(context.chapter_summary, *context.recent_lines),
+        limit=40,
+    )
     glossary_items = [
         {"src": g.src, "vi": g.vi, "category": g.category.value, "note": g.note}
-        for g in context.glossary[:40]
+        for g in selected_glossary
     ]
     glossary_json = json.dumps(glossary_items, ensure_ascii=False)
     summary_text = context.chapter_summary.strip() or "(Chưa có tóm tắt chương)"

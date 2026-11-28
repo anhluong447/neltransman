@@ -53,3 +53,12 @@ def sort_boxes_manga_order(
             next_id += 1
 
     return tuple(ordered)
+
+
+def resolve_reading_order(
+    boxes: Iterable[DetectedBox],
+    reading_direction: str = "rtl",
+) -> tuple[DetectedBox, ...]:
+    """Single source of truth assigning 1-based reading-order IDs for 'rtl' or 'ltr'."""
+    is_rtl = reading_direction.strip().lower() != "ltr"
+    return sort_boxes_manga_order(boxes, rtl=is_rtl)
