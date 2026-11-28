@@ -5,6 +5,7 @@ from nelmantrans.infrastructure.detectors.comic_text_detector import (
     ComicTextDetectorOnnx,
 )
 from nelmantrans.infrastructure.detectors.som_annotator import (
+    FileSomAnnotator,
     annotate_som,
     compute_som_badge_rect,
 )
@@ -12,6 +13,7 @@ from nelmantrans.infrastructure.detectors.som_annotator import (
 __all__ = [
     "ComicTextDetectorConfig",
     "ComicTextDetectorOnnx",
+    "FileSomAnnotator",
     "annotate_som",
     "compute_som_badge_rect",
 ]
