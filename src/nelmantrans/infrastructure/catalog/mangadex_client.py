@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -148,6 +149,13 @@ class MangaDexApiClient:
         self._cover_dir = self._config.resolved_cover_dir
         if self._cover_dir is not None:
             self._cover_dir.mkdir(parents=True, exist_ok=True)
+        self._closed = False
+        self._report_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="md_report"
+        )
+        self._report_lock = threading.Lock()
+        self._report_backoff_until = 0.0
+        self._report_futures: set[Future[None]] = set()
 
     def _throttle(self) -> None:
         min_interval = 1.0 / max(0.5, self._config.max_requests_per_second)
@@ -238,6 +246,7 @@ class MangaDexApiClient:
         languages: tuple[str, ...] = (),
         limit: int = 100,
         offset: int = 0,
+        include_external: bool = False,
     ) -> tuple[ChapterInfo, ...]:
         page_limit = 500 if (limit == 100 and offset == 0) else max(1, min(500, limit))
         cur_offset = max(0, offset)
@@ -252,8 +261,10 @@ class MangaDexApiClient:
                 ("order[volume]", "asc"),
                 ("order[chapter]", "asc"),
                 ("includes[]", "scanlation_group"),
-                ("includeExternalUrl", "1"),
+                ("includeExternalUrl", "1" if include_external else "0"),
             ]
+            if not include_external:
+                params.append(("includeEmptyPages", "0"))
             for lang in languages:
                 params.append(("translatedLanguage[]", lang))
 
@@ -333,26 +344,65 @@ class MangaDexApiClient:
         num_bytes: int,
         duration_ms: int,
     ) -> None:
-        if not self._config.report_at_home or not self._needs_at_home_report(url):
+        if (
+            self._closed
+            or not self._config.report_at_home
+            or not self._needs_at_home_report(url)
+        ):
             return
+        with self._report_lock:
+            if time.monotonic() < self._report_backoff_until:
+                return
+
+        def _send() -> None:
+            if self._closed:
+                return
+            try:
+                self._client.post(
+                    self._config.report_url,
+                    json={
+                        "url": url,
+                        "success": success,
+                        "cached": cached,
+                        "bytes": num_bytes,
+                        "duration": max(1, duration_ms),
+                    },
+                    headers={
+                        "Content-Type": "application/json",
+                        "User-Agent": self._config.user_agent,
+                    },
+                    timeout=2.0,
+                )
+            except Exception as exc:
+                with self._report_lock:
+                    self._report_backoff_until = time.monotonic() + 60.0
+                _LOG.debug("MangaDex@Home report ignored failure for %s: %s", url, exc)
+
         try:
-            self._client.post(
-                self._config.report_url,
-                json={
-                    "url": url,
-                    "success": success,
-                    "cached": cached,
-                    "bytes": num_bytes,
-                    "duration": max(1, duration_ms),
-                },
-                headers={
-                    "Content-Type": "application/json",
-                    "User-Agent": self._config.user_agent,
-                },
-                timeout=5.0,
-            )
-        except Exception as exc:
-            _LOG.debug("MangaDex@Home report ignored failure for %s: %s", url, exc)
+            fut = self._report_executor.submit(_send)
+        except RuntimeError:
+            return
+        with self._report_lock:
+            self._report_futures.add(fut)
+        fut.add_done_callback(self._on_report_done)
+
+    def _on_report_done(self, fut: Future[None]) -> None:
+        with self._report_lock:
+            self._report_futures.discard(fut)
+
+    def flush_reports(self, timeout: float = 5.0) -> None:
+        """Wait for queued asynchronous MangaDex@Home health reports to settle."""
+        with self._report_lock:
+            pending = list(self._report_futures)
+        deadline = time.monotonic() + max(0.0, timeout)
+        for fut in pending:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            try:
+                fut.result(timeout=rem)
+            except Exception:
+                continue
 
     def _write_cover_disk_cache(self, url: str, data: bytes) -> None:
         if self._cover_dir is None or not data:
@@ -461,6 +511,10 @@ class MangaDexApiClient:
         return data
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        self._report_executor.shutdown(wait=True, cancel_futures=True)
         if self._owns_client:
             self._client.close()
 

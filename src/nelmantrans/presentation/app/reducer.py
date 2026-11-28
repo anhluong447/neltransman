@@ -120,7 +120,11 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
             if default_lang in ("", "all")
             else default_lang
         )
-        lang = state.detail_language_filter or applied_filter
+        same_series = (
+            state.selected_detail is not None
+            and state.selected_detail.series.series_id == intent.series_id
+        )
+        lang = (state.detail_language_filter or applied_filter) if same_series else applied_filter
         langs = (lang,) if lang else ()
         return (
             replace(

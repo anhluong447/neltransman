@@ -184,7 +184,7 @@ class MainWindow(FluentWindow):
     def render_state(self, state: AppState) -> None:
         target = self._screen_widgets.get(state.screen, self.explore_interface)
         if self.stackedWidget.currentWidget() is not target:
-            self.stackedWidget.setCurrentWidget(target)
+            self.stackedWidget.setCurrentWidget(target, popOut=False)
 
         # Hide navigation rail inside Reader for distraction-free viewing
         self.navigationInterface.setVisible(state.screen != AppScreen.READER)
