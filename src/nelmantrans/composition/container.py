@@ -1,0 +1,90 @@
+"""Composition Root wiring infrastructure adapters into application use cases and MVI store."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+from nelmantrans.application.scheduler import PrefetchScheduler
+from nelmantrans.application.use_cases import (
+    EditBoxTranslationUseCase,
+    RetranslatePageUseCase,
+    TranslatePageUseCase,
+    UpdateGlossaryUseCase,
+)
+from nelmantrans.infrastructure.detectors import (
+    ComicTextDetectorConfig,
+    ComicTextDetectorOnnx,
+    FileSomAnnotator,
+)
+from nelmantrans.infrastructure.renderers import OpenCvPillowRenderer
+from nelmantrans.infrastructure.storage import SqliteMangaRepository
+from nelmantrans.infrastructure.translators import AgyCliTranslator, AgyTranslatorConfig
+from nelmantrans.presentation.reader.store import ReaderStore
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+@dataclass(frozen=True)
+class AppConfig:
+    """Application runtime configuration."""
+
+    db_path: Path = _REPO_ROOT / "data" / "nelmantrans.db"
+    work_dir: Path = _REPO_ROOT / "data" / "work"
+    detector_model_path: Path = _REPO_ROOT / "models" / "comictextdetector.pt.onnx"
+    bridge_host: str = "127.0.0.1"
+    bridge_port: int = 18765
+
+
+class AppContainer:
+    """Owns concrete dependencies and ensures clean resource shutdown."""
+
+    def __init__(
+        self,
+        config: AppConfig | None = None,
+        *,
+        ui_invoker: Callable[[Callable[[], None]], None] | None = None,
+    ) -> None:
+        self.config = config or AppConfig()
+        self.config.work_dir.mkdir(parents=True, exist_ok=True)
+        self.config.db_path.parent.mkdir(parents=True, exist_ok=True)
+
+        self.repository = SqliteMangaRepository(self.config.db_path)
+        self.detector = ComicTextDetectorOnnx(
+            ComicTextDetectorConfig(model_path=self.config.detector_model_path)
+        )
+        # Share work_dir between FileSomAnnotator and AgyCliTranslator (--add-dir)
+        self.som_annotator = FileSomAnnotator(self.config.work_dir)
+        self.translator = AgyCliTranslator(AgyTranslatorConfig(work_dir=self.config.work_dir))
+        self.renderer = OpenCvPillowRenderer()
+
+        self.translate_use_case = TranslatePageUseCase(
+            detector=self.detector,
+            som_annotator=self.som_annotator,
+            translator=self.translator,
+            renderer=self.renderer,
+            translation_cache=self.repository,
+            glossary_repo=self.repository,
+            detection_cache=self.repository,
+        )
+        self.retranslate_use_case = RetranslatePageUseCase(self.translate_use_case)
+        self.edit_box_use_case = EditBoxTranslationUseCase(
+            detector=self.detector,
+            renderer=self.renderer,
+            translation_cache=self.repository,
+            detection_cache=self.repository,
+        )
+        self.glossary_use_case = UpdateGlossaryUseCase(self.repository)
+        self.scheduler = PrefetchScheduler(self.translate_use_case)
+        self.reader_store = ReaderStore(
+            scheduler=self.scheduler,
+            edit_box_use_case=self.edit_box_use_case,
+            glossary_use_case=self.glossary_use_case,
+            ui_invoker=ui_invoker,
+        )
+
+    def close(self) -> None:
+        self.scheduler.shutdown(wait=True)
+        self.translator.close()
+        self.repository.close()

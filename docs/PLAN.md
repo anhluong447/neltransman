@@ -199,6 +199,11 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
 
 ### Tiêu chí hoàn thành
 - Mở được app đọc folder ảnh local mượt mà với fade-in và sidebar; mọi test M0–M5 pass.
+- **M5 Post-Milestone Brainstorm & Audit (Đã kiểm chứng):**
+  - `pytest-qt` test phát hiện lỗi PySide6 `QComboBox.itemData` chuyển `StrEnum` thành `QVariant`/`str` làm `SwitchModeIntent` không bắn; đã sửa dùng `.value` + parse `ReaderMode(raw)` và verify xanh 32/32 tests.
+  - Phát hiện và sửa closure bug tiềm ẩn ở `ReaderStore` (`except Exception as exc` trong lambda) trước khi chạy UI thật.
+  - `test_mvi_core_is_qt_independent` đã mở rộng quét toàn bộ `presentation/reader/` xác nhận MVI core tách bạch hoàn toàn khỏi `PySide6`.
+  - **Lưu ý cho M6:** Bridge HTTP chạy trên thread riêng của uvicorn/FastAPI → dùng `QtUiInvoker` + `ReaderStore.dispatch(...)` để đẩy `LoadChapterIntent` / `NavigateToPageIntent` từ MangaDex về UI thread an toàn.
 
 ---
 
