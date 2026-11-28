@@ -90,7 +90,13 @@ def test_clean_architecture_import_boundaries() -> None:
 
 
 def test_mvi_core_is_qt_independent() -> None:
-    mvi_file = SRC_ROOT / "presentation" / "mvi.py"
-    imports = _extract_import_targets(mvi_file)
-    for mod in imports:
-        assert not mod.startswith("PySide6"), f"presentation/mvi.py must not depend on Qt: {mod}"
+    targets = [SRC_ROOT / "presentation" / "mvi.py"]
+    reader_dir = SRC_ROOT / "presentation" / "reader"
+    if reader_dir.exists():
+        targets.extend(sorted(reader_dir.rglob("*.py")))
+    for py_file in targets:
+        imports = _extract_import_targets(py_file)
+        for mod in imports:
+            assert not mod.startswith("PySide6"), (
+                f"{py_file.name} must not depend on Qt: {mod}"
+            )

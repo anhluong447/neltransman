@@ -16,6 +16,7 @@ build/
 .mypy_cache/
 
 # Project runtime data & downloaded models/samples
+data/
 models/
 *.db
 *.sqlite3
