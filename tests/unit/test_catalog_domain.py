@@ -103,3 +103,23 @@ def test_group_chapters_numeric_order_dedup_and_oneshot_last() -> None:
     # Without preferred_group, highest pages_count wins
     en_auto = group_chapters(chapters, preferred_language="en")
     assert en_auto[0].chapter_id == "c1_g2"
+
+
+def test_group_chapters_with_variants_keeps_language_and_group_choices() -> None:
+    from nelmantrans.domain.chapter_order import (
+        format_chapter_variant_label,
+        group_chapters_with_variants,
+    )
+
+    chapters = (
+        ChapterInfo("c2_en", "m1", "2", language="en", scanlation_group="Nhóm B", pages_count=20),
+        ChapterInfo("c1_en_b", "m1", "1", language="en", scanlation_group="Nhóm B", pages_count=18),
+        ChapterInfo("c1_en_a", "m1", "1", language="en", scanlation_group="Nhóm A", pages_count=16),
+        ChapterInfo("c1_vi", "m1", "1", language="vi", scanlation_group="VTrans", pages_count=19),
+    )
+
+    groups = group_chapters_with_variants(chapters)
+    assert [g.chapter_number for g in groups] == ["1", "2"]
+    assert [v.chapter_id for v in groups[0].variants] == ["c1_vi", "c1_en_a", "c1_en_b"]
+    assert format_chapter_variant_label(groups[0].variants[1]) == "EN - Nhóm A (16 tr)"
+    assert format_chapter_variant_label(groups[0].variants[2]) == "EN - Nhóm B (18 tr)"

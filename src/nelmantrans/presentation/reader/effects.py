@@ -31,6 +31,21 @@ class TranslatePageEffect:
 
 
 @dataclass(frozen=True)
+class TranslateBatchEffect:
+    pages: tuple[tuple[int, str, int], ...]  # (page_index, page_hash, generation)
+    series_id: str
+    series_title: str
+    chapter_id: str
+    chapter_label: str
+    source_language: str
+    reading_direction: str
+    recent_lines: tuple[str, ...]
+    priority: JobPriority
+    force_retranslate: bool = False
+    high_quality: bool = False
+
+
+@dataclass(frozen=True)
 class EditBoxEffect:
     page_index: int
     page_hash: str
@@ -60,6 +75,7 @@ class ShowToastEffect:
 type ReaderEffect = (
     SwitchChapterSchedulerEffect
     | TranslatePageEffect
+    | TranslateBatchEffect
     | EditBoxEffect
     | UpsertGlossaryEffect
     | LoadGlossaryEffect

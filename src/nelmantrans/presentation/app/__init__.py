@@ -2,6 +2,7 @@
 
 from nelmantrans.presentation.app.effects import (
     AppEffect,
+    CancelChapterPipelineEffect,
     DispatchLoadChapterToReaderEffect,
     DownloadChapterEffect,
     FetchDetailEffect,
@@ -17,6 +18,7 @@ from nelmantrans.presentation.app.intents import (
     AppIntent,
     BackFromReaderIntent,
     BookmarkUpdatedIntent,
+    CancelChapterLoadingIntent,
     ClearErrorIntent,
     DetailFailedIntent,
     DetailLoadedIntent,
@@ -38,6 +40,7 @@ from nelmantrans.presentation.app.intents import (
     SetSeriesReadingDirectionIntent,
     SyncBridgeChapterIntent,
     ToggleBookmarkIntent,
+    UpdateChapterLoadingIntent,
     UpdateSettingsIntent,
 )
 from nelmantrans.presentation.app.reducer import reduce_app
@@ -53,6 +56,8 @@ __all__ = [
     "AppStore",
     "BackFromReaderIntent",
     "BookmarkUpdatedIntent",
+    "CancelChapterLoadingIntent",
+    "CancelChapterPipelineEffect",
     "ClearErrorIntent",
     "DetailFailedIntent",
     "DetailLoadedIntent",
@@ -80,10 +85,11 @@ __all__ = [
     "SearchMangaIntent",
     "SeriesDirectionLoadedIntent",
     "SetSeriesReadingDirectionIntent",
-    "SyncBridgeChapterIntent",
     "ShowInfoBannerEffect",
+    "SyncBridgeChapterIntent",
     "ToggleBookmarkEffect",
     "ToggleBookmarkIntent",
+    "UpdateChapterLoadingIntent",
     "UpdateSettingsIntent",
     "reduce_app",
 ]

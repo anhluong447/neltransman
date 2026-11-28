@@ -78,6 +78,7 @@ class SettingsInterface(ScrollArea):
         root.addStretch(1)
         self.setWidget(container)
         self.setWidgetResizable(True)
+        self.enableTransparentBackground()
 
     def _on_save(self) -> None:
         self._store.dispatch(

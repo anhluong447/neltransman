@@ -172,24 +172,32 @@ def test_zen_reader_hud_autohide_peek_and_bubble_click_edit(qtbot, tmp_path: Pat
         # HUD auto-hides after idle timeout
         qtbot.waitUntil(lambda: not zen.top_hud.isVisible(), timeout=1500)
 
-        # Moving mouse wakes HUD back up
-        zen.show_hud()
+        # Mouse move over inner canvas/label wakes HUD immediately (no repeated clicks needed)
+        canvas = zen._canvases[0]
+        deepest = canvas.childAt(canvas.rect().center()) or canvas
+        qtbot.mouseMove(deepest, deepest.mapFrom(canvas, QPoint(40, 40)))
         assert zen.top_hud.isVisible()
         assert zen.bottom_hud.isVisible()
 
-        # Click directly on center of bubble (box 1: 100..300, 150..450 in 400x600 image)
-        canvas = zen._canvases[0]
+        # Clicking anywhere on the page (even over a bubble) toggles HUD cleanly without popup
         center_pt = QPoint(canvas.width() // 2, canvas.height() // 2)
         qtbot.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=center_pt)
+        assert not zen.top_hud.isVisible()
+        assert not hasattr(zen, "_active_flyout")
 
-        assert zen._active_flyout is not None
-        zen._active_edit_input.setText("Chào buổi sáng nhé!")
-        zen._active_save_btn.click()
+        # Arrow keys work immediately AFTER clicking the page (scroll_area does not steal focus!)
+        from PySide6.QtWidgets import QApplication
 
-        qtbot.waitUntil(
-            lambda: store.state.pages[0].boxes[0].vi == "Chào buổi sáng nhé!",
-            timeout=2000,
-        )
+        focus_w = QApplication.focusWidget()
+        assert focus_w is not None
+        qtbot.keyClick(focus_w, Qt.Key.Key_Right)
+        assert store.state.current_index == 1
+        qtbot.keyClick(QApplication.focusWidget(), Qt.Key.Key_Left)
+        assert store.state.current_index == 0
+
+        # Single left click wakes HUD back up cleanly
+        qtbot.mouseClick(canvas, Qt.MouseButton.LeftButton, pos=center_pt)
+        assert zen.top_hud.isVisible()
 
         # Spacebar peek original
         qtbot.keyPress(zen, Qt.Key.Key_Space)
@@ -282,39 +290,66 @@ def test_zen_reader_double_ltr_long_strip_sync_glossary_flyout_target_and_focus_
         store.dispatch(SwitchModeIntent(ReaderMode.DOUBLE))
         assert [c._page_vm.page_index for c in zen._canvases if c._page_vm is not None] == [0, 1]
 
-        # 2) Flyout opened on 2nd canvas (page 1) retranslates page 1 (not page 0)
-        retranslated_pages.clear()
-        c1 = zen._canvases[1]
-        qtbot.mouseClick(
-            c1, Qt.MouseButton.LeftButton, pos=QPoint(c1.width() // 2, c1.height() // 2)
-        )
-        assert zen._active_flyout is not None
-        assert zen._active_retranslate_btn is not None
-        zen._active_retranslate_btn.click()
-        qtbot.waitUntil(lambda: 1 in retranslated_pages, timeout=3000)
+        # 2) Corner loading pill shows while viewing an untranslated page and hides once READY
+        from threading import Event as _Ev
 
-        # If chapter changes while flyout is open, clicking Save must NOT mutate new chapter
-        c1 = zen._canvases[1]
-        qtbot.mouseClick(
-            c1, Qt.MouseButton.LeftButton, pos=QPoint(c1.width() // 2, c1.height() // 2)
-        )
-        assert zen._active_flyout is not None
-        store.dispatch(
-            LoadChapterIntent(
-                series_id="s1",
-                series_title="Manhua LTR",
-                chapter_id="c2",
-                chapter_label="Ch. 2",
-                page_images=(_make_png((180, 180, 180)), _make_png((190, 190, 190))),
-                reading_direction="ltr",
+        gate_tr = _Ev()
+
+        class _SlowPageTr(_ZenTr):
+            def translate_page(self, path, boxes, ctx: TranslationContext, page_hash: str, **kw):
+                gate_tr.wait(2.0)
+                return super().translate_page(path, boxes, ctx, page_hash, **kw)
+
+        slow_sched = PrefetchScheduler(
+            TranslatePageUseCase(
+                detector=det,
+                som_annotator=_ZenSom(tmp_path),
+                translator=_SlowPageTr(),
+                renderer=rnd,
+                translation_cache=_ZenRepo(),
+                glossary_repo=_ZenRepo(),
+                detection_cache=_ZenRepo(),
             )
         )
-        qtbot.waitUntil(lambda: store.state.pages[0].status == PageStatus.READY, timeout=3000)
-        if zen._active_edit_input is not None and zen._active_save_btn is not None:
-            zen._active_edit_input.setText("STALE WRITE")
-            zen._active_save_btn.click()
-            qtbot.wait(50)
-        assert store.state.pages[0].boxes[0].vi != "STALE WRITE"
+        slow_store = ReaderStore(
+            scheduler=slow_sched,
+            edit_box_use_case=EditBoxTranslationUseCase(
+                detector=det, renderer=rnd, translation_cache=_ZenRepo()
+            ),
+            glossary_use_case=UpdateGlossaryUseCase(_ZenRepo()),
+            ui_invoker=invoker.invoke,
+        )
+        slow_zen = ZenReaderInterface(
+            slow_store,
+            on_back=lambda: None,
+            on_next_chapter=lambda: None,
+            on_prev_chapter=lambda: None,
+        )
+        slow_zen.resize(800, 600)
+        qtbot.addWidget(slow_zen)
+        slow_zen.show()
+        try:
+            slow_store.dispatch(
+                LoadChapterIntent(
+                    series_id="s1",
+                    series_title="Slow Manga",
+                    chapter_id="c-slow",
+                    chapter_label="Ch. Slow",
+                    page_images=(_make_png((205, 205, 205)), _make_png((215, 215, 215))),
+                )
+            )
+            assert slow_zen.corner_loading_pill.isVisible() is True
+            assert not slow_zen._canvases[0]._orig_pixmap.isNull()
+            gate_tr.set()
+            qtbot.waitUntil(
+                lambda: slow_store.state.pages[0].status == PageStatus.READY, timeout=3000
+            )
+            assert slow_zen.corner_loading_pill.isVisible() is False
+        finally:
+            gate_tr.set()
+            slow_zen.close()
+            slow_store.shutdown(wait=True)
+            slow_sched.shutdown(wait=True)
 
         # 3) Glossary table refreshes when same count has changed values
         store.dispatch(

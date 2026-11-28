@@ -7,6 +7,7 @@ from dataclasses import replace
 from nelmantrans.domain.chapter_order import group_chapters
 from nelmantrans.presentation.app.effects import (
     AppEffect,
+    CancelChapterPipelineEffect,
     DispatchLoadChapterToReaderEffect,
     DownloadChapterEffect,
     FetchDetailEffect,
@@ -22,6 +23,7 @@ from nelmantrans.presentation.app.intents import (
     AppIntent,
     BackFromReaderIntent,
     BookmarkUpdatedIntent,
+    CancelChapterLoadingIntent,
     ClearErrorIntent,
     DetailFailedIntent,
     DetailLoadedIntent,
@@ -43,6 +45,7 @@ from nelmantrans.presentation.app.intents import (
     SetSeriesReadingDirectionIntent,
     SyncBridgeChapterIntent,
     ToggleBookmarkIntent,
+    UpdateChapterLoadingIntent,
     UpdateSettingsIntent,
 )
 from nelmantrans.presentation.app.state import AppScreen, AppState
@@ -67,13 +70,18 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
         effects: list[AppEffect] = []
         if intent.screen in (AppScreen.LIBRARY, AppScreen.HISTORY):
             effects.append(LoadLibraryAndHistoryEffect())
-        prev = state.screen if state.screen != AppScreen.READER else state.previous_screen
+        prev = (
+            state.screen
+            if state.screen not in (AppScreen.READER, AppScreen.LOADING)
+            else state.previous_screen
+        )
         ch_req = state.chapter_request_id
         ch_loading = state.chapter_loading
-        if intent.screen != AppScreen.READER and state.chapter_loading:
-            # Invalidate in-flight chapter download so stale load never hijacks navigation.
+        if intent.screen not in (AppScreen.READER, AppScreen.LOADING) and state.chapter_loading:
+            # Invalidate in-flight chapter download/gate so stale load never hijacks navigation.
             ch_req += 1
             ch_loading = False
+            effects.append(CancelChapterPipelineEffect())
         return (
             replace(
                 state,
@@ -218,8 +226,25 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
             )
         next_req = state.chapter_request_id + 1
         owning_series = _resolve_series_for_chapter(state, intent.chapter, intent.series)
+        prev = (
+            state.screen
+            if state.screen not in (AppScreen.READER, AppScreen.LOADING)
+            else state.previous_screen
+        )
+        ser_title = owning_series.title if owning_series else "MangaDex"
         return (
-            replace(state, chapter_loading=True, chapter_request_id=next_req, last_error=""),
+            replace(
+                state,
+                screen=AppScreen.LOADING,
+                previous_screen=prev,
+                chapter_loading=True,
+                chapter_request_id=next_req,
+                loading_title=f"{ser_title} — {intent.chapter.display_label}",
+                loading_stage="Đang tải trang truyện từ MangaDex...",
+                loading_done=0,
+                loading_total=max(1, min(5, intent.chapter.pages_count or 5)),
+                last_error="",
+            ),
             (
                 DownloadChapterEffect(
                     chapter=intent.chapter,
@@ -230,10 +255,54 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
             ),
         )
 
+    if isinstance(intent, UpdateChapterLoadingIntent):
+        if not state.chapter_loading or (
+            intent.request_id and intent.request_id != state.chapter_request_id
+        ):
+            return state, ()
+        return (
+            replace(
+                state,
+                loading_stage=intent.stage,
+                loading_done=max(0, intent.done),
+                loading_total=max(1, intent.total) if intent.total else state.loading_total,
+            ),
+            (),
+        )
+
+    if isinstance(intent, CancelChapterLoadingIntent):
+        target = (
+            state.previous_screen
+            if state.previous_screen not in (AppScreen.READER, AppScreen.LOADING)
+            else AppScreen.DETAIL
+        )
+        if target == AppScreen.DETAIL and state.selected_detail is None:
+            target = AppScreen.EXPLORE
+        next_req = (
+            state.chapter_request_id + 1
+            if state.chapter_loading
+            else state.chapter_request_id
+        )
+        return (
+            replace(
+                state,
+                screen=target,
+                chapter_loading=False,
+                chapter_request_id=next_req,
+                loading_stage="",
+                loading_done=0,
+            ),
+            (CancelChapterPipelineEffect(), LoadLibraryAndHistoryEffect()),
+        )
+
     if isinstance(intent, RemoteChapterLoadedIntent):
         if intent.request_id != state.chapter_request_id:
             return state, ()
-        prev = state.screen if state.screen != AppScreen.READER else state.previous_screen
+        prev = (
+            state.screen
+            if state.screen not in (AppScreen.READER, AppScreen.LOADING)
+            else state.previous_screen
+        )
         series = _resolve_series_for_chapter(state, intent.chapter, intent.series)
         ch_list = (
             state.selected_detail.chapters
@@ -268,6 +337,7 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
                 screen=AppScreen.READER,
                 previous_screen=prev,
                 chapter_loading=False,
+                loading_stage="",
                 active_series=series,
                 active_chapter=intent.chapter,
                 active_chapter_list=ch_list,
@@ -283,6 +353,7 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
                     prefer_high_quality=state.settings.prefer_high_quality,
                     fallback_source_language=fallback_lang,
                     page_errors=intent.page_errors,
+                    pre_translated=intent.pre_translated,
                 ),
             ),
         )
@@ -290,8 +361,22 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
     if isinstance(intent, RemoteChapterFailedIntent):
         if intent.request_id != state.chapter_request_id:
             return state, ()
+        target = (
+            state.previous_screen
+            if state.screen == AppScreen.LOADING
+            and state.previous_screen not in (AppScreen.READER, AppScreen.LOADING)
+            else state.screen
+        )
+        if target == AppScreen.LOADING:
+            target = AppScreen.DETAIL if state.selected_detail is not None else AppScreen.EXPLORE
         return (
-            replace(state, chapter_loading=False, last_error=intent.error),
+            replace(
+                state,
+                screen=target,
+                chapter_loading=False,
+                loading_stage="",
+                last_error=intent.error,
+            ),
             (ShowInfoBannerEffect("error", "Không tải được chương", intent.error),),
         )
 
@@ -382,7 +467,20 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
         next_ch = grouped[target_idx]
         next_req = state.chapter_request_id + 1
         return (
-            replace(state, chapter_loading=True, chapter_request_id=next_req, last_error=""),
+            replace(
+                state,
+                screen=AppScreen.LOADING,
+                chapter_loading=True,
+                chapter_request_id=next_req,
+                loading_title=(
+                    f"{state.active_series.title if state.active_series else 'MangaDex'} — "
+                    f"{next_ch.display_label}"
+                ),
+                loading_stage="Đang tải chương tiếp theo...",
+                loading_done=0,
+                loading_total=max(1, min(5, next_ch.pages_count or 5)),
+                last_error="",
+            ),
             (
                 DownloadChapterEffect(
                     chapter=next_ch,

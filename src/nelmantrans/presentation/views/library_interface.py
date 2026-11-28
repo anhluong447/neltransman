@@ -61,6 +61,7 @@ class LibraryInterface(ScrollArea):
         self.setWidget(self._container)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.enableTransparentBackground()
 
     def render_state(self, state: AppState) -> None:
         self.empty_label.setVisible(not state.bookmarks)
@@ -113,6 +114,7 @@ class HistoryInterface(ScrollArea):
         self.setWidget(self._container)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.enableTransparentBackground()
 
     def render_state(self, state: AppState) -> None:
         self.empty_label.setVisible(not state.history)

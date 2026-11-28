@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Any
 
 from nelmantrans.domain.catalog_models import (
     CatalogQuery,
@@ -58,6 +59,12 @@ class DispatchLoadChapterToReaderEffect:
     prefer_high_quality: bool = False
     fallback_source_language: str = "auto"
     page_errors: tuple[tuple[int, str], ...] = ()
+    pre_translated: tuple[tuple[int, Any], ...] = ()
+
+
+@dataclass(frozen=True)
+class CancelChapterPipelineEffect:
+    pass
 
 
 @dataclass(frozen=True)
@@ -86,6 +93,7 @@ type AppEffect = (
     | DownloadChapterEffect
     | SaveReadingProgressEffect
     | DispatchLoadChapterToReaderEffect
+    | CancelChapterPipelineEffect
     | SaveSettingsEffect
     | SaveSeriesDirectionEffect
     | ShowInfoBannerEffect

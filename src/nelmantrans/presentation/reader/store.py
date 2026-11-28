@@ -14,7 +14,7 @@ from nelmantrans.application.diagnostic_context import (
     get_diagnostic_context,
     log_event,
 )
-from nelmantrans.application.dtos import PageInput
+from nelmantrans.application.dtos import JobPriority, PageInput
 from nelmantrans.application.scheduler import PrefetchScheduler
 from nelmantrans.application.use_cases import (
     EditBoxTranslationUseCase,
@@ -27,6 +27,7 @@ from nelmantrans.presentation.reader.effects import (
     ReaderEffect,
     ShowToastEffect,
     SwitchChapterSchedulerEffect,
+    TranslateBatchEffect,
     TranslatePageEffect,
     UpsertGlossaryEffect,
 )
@@ -71,6 +72,29 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
         self._chapter_trace = ""
         self.register_effect_handler(self._handle_effect)
 
+    def cancel_pending(self, active_chapter_id: str = "") -> int:
+        """Cancel queued translation jobs outside the given chapter id."""
+        return self._scheduler.set_active_chapter(active_chapter_id)
+
+    def submit_gate_batch(
+        self,
+        pages: tuple[PageInput, ...],
+        *,
+        high_quality: bool = False,
+        on_page_done: Callable[[int, object], None] | None = None,
+    ):
+        """Synchronously obtain a Future for preparing an initial 5-page gate batch."""
+        for p in pages:
+            if p.image_bytes:
+                self.image_store.put_original(p.resolved_hash(), p.image_bytes)
+        self._scheduler.set_active_chapter(pages[0].chapter_id if pages else "")
+        return self._scheduler.submit_batch(
+            pages,
+            priority=JobPriority.HIGH,
+            high_quality=high_quality,
+            on_page_done=on_page_done,
+        )
+
     def get_page_bytes(self, page_hash: str, *, translated: bool = False) -> bytes | None:
         """Retrieve cached original or rendered page bytes by SHA-256 hash."""
         if translated:
@@ -89,6 +113,9 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
             for raw in intent.page_images:
                 if raw:
                     self.image_store.put_original(hashlib.sha256(raw).hexdigest(), raw)
+            for _idx, art in intent.pre_translated:
+                if art.rendered_image_bytes:
+                    self.image_store.put_translated(art.page_hash, art.rendered_image_bytes)
         elif isinstance(intent, PageTranslationCompletedIntent):
             if intent.artifact.rendered_image_bytes:
                 self.image_store.put_translated(
@@ -207,6 +234,145 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
                     )
 
             fut.add_done_callback(_on_done)
+            return
+
+        if isinstance(effect, TranslateBatchEffect):
+            batch_inputs: list[PageInput] = []
+            gen_map: dict[int, int] = {}
+            missing_entries: list[tuple[int, int]] = []
+            for p_idx, p_hash, p_gen in effect.pages:
+                orig = self.image_store.get_original(p_hash)
+                if not orig:
+                    missing_entries.append((p_idx, p_gen))
+                    continue
+                gen_map[p_idx] = p_gen
+                batch_inputs.append(
+                    PageInput(
+                        series_id=effect.series_id,
+                        series_title=effect.series_title,
+                        chapter_id=effect.chapter_id,
+                        chapter_label=effect.chapter_label,
+                        page_index=p_idx,
+                        image_bytes=orig,
+                        page_hash=p_hash,
+                        source_language=effect.source_language,
+                        reading_direction=effect.reading_direction,
+                        recent_lines=effect.recent_lines,
+                        trace_id=self._chapter_trace,
+                        generation=p_gen,
+                    )
+                )
+
+            for m_idx, m_gen in missing_entries:
+                self._run_on_ui(
+                    lambda idx=m_idx, gen=m_gen: self.dispatch(
+                        PageTranslationFailedIntent(
+                            idx,
+                            "Original page bytes missing from image store",
+                            chapter_id=effect.chapter_id,
+                            generation=gen,
+                        )
+                    )
+                )
+
+            if not batch_inputs:
+                return
+
+            cid = effect.chapter_id
+            trace = self._chapter_trace
+
+            def _on_page_done(
+                p_idx: int,
+                artifact,
+                chap_id: str = cid,
+                g_map: dict[int, int] = gen_map,
+                tr_id: str = trace,
+            ) -> None:
+                if self._closed:
+                    return
+                p_gen = g_map.get(p_idx, 0)
+                with bind_diagnostic_context(trace_id=tr_id):
+                    self._run_on_ui(
+                        lambda a=artifact, idx=p_idx, gen=p_gen: self.dispatch(
+                            PageTranslationCompletedIntent(
+                                idx, a, chapter_id=chap_id, generation=gen
+                            )
+                        )
+                    )
+
+            submit_batch_fn = getattr(self._scheduler, "submit_batch", None)
+            if callable(submit_batch_fn):
+                fut = submit_batch_fn(
+                    tuple(batch_inputs),
+                    priority=effect.priority,
+                    force_retranslate=effect.force_retranslate,
+                    high_quality=effect.high_quality,
+                    on_page_done=_on_page_done,
+                )
+
+                def _on_batch_done(
+                    done_fut,
+                    chap_id: str = cid,
+                    g_map: dict[int, int] = gen_map,
+                    tr_id: str = trace,
+                ) -> None:
+                    if self._closed or done_fut.cancelled():
+                        return
+                    with bind_diagnostic_context(trace_id=tr_id):
+                        try:
+                            done_fut.result()
+                        except Exception as exc:
+                            err_msg = str(exc)
+                            for p_idx, p_gen in g_map.items():
+                                self._run_on_ui(
+                                    lambda m=err_msg, idx=p_idx, gen=p_gen: self.dispatch(
+                                        PageTranslationFailedIntent(
+                                            idx, m, chapter_id=chap_id, generation=gen
+                                        )
+                                    )
+                                )
+
+                fut.add_done_callback(_on_batch_done)
+            else:
+                for p_in in batch_inputs:
+                    sfut = self._scheduler.submit(
+                        p_in,
+                        priority=effect.priority,
+                        force_retranslate=effect.force_retranslate,
+                        high_quality=effect.high_quality,
+                    )
+
+                    def _on_single_done(
+                        done_fut,
+                        idx: int = p_in.page_index,
+                        chap_id: str = cid,
+                        gen: int = p_in.generation,
+                        tr_id: str = trace,
+                    ) -> None:
+                        if self._closed or done_fut.cancelled():
+                            return
+                        with bind_diagnostic_context(trace_id=tr_id):
+                            try:
+                                art = done_fut.result()
+                            except Exception as exc:
+                                err_msg = str(exc)
+                                self._run_on_ui(
+                                    lambda m=err_msg: self.dispatch(
+                                        PageTranslationFailedIntent(
+                                            idx, m, chapter_id=chap_id, generation=gen
+                                        )
+                                    )
+                                )
+                                return
+                            self._run_on_ui(
+                                lambda a=art: self.dispatch(
+                                    PageTranslationCompletedIntent(
+                                        idx, a, chapter_id=chap_id, generation=gen
+                                    )
+                                )
+                            )
+
+                    sfut.add_done_callback(_on_single_done)
             return
 
         if isinstance(effect, EditBoxEffect):

@@ -21,6 +21,7 @@ from nelmantrans.application.scheduler import PrefetchScheduler
 from nelmantrans.application.use_cases import (
     EditBoxTranslationUseCase,
     RetranslatePageUseCase,
+    TranslateBatchUseCase,
     TranslatePageUseCase,
     UpdateGlossaryUseCase,
 )
@@ -112,6 +113,15 @@ class AppContainer:
             glossary_repo=self.repository,
             detection_cache=self.repository,
         )
+        self.translate_batch_use_case = TranslateBatchUseCase(
+            detector=self.detector,
+            som_annotator=self.som_annotator,
+            translator=self.translator,
+            renderer=self.renderer,
+            translation_cache=self.repository,
+            glossary_repo=self.repository,
+            detection_cache=self.repository,
+        )
         self.retranslate_use_case = RetranslatePageUseCase(self.translate_use_case)
         self.edit_box_use_case = EditBoxTranslationUseCase(
             detector=self.detector,
@@ -132,7 +142,10 @@ class AppContainer:
             default_reader_mode=saved_raw.get("default_reader_mode", "single"),
         )
 
-        self.scheduler = PrefetchScheduler(self.translate_use_case)
+        self.scheduler = PrefetchScheduler(
+            self.translate_use_case,
+            batch_use_case=self.translate_batch_use_case,
+        )
         self.reader_store = ReaderStore(
             scheduler=self.scheduler,
             edit_box_use_case=self.edit_box_use_case,

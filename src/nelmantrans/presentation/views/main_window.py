@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import Qt, QTimer
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtGui import QColor, QKeySequence, QShortcut
 from PySide6.QtWidgets import QWidget
 from qfluentwidgets import (
     FluentIcon,
@@ -38,6 +38,7 @@ from nelmantrans.presentation.views.detail_interface import MangaDetailInterface
 from nelmantrans.presentation.views.diagnostics_dialog import DiagnosticsDialog
 from nelmantrans.presentation.views.explore_interface import ExploreInterface
 from nelmantrans.presentation.views.library_interface import HistoryInterface, LibraryInterface
+from nelmantrans.presentation.views.loading_interface import LoadingInterface
 from nelmantrans.presentation.views.settings_interface import SettingsInterface
 from nelmantrans.presentation.views.widgets.cover_loader import AsyncCoverLoader
 from nelmantrans.presentation.views.zen_reader_interface import ZenReaderInterface
@@ -59,6 +60,8 @@ class MainWindow(FluentWindow):
         super().__init__(parent)
         setTheme(Theme.DARK)
         setThemeColor(PALETTE.accent)
+        self.setMicaEffectEnabled(False)
+        self.setCustomBackgroundColor(QColor(PALETTE.canvas_bg), QColor(PALETTE.canvas_bg))
         self.setWindowTitle("NelManTrans — MangaDex AI Reader")
         self.resize(1360, 880)
         self.setStyleSheet(build_global_qss())
@@ -83,6 +86,7 @@ class MainWindow(FluentWindow):
             get_glossary=app_store.get_glossary,
             parent=self,
         )
+        self.loading_interface = LoadingInterface(app_store, self)
         self.settings_interface = SettingsInterface(app_store, self)
 
         self.reader_view = ZenReaderInterface(
@@ -116,6 +120,8 @@ class MainWindow(FluentWindow):
 
         self.stackedWidget.addWidget(self.detail_interface)
         self._screen_widgets[AppScreen.DETAIL] = self.detail_interface
+        self.stackedWidget.addWidget(self.loading_interface)
+        self._screen_widgets[AppScreen.LOADING] = self.loading_interface
 
         # Keep AppStore synchronized when user clicks left navigation items directly
         self.stackedWidget.currentChanged.connect(self._on_stack_changed)
@@ -185,17 +191,24 @@ class MainWindow(FluentWindow):
 
     def render_state(self, state: AppState) -> None:
         target = self._screen_widgets.get(state.screen, self.explore_interface)
+        was_reader = self.stackedWidget.currentWidget() is self.reader_host
         if self.stackedWidget.currentWidget() is not target:
             self.stackedWidget.setCurrentWidget(target, popOut=False)
 
-        # Hide navigation rail inside Reader for distraction-free viewing
-        self.navigationInterface.setVisible(state.screen != AppScreen.READER)
+        # Hide navigation rail inside Loading & Reader for distraction-free focus
+        self.navigationInterface.setVisible(
+            state.screen not in (AppScreen.READER, AppScreen.LOADING)
+        )
 
         self.explore_interface.render_state(state)
         self.detail_interface.render_state(state)
+        self.loading_interface.render_state(state)
         self.library_interface.render_state(state)
         self.history_interface.render_state(state)
         self.settings_interface.render_state(state)
+
+        if state.screen == AppScreen.READER and not was_reader:
+            QTimer.singleShot(0, self.reader_view.focus_reader)
 
     def upsert_glossary_entry(self, series_id: str, entry: GlossaryEntry) -> None:
         self._app_store.upsert_glossary(series_id, entry)

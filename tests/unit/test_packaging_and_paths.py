@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 
 from nelmantrans.composition.container import resolve_default_data_dir, resolve_default_model_path
-from nelmantrans.resources import get_translation_schema_path
+from nelmantrans.resources import get_batch_translation_schema_path, get_translation_schema_path
 
 
 def test_packaged_translation_schema_loads_from_resources() -> None:
@@ -15,6 +15,11 @@ def test_packaged_translation_schema_loads_from_resources() -> None:
     data = json.loads(schema_path.read_text(encoding="utf-8"))
     assert data["title"] == "MangaPageTranslation"
     assert "boxes" in data["properties"]
+
+    batch_path = get_batch_translation_schema_path()
+    assert batch_path.exists()
+    batch_data = json.loads(batch_path.read_text(encoding="utf-8"))
+    assert "pages" in batch_data["properties"]
 
 
 def test_resolve_default_data_and_model_paths_respect_env_and_fallback(

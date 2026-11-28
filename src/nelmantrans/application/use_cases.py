@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -12,6 +12,7 @@ from time import perf_counter
 from nelmantrans.application.diagnostic_context import log_event
 from nelmantrans.application.dtos import PageInput, TranslatedPageArtifact
 from nelmantrans.domain.models import (
+    BatchTranslationItem,
     GlossaryEntry,
     PageTranslationResult,
     TranslationContext,
@@ -27,7 +28,7 @@ from nelmantrans.domain.ports import (
 )
 from nelmantrans.domain.reading_order import resolve_reading_order
 
-PIPELINE_VERSION = 2
+PIPELINE_VERSION = 3
 _LOG = logging.getLogger(__name__)
 
 
@@ -254,6 +255,300 @@ class TranslatePageUseCase:
             translation=translation,
             from_cache=False,
         )
+
+
+class TranslateBatchUseCase:
+    """Process a batch of 1..5 pages: skip cover/0-box pages, run one batch agy call, render all."""
+
+    def __init__(
+        self,
+        *,
+        detector: TextDetectorPort,
+        som_annotator: SomAnnotatorPort,
+        translator: PageTranslatorPort,
+        renderer: PageRendererPort,
+        translation_cache: TranslationCachePort,
+        glossary_repo: GlossaryRepositoryPort,
+        detection_cache: DetectionCachePort | None = None,
+    ) -> None:
+        self._detector = detector
+        self._som_annotator = som_annotator
+        self._translator = translator
+        self._renderer = renderer
+        self._translation_cache = translation_cache
+        self._glossary_repo = glossary_repo
+        self._detection_cache = detection_cache
+        self._single = TranslatePageUseCase(
+            detector=detector,
+            som_annotator=som_annotator,
+            translator=translator,
+            renderer=renderer,
+            translation_cache=translation_cache,
+            glossary_repo=glossary_repo,
+            detection_cache=detection_cache,
+        )
+
+    @classmethod
+    def from_single_use_case(cls, single: TranslatePageUseCase) -> TranslateBatchUseCase:
+        if not hasattr(single, "_detector"):
+            return _SequentialBatchFallback(single)  # type: ignore[return-value]
+        return cls(
+            detector=single._detector,
+            som_annotator=single._som_annotator,
+            translator=single._translator,
+            renderer=single._renderer,
+            translation_cache=single._translation_cache,
+            glossary_repo=single._glossary_repo,
+            detection_cache=single._detection_cache,
+        )
+
+    def execute(
+        self,
+        pages: tuple[PageInput, ...],
+        *,
+        force_retranslate: bool = False,
+        high_quality: bool = False,
+        on_page_done: Callable[[int, TranslatedPageArtifact], None] | None = None,
+    ) -> tuple[TranslatedPageArtifact, ...]:
+        if not pages:
+            return ()
+
+        desired_tier = "hq" if high_quality else "live"
+        artifacts_by_idx: dict[int, TranslatedPageArtifact] = {}
+        pending_translate: list[tuple[PageInput, str, object, str]] = []
+        som_paths: list[Path] = []
+
+        def _emit(pidx: int, art: TranslatedPageArtifact) -> None:
+            artifacts_by_idx[pidx] = art
+            if on_page_done is not None:
+                on_page_done(pidx, art)
+
+        try:
+            for page in pages:
+                page_hash = page.resolved_hash()
+                if page.source_language.strip().lower() == "vi":
+                    from nelmantrans.domain.ports import DetectionOutput
+
+                    empty_det = DetectionOutput(boxes=())
+                    vi_tr = PageTranslationResult(
+                        page_hash=page_hash,
+                        boxes=(),
+                        model_used="passthrough-vi",
+                        pipeline_version=PIPELINE_VERSION,
+                        model_tier=desired_tier,
+                        source_language=page.source_language,
+                        reading_direction=page.reading_direction,
+                        status="complete",
+                    )
+                    _emit(
+                        page.page_index,
+                        TranslatedPageArtifact(
+                            page_hash=page_hash,
+                            rendered_image_bytes=page.image_bytes,
+                            detection=empty_det,
+                            translation=vi_tr,
+                            from_cache=False,
+                        ),
+                    )
+                    continue
+
+                if not force_retranslate:
+                    with _stage("lookup_translation"):
+                        cached_tr = self._translation_cache.get_translation(page_hash)
+                    cache_valid = (
+                        cached_tr is not None
+                        and cached_tr.status == "complete"
+                        and cached_tr.pipeline_version == PIPELINE_VERSION
+                        and cached_tr.reading_direction == page.reading_direction
+                        and cached_tr.source_language == page.source_language
+                        and (not high_quality or cached_tr.model_tier == "hq")
+                    )
+                    if cache_valid and cached_tr is not None:
+                        art = self._single.execute(
+                            page, force_retranslate=False, high_quality=high_quality
+                        )
+                        _emit(page.page_index, art)
+                        continue
+
+                raw_det = self._single._get_or_detect(page_hash, page.image_bytes)
+                det = replace(
+                    raw_det,
+                    boxes=resolve_reading_order(raw_det.boxes, page.reading_direction),
+                )
+                if not det.boxes:
+                    log_event(
+                        _LOG, "pipeline.page.no_text", level=logging.INFO,
+                        page_index=page.page_index, box_count=0,
+                    )
+                    empty_tr = PageTranslationResult(
+                        page_hash=page_hash,
+                        boxes=(),
+                        summary=self._glossary_repo.get_chapter_summary(page.chapter_id),
+                        glossary_updates=(),
+                        model_used="none",
+                        pipeline_version=PIPELINE_VERSION,
+                        model_tier=desired_tier,
+                        source_language=page.source_language,
+                        reading_direction=page.reading_direction,
+                        status="complete",
+                    )
+                    with _stage("save_translation"):
+                        self._translation_cache.save_translation(empty_tr)
+                    _emit(
+                        page.page_index,
+                        TranslatedPageArtifact(
+                            page_hash=page_hash,
+                            rendered_image_bytes=page.image_bytes,
+                            detection=det,
+                            translation=empty_tr,
+                            from_cache=False,
+                        ),
+                    )
+                    continue
+
+                with _stage("som"):
+                    som_path = self._som_annotator.annotate_to_file(
+                        page.image_bytes, det.boxes, page_hash
+                    )
+                som_paths.append(Path(som_path))
+                pending_translate.append((page, page_hash, det, som_path))
+
+            if pending_translate:
+                first_page = pending_translate[0][0]
+                with _stage("load_context"):
+                    glossary = self._glossary_repo.get_glossary(first_page.series_id)
+                    chapter_summary = self._glossary_repo.get_chapter_summary(first_page.chapter_id)
+                context = TranslationContext(
+                    series_id=first_page.series_id,
+                    series_title=first_page.series_title,
+                    chapter_id=first_page.chapter_id,
+                    chapter_label=first_page.chapter_label,
+                    page_index=first_page.page_index,
+                    source_language=first_page.source_language,
+                    reading_direction=first_page.reading_direction,
+                    glossary=glossary,
+                    chapter_summary=chapter_summary,
+                    recent_lines=first_page.recent_lines,
+                )
+
+                raw_results: dict[int, PageTranslationResult] = {}
+                batch_fn = getattr(self._translator, "translate_batch", None)
+                if callable(batch_fn) and len(pending_translate) > 1:
+                    batch_items = tuple(
+                        BatchTranslationItem(
+                            page_index=pg.page_index,
+                            page_hash=ph,
+                            annotated_image_path=sp,
+                            boxes=dt.boxes,  # type: ignore[attr-defined]
+                        )
+                        for pg, ph, dt, sp in pending_translate
+                    )
+                    with _stage("translate_batch"):
+                        raw_results = batch_fn(
+                            batch_items, context, high_quality=high_quality
+                        )
+                else:
+                    for pg, ph, dt, sp in pending_translate:
+                        page_ctx = replace(context, page_index=pg.page_index)
+                        with _stage("translate"):
+                            raw_results[pg.page_index] = self._translator.translate_page(
+                                sp, dt.boxes, page_ctx, ph, high_quality=high_quality  # type: ignore[attr-defined]
+                            )
+
+                for pg, ph, dt, _sp in pending_translate:
+                    raw_tr = raw_results[pg.page_index]
+                    if not raw_tr.boxes and raw_tr.warnings:
+                        _emit(
+                            pg.page_index,
+                            TranslatedPageArtifact(
+                                page_hash=ph,
+                                rendered_image_bytes=pg.image_bytes,
+                                detection=dt,  # type: ignore[arg-type]
+                                translation=raw_tr,
+                                from_cache=False,
+                            ),
+                        )
+                        continue
+
+                    det_typed = dt  # type: ignore[assignment]
+                    is_partial = (
+                        raw_tr.status == "partial"
+                        or len(raw_tr.boxes) < len(det_typed.boxes)
+                        or any("Missing translations" in w for w in raw_tr.warnings)
+                    )
+                    llm_glossary = tuple(
+                        replace(entry, origin="llm") for entry in raw_tr.glossary_updates[:12]
+                    )
+                    translation = replace(
+                        raw_tr,
+                        glossary_updates=llm_glossary,
+                        pipeline_version=PIPELINE_VERSION,
+                        model_tier=desired_tier,
+                        source_language=pg.source_language,
+                        reading_direction=pg.reading_direction,
+                        status="partial" if is_partial else "complete",
+                    )
+                    with _stage("save_translation"):
+                        self._translation_cache.save_translation(translation)
+                    if translation.glossary_updates:
+                        with _stage("merge_glossary"):
+                            self._glossary_repo.merge_glossary(
+                                pg.series_id, translation.glossary_updates
+                            )
+                    if translation.summary:
+                        self._glossary_repo.save_chapter_summary(
+                            pg.chapter_id, translation.summary
+                        )
+                    with _stage("render"):
+                        rendered = self._renderer.render_page(
+                            pg.image_bytes,
+                            det_typed.boxes,
+                            translation.boxes,
+                            det_typed.mask_png_bytes,
+                        )
+                    _emit(
+                        pg.page_index,
+                        TranslatedPageArtifact(
+                            page_hash=ph,
+                            rendered_image_bytes=rendered,
+                            detection=det_typed,
+                            translation=translation,
+                            from_cache=False,
+                        ),
+                    )
+        finally:
+            for sp in som_paths:
+                try:
+                    sp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        return tuple(artifacts_by_idx[p.page_index] for p in pages)
+
+
+class _SequentialBatchFallback:
+    """Compatibility wrapper when a minimal fake single-page use case is passed to Scheduler."""
+
+    def __init__(self, single_use_case: TranslatePageUseCase) -> None:
+        self._single = single_use_case
+
+    def execute(
+        self,
+        pages: tuple[PageInput, ...],
+        *,
+        force_retranslate: bool = False,
+        high_quality: bool = False,
+        on_page_done: Callable[[int, TranslatedPageArtifact], None] | None = None,
+    ) -> tuple[TranslatedPageArtifact, ...]:
+        out: list[TranslatedPageArtifact] = []
+        for page in pages:
+            art = self._single.execute(
+                page, force_retranslate=force_retranslate, high_quality=high_quality
+            )
+            out.append(art)
+            if on_page_done is not None:
+                on_page_done(page.page_index, art)
+        return tuple(out)
 
 
 class RetranslatePageUseCase:

@@ -14,11 +14,17 @@ from nelmantrans.application.catalog_use_cases import (
     ManageLibraryUseCase,
     SearchMangaUseCase,
 )
-from nelmantrans.application.diagnostic_context import bind_diagnostic_context, log_event
+from nelmantrans.application.diagnostic_context import (
+    bind_diagnostic_context,
+    get_diagnostic_context,
+    log_event,
+)
+from nelmantrans.application.dtos import PageInput
 from nelmantrans.application.use_cases import UpdateGlossaryUseCase
 from nelmantrans.domain.models import GlossaryEntry
 from nelmantrans.presentation.app.effects import (
     AppEffect,
+    CancelChapterPipelineEffect,
     DispatchLoadChapterToReaderEffect,
     DownloadChapterEffect,
     FetchDetailEffect,
@@ -40,6 +46,7 @@ from nelmantrans.presentation.app.intents import (
     LibraryLoadedIntent,
     RemoteChapterFailedIntent,
     RemoteChapterLoadedIntent,
+    UpdateChapterLoadingIntent,
 )
 from nelmantrans.presentation.app.reducer import reduce_app
 from nelmantrans.presentation.app.state import AppSettings, AppState
@@ -274,8 +281,105 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     _LOG, "app.chapter.downloaded", chapter_id=effect.chapter.chapter_id,
                     page_count=len(loaded.page_images), missing_count=len(page_errors),
                 )
+                if self._closed or effect.request_id != self.state.chapter_request_id:
+                    log_event(_LOG, "app.request.ignored", reason="stale_chapter_after_download")
+                    return
+
+                # Batch-5 Gate: prepare initial 5-page batch before opening Reader
+                pre_translated: dict[int, object] = {}
+                total_imgs = len(loaded.page_images)
+                if total_imgs > 0:
+                    clamp_idx = max(0, min(total_imgs - 1, effect.initial_index))
+                    gate_start = (clamp_idx // 5) * 5
+                    gate_end = min(total_imgs, gate_start + 5)
+                    series = effect.series
+                    series_id = series.series_id if series else effect.chapter.series_id
+                    series_title = series.title if series else "MangaDex"
+                    direction = (
+                        self.state.series_direction_override
+                        or (
+                            series.default_reading_direction.value
+                            if series is not None
+                            else ("rtl" if effect.chapter.language == "ja" else "ltr")
+                        )
+                    )
+                    src_lang = effect.chapter.language.strip() or (
+                        self.state.settings.default_source_language
+                        if self.state.settings.default_source_language not in ("", "all")
+                        else "auto"
+                    )
+                    gate_trace = str(
+                        get_diagnostic_context().get("trace_id") or f"chapter-{effect.request_id}"
+                    )
+                    gate_pages = tuple(
+                        PageInput(
+                            series_id=series_id,
+                            series_title=series_title,
+                            chapter_id=effect.chapter.chapter_id,
+                            chapter_label=effect.chapter.display_label,
+                            page_index=i,
+                            image_bytes=loaded.page_images[i],
+                            source_language=src_lang,
+                            reading_direction=direction,
+                            trace_id=gate_trace,
+                        )
+                        for i in range(gate_start, gate_end)
+                        if loaded.page_images[i]
+                    )
+                    gate_total = len(gate_pages)
+                    if gate_total > 0:
+                        done_count = 0
+                        stage_txt = (
+                            f"Đang phân tích & dịch trang {gate_start + 1}–{gate_end} "
+                            f"(0/{gate_total})..."
+                        )
+                        self._run_on_ui(
+                            lambda st=stage_txt, tot=gate_total: self.dispatch(
+                                UpdateChapterLoadingIntent(
+                                    st, done=0, total=tot, request_id=effect.request_id
+                                )
+                            )
+                        )
+
+                        def _on_gate_page(p_idx: int, art: object) -> None:
+                            nonlocal done_count
+                            pre_translated[p_idx] = art
+                            done_count += 1
+                            if self._closed or effect.request_id != self.state.chapter_request_id:
+                                return
+                            st_msg = (
+                                f"Đang dịch & xóa chữ trang {gate_start + 1}–{gate_end} "
+                                f"({done_count}/{gate_total})..."
+                            )
+                            dc = done_count
+                            self._run_on_ui(
+                                lambda m=st_msg, d=dc, tot=gate_total: self.dispatch(
+                                    UpdateChapterLoadingIntent(
+                                        m, done=d, total=tot, request_id=effect.request_id
+                                    )
+                                )
+                            )
+
+                        try:
+                            fut = self._reader_store.submit_gate_batch(
+                                gate_pages,
+                                high_quality=self.state.settings.prefer_high_quality,
+                                on_page_done=_on_gate_page,
+                            )
+                            fut.result()
+                        except Exception:
+                            log_event(
+                                _LOG, "app.chapter.gate_fallback", level=logging.WARNING,
+                                exc_info=True,
+                            )
+
+                if self._closed or effect.request_id != self.state.chapter_request_id:
+                    log_event(_LOG, "app.request.ignored", reason="stale_chapter_after_gate")
+                    return
+
+                pre_tuple = tuple(sorted(pre_translated.items()))
                 self._run_on_ui(
-                    lambda res=loaded, pe=page_errors: self.dispatch(
+                    lambda res=loaded, pe=page_errors, pt=pre_tuple: self.dispatch(
                         RemoteChapterLoadedIntent(
                             chapter=res.chapter,
                             page_images=res.page_images,
@@ -283,11 +387,16 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                             series=effect.series,
                             request_id=effect.request_id,
                             page_errors=pe,
+                            pre_translated=pt,
                         )
                     )
                 )
 
             self._submit(_work_download, "chapter", effect.request_id)
+            return
+
+        if isinstance(effect, CancelChapterPipelineEffect):
+            self._reader_store.cancel_pending("")
             return
 
         if isinstance(effect, SaveReadingProgressEffect):
@@ -354,6 +463,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     glossary=glossary,
                     prefer_high_quality=effect.prefer_high_quality,
                     page_errors=effect.page_errors,
+                    pre_translated=effect.pre_translated,
                 )
             )
             try:

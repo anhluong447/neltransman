@@ -74,7 +74,7 @@ class _InteractiveFakeCatalog:
             tags=("Drama",),
         )
         langs = ("vi", "en", "ja", "fr")
-        self.big_chapters = tuple(
+        base_chapters = [
             ChapterInfo(
                 chapter_id=f"c-{i + 1}",
                 series_id="s-big",
@@ -85,7 +85,20 @@ class _InteractiveFakeCatalog:
                 pages_count=12,
             )
             for i in range(130)
+        ]
+        # Extra translation variant on Ch. 1 to verify per-chapter dropdown selection
+        base_chapters.append(
+            ChapterInfo(
+                chapter_id="c-1-en-alt",
+                series_id="s-big",
+                chapter_number="1",
+                title="Episode 1",
+                language="en",
+                scanlation_group="Nhóm B",
+                pages_count=14,
+            )
         )
+        self.big_chapters = tuple(base_chapters)
         self.search_queries: list[CatalogQuery] = []
 
     def search_manga(self, query: CatalogQuery) -> tuple[MangaSeries, ...]:
@@ -325,7 +338,7 @@ def test_full_ui_interactions_across_all_screens(qtbot, tmp_path: Path, capsys) 
             lambda: (
                 not app_store.state.detail_loading
                 and app_store.state.selected_detail is not None
-                and len(app_store.state.selected_detail.chapters) == 130
+                and len(app_store.state.selected_detail.chapters) == 131
             ),
             timeout=3000,
         )
@@ -345,15 +358,45 @@ def test_full_ui_interactions_across_all_screens(qtbot, tmp_path: Path, capsys) 
         assert detail.glossary_table.rowCount() == 1
         assert detail.glossary_table.item(0, 0).text() == "Maou"
 
-        # Switch back to chapters tab and click the first readable "Đọc" button
+        # Switch back to chapters tab, pick alternate variant in Ch. 1 dropdown, and click Read
         qtbot.mouseClick(detail.pivot.items["chapters"], Qt.MouseButton.LeftButton)
+        assert detail._chapter_combos[0].count() == 2
+        assert "EN - Nhóm B" in detail._chapter_combos[0].itemText(1)
+        detail._chapter_combos[0].setCurrentIndex(1)
         qtbot.mouseClick(detail._chapter_buttons[0], Qt.MouseButton.LeftButton)
         qtbot.waitUntil(lambda: app_store.state.screen == AppScreen.READER, timeout=3000)
+        assert app_store.state.active_chapter is not None
+        assert app_store.state.active_chapter.chapter_id == "c-1-en-alt"
 
-        # 3. ZEN READER: canvas pixmap, mode switch, drawer glossary, keyboard peek/nav, back
+        # 3. ZEN READER: 1-click HUD toggle, hover wake, arrow nav via real focusWidget, modes
+        from PySide6.QtCore import QPoint
+        from PySide6.QtWidgets import QApplication
+
         reader = win.reader_view
         assert win.navigationInterface.isVisible() is False
         qtbot.waitUntil(lambda: not reader._canvases[0]._orig_pixmap.isNull(), timeout=3000)
+
+        # Single left click on canvas toggles HUD off without any bubble popup, keeping focus
+        c0 = reader._canvases[0]
+        qtbot.mouseClick(
+            c0,
+            Qt.MouseButton.LeftButton,
+            pos=QPoint(c0.width() // 2, c0.height() // 2),
+        )
+        assert reader.top_hud.isVisible() is False
+
+        # Arrow keys work immediately via real focusWidget AFTER clicking page
+        focus_w = QApplication.focusWidget()
+        assert focus_w is not None
+        qtbot.keyClick(focus_w, Qt.Key.Key_Right)
+        assert reader_store.state.current_index == 1
+        qtbot.keyClick(QApplication.focusWidget(), Qt.Key.Key_Left)
+        assert reader_store.state.current_index == 0
+
+        # Hover over deepest child label inside canvas wakes HUD immediately
+        deepest = c0.childAt(c0.rect().center()) or c0
+        qtbot.mouseMove(deepest, deepest.mapFrom(c0, QPoint(30, 30)))
+        assert reader.top_hud.isVisible() is True
 
         qtbot.mouseClick(reader.next_page_btn, Qt.MouseButton.LeftButton)
         assert reader_store.state.current_index == 1

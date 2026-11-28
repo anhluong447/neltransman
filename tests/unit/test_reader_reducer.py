@@ -17,6 +17,7 @@ from nelmantrans.presentation.reader.effects import (
     EditBoxEffect,
     ShowToastEffect,
     SwitchChapterSchedulerEffect,
+    TranslateBatchEffect,
     TranslatePageEffect,
 )
 from nelmantrans.presentation.reader.intents import (
@@ -38,6 +39,7 @@ from nelmantrans.presentation.reader.state import PageStatus, ReaderMode, Reader
 
 def test_load_chapter_schedules_high_and_two_prefetch_pages() -> None:
     s0 = ReaderState()
+    raw_8 = tuple(f"p{i}".encode() for i in range(8))
     s1, fx1 = reduce_reader(
         s0,
         LoadChapterIntent(
@@ -45,23 +47,20 @@ def test_load_chapter_schedules_high_and_two_prefetch_pages() -> None:
             series_title="Manga A",
             chapter_id="c1",
             chapter_label="Ch. 1",
-            page_images=(b"p0", b"p1", b"p2", b"p3"),
+            page_images=raw_8,
         ),
     )
 
     assert s1.current_index == 0
-    assert s1.pages[0].status == PageStatus.TRANSLATING
-    assert s1.pages[1].status == PageStatus.TRANSLATING
-    assert s1.pages[2].status == PageStatus.TRANSLATING
-    assert s1.pages[3].status == PageStatus.IDLE
+    assert all(p.status == PageStatus.TRANSLATING for p in s1.pages)
 
     assert any(isinstance(e, SwitchChapterSchedulerEffect) and e.chapter_id == "c1" for e in fx1)
-    tr_effects = [e for e in fx1 if isinstance(e, TranslatePageEffect)]
-    assert [(e.page_index, e.priority) for e in tr_effects] == [
-        (0, JobPriority.HIGH),
-        (1, JobPriority.PREFETCH),
-        (2, JobPriority.PREFETCH),
-    ]
+    batch_fx = [e for e in fx1 if isinstance(e, TranslateBatchEffect)]
+    assert len(batch_fx) == 2
+    assert batch_fx[0].priority == JobPriority.HIGH
+    assert [p[0] for p in batch_fx[0].pages] == [0, 1, 2, 3, 4]
+    assert batch_fx[1].priority == JobPriority.PREFETCH
+    assert [p[0] for p in batch_fx[1].pages] == [5, 6, 7]
 
 
 def test_navigation_peek_sidebar_edit_and_retranslate_transitions() -> None:
