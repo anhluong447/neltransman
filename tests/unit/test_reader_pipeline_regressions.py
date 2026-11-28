@@ -3,13 +3,22 @@
 from concurrent.futures import CancelledError, Future
 from dataclasses import replace
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
+from nelmantrans.application.catalog_use_cases import LoadedRemoteChapter
 from nelmantrans.application.dtos import JobPriority, PageInput, TranslatedPageArtifact
 from nelmantrans.application.scheduler import PrefetchScheduler
+from nelmantrans.domain.catalog_models import ChapterInfo
 from nelmantrans.domain.models import PageTranslationResult
 from nelmantrans.domain.ports import DetectionOutput
+from nelmantrans.presentation.app import (
+    AppScreen,
+    AppStore,
+    CancelChapterLoadingIntent,
+    OpenRemoteChapterIntent,
+)
 from nelmantrans.presentation.reader.effects import TranslateBatchEffect, TranslatePageEffect
 from nelmantrans.presentation.reader.image_store import PageImageStore
 from nelmantrans.presentation.reader.intents import (
@@ -227,3 +236,58 @@ def test_chapter_switch_signals_running_work_and_discards_late_progress() -> Non
     finally:
         release.set()
         scheduler.shutdown()
+
+
+def test_cancelled_gates_release_app_executor_and_cannot_open_old_chapters() -> None:
+    old = ChapterInfo("old", "series", "1", language="ja", pages_count=1)
+    new = ChapterInfo("new", "series", "2", language="ja", pages_count=1)
+    gate_starts = [Event() for _ in range(4)]
+    old_gates = [Future() for _ in range(3)]
+    reader_opened = Event()
+    opened = []
+    count = 0
+
+    def submit(pages, *, on_page_done, **kwargs):
+        nonlocal count
+        index = count
+        count += 1
+        gate_starts[index].set()
+        if index < 3:
+            return old_gates[index]
+        completed = Future()
+        completed.set_result((_artifact(pages[0].resolved_hash()),))
+        return completed
+
+    def dispatch_to_reader(intent):
+        if isinstance(intent, LoadChapterIntent):
+            opened.append(intent)
+            reader_opened.set()
+
+    reader = SimpleNamespace(
+        submit_gate_batch=submit, cancel_pending=lambda _: 0, dispatch=dispatch_to_reader,
+    )
+    app = AppStore(
+        search_use_case=None, detail_use_case=None,
+        load_chapter_use_case=SimpleNamespace(
+            execute=lambda chapter: LoadedRemoteChapter(chapter, (b"raw",))
+        ),
+        library_use_case=SimpleNamespace(list_bookmarks=tuple, list_history=tuple),
+        glossary_use_case=SimpleNamespace(get_glossary=lambda _: ()), reader_store=reader,
+    )
+    try:
+        for index in range(3):
+            app.dispatch(OpenRemoteChapterIntent(old))
+            assert gate_starts[index].wait(3)
+            app.dispatch(CancelChapterLoadingIntent())
+        app.dispatch(OpenRemoteChapterIntent(new))
+        assert reader_opened.wait(3)
+        for future in old_gates:
+            future.set_result(())
+        assert app.state.screen == AppScreen.READER
+        assert [intent.chapter_id for intent in opened] == ["new"]
+        assert [index for index, _ in opened[0].pre_translated] == [0]
+    finally:
+        for future in old_gates:
+            if not future.done():
+                future.set_result(())
+        app.shutdown()

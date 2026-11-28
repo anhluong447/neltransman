@@ -85,7 +85,10 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
         on_page_done: Callable[[int, TranslatedPageArtifact], None] | None = None,
     ) -> Future[tuple[TranslatedPageArtifact, ...]]:
         """Synchronously obtain a Future for preparing an initial 5-page gate batch."""
-        self._scheduler.set_active_chapter(pages[0].chapter_id if pages else "")
+        if pages:
+            self._scheduler.set_active_chapter(
+                pages[0].chapter_id, chapter_generation=pages[0].chapter_generation,
+            )
         return self._scheduler.submit_batch(
             pages,
             priority=JobPriority.HIGH,

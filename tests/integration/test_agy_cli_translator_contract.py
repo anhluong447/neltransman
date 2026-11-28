@@ -3,9 +3,21 @@
 from __future__ import annotations
 
 import sys
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+from threading import Event
+from time import monotonic, sleep
 
-from nelmantrans.domain.models import BoundingBox, DetectedBox, TextBoxType, TranslationContext
+import pytest
+
+from nelmantrans.domain.models import (
+    BatchTranslationItem,
+    BoundingBox,
+    DetectedBox,
+    TextBoxType,
+    TranslationContext,
+)
 from nelmantrans.infrastructure.translators.agy_cli_translator import (
     AgyCliTranslator,
     AgyTranslatorConfig,
@@ -41,6 +53,13 @@ for line in sys.stdin:
     turn += 1
     msg = json.loads(line)
     prompt = msg["message"]["content"]
+
+    if mode == "slow_turn":
+        with open(os.environ["FAKE_AGY_MARKER"], "a", encoding="utf-8") as f:
+            f.write("turn" + chr(10))
+        time.sleep(2.5)
+        print(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}), flush=True)
+        continue
 
     if mode == "hang_first" and turn == 1:
         mode = "normal"
@@ -244,3 +263,33 @@ def test_text_fence_fallback_and_timeout_recovery(tmp_path: Path, monkeypatch) -
             for row in rows if row.event == "agy.turn.finished"
         )
         assert "RẦM" not in (runtime.session_dir / "nelmantrans.jsonl").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_cancelling_turn_discards_worker_without_retry(tmp_path: Path, monkeypatch, batch) -> None:
+    marker = tmp_path / "turns"
+    monkeypatch.setenv("FAKE_AGY_MODE", "slow_turn")
+    monkeypatch.setenv("FAKE_AGY_MARKER", str(marker))
+    fake_cli, img, boxes, ctx = _make_sample_inputs(tmp_path)
+    cfg = AgyTranslatorConfig(
+        work_dir=tmp_path, turn_timeout_seconds=30, command=(sys.executable, str(fake_cli)),
+    )
+    cancelled = Event()
+    cancel_ctx = replace(ctx, is_cancelled=cancelled.is_set)
+    with AgyCliTranslator(cfg) as translator, ThreadPoolExecutor(max_workers=1) as executor:
+        if batch:
+            items = tuple(BatchTranslationItem(i, f"hash{i}", str(img), boxes) for i in range(2))
+            future = executor.submit(translator.translate_batch, items, cancel_ctx)
+        else:
+            future = executor.submit(translator.translate_page, str(img), boxes, cancel_ctx, "hash")
+        deadline = monotonic() + 3
+        while not marker.exists() and monotonic() < deadline:
+            sleep(0.01)
+        assert marker.exists()
+        cancelled.set()
+        with pytest.raises(CancelledError):
+            future.result(timeout=2)
+        assert marker.read_text(encoding="utf-8").splitlines() == ["turn"]
+
+        monkeypatch.setenv("FAKE_AGY_MODE", "normal")
+        assert translator.translate_page(str(img), boxes, ctx, "next").boxes
