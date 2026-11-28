@@ -172,6 +172,10 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
 
 ### Tiêu chí hoàn thành
 - Logic ứng dụng độc lập hoàn toàn với PySide6 và SQLite; mọi test M0–M4 pass.
+- **M4 Post-Milestone Brainstorm & Audit (Đã kiểm chứng):**
+  - Đã bổ sung `SomAnnotatorPort` và `DetectionCachePort` vào `domain/ports.py` để tầng `application` hoàn toàn sạch bóng `infrastructure` (đã pass `test_architecture_boundaries.py`).
+  - Lỗi dịch của `agy` (empty boxes + warnings) không bị ghi đè vào cache, đảm bảo quay lại trang sẽ tự retry sạch; trang không có chữ bỏ qua `agy` ngay.
+  - **Lưu ý cho M5:** Callback `on_success` / `on_error` từ `PrefetchScheduler` chạy trên worker thread → `ReaderStore` / Qt bridge ở M5 phải marshal về Qt main thread qua Signal/Slot trước khi chạm widget, còn `reduce_reader` và `ReaderState` giữ 100% pure Python không phụ thuộc `PySide6`.
 
 ---
 
