@@ -1,4 +1,4 @@
-"""Desktop entry point wiring ReaderWindow and LocalBridgeServer."""
+"""Desktop entry point launching the Fluent MangaDex Client & Live AI Reader."""
 
 from __future__ import annotations
 
@@ -10,8 +10,10 @@ from PySide6.QtWidgets import QApplication
 
 from nelmantrans.composition.container import AppConfig, AppContainer
 from nelmantrans.infrastructure.bridge import LocalBridgeServer
+from nelmantrans.presentation.app.intents import NavigateScreenIntent
+from nelmantrans.presentation.app.state import AppScreen
 from nelmantrans.presentation.reader.intents import LoadChapterIntent, NavigateToPageIntent
-from nelmantrans.presentation.views import QtUiInvoker, ReaderWindow
+from nelmantrans.presentation.views import MainWindow, QtUiInvoker
 
 _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp"}
 
@@ -24,13 +26,16 @@ def load_images_from_dir(directory: Path) -> tuple[bytes, ...]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="NelManTrans Live Manga Reader")
+    parser = argparse.ArgumentParser(description="NelManTrans MangaDex AI Reader")
     parser.add_argument("--dir", type=Path, help="Optional local folder of manga page images")
     parser.add_argument(
-        "--windowed", action="store_true", help="Start windowed instead of fullscreen"
+        "--windowed", action="store_true", help="Start windowed (default in Fluent shell)"
     )
     parser.add_argument(
-        "--no-bridge", action="store_true", help="Disable the local MangaDex HTTP bridge"
+        "--fullscreen", action="store_true", help="Start maximized/fullscreen"
+    )
+    parser.add_argument(
+        "--no-bridge", action="store_true", help="Disable the optional local HTTP bridge"
     )
     args = parser.parse_args(argv)
 
@@ -38,7 +43,12 @@ def main(argv: list[str] | None = None) -> int:
     invoker = QtUiInvoker()
     cfg = AppConfig()
     container = AppContainer(cfg, ui_invoker=invoker.invoke)
-    window = ReaderWindow(container.reader_store)
+    window = MainWindow(
+        app_store=container.app_store,
+        reader_store=container.reader_store,
+        cover_fetcher=container.catalog.fetch_image,
+        auto_load_initial=not bool(args.dir),
+    )
 
     def _on_chapter_sync(
         series_id: str,
@@ -48,8 +58,8 @@ def main(argv: list[str] | None = None) -> int:
         images: tuple[bytes, ...],
         initial_index: int,
     ) -> None:
-        invoker.invoke(
-            lambda: container.reader_store.dispatch(
+        def _apply() -> None:
+            container.reader_store.dispatch(
                 LoadChapterIntent(
                     series_id=series_id,
                     series_title=series_title,
@@ -59,7 +69,9 @@ def main(argv: list[str] | None = None) -> int:
                     initial_index=initial_index,
                 )
             )
-        )
+            container.app_store.dispatch(NavigateScreenIntent(AppScreen.READER))
+
+        invoker.invoke(_apply)
 
     def _on_page_focus(chapter_id: str, page_index: int) -> None:
         def _dispatch_focus() -> None:
@@ -90,11 +102,12 @@ def main(argv: list[str] | None = None) -> int:
                     page_images=images,
                 )
             )
+            container.app_store.dispatch(NavigateScreenIntent(AppScreen.READER))
 
-    if args.windowed:
-        window.show()
-    else:
+    if args.fullscreen:
         window.showFullScreen()
+    else:
+        window.show()
 
     try:
         return app.exec()

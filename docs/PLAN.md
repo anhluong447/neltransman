@@ -239,7 +239,7 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
 > Kế hoạch & Checklist chi tiết: [`docs/superpowers/plans/2026-11-28-mangadex-fluent-ui-redesign.md`](superpowers/plans/2026-11-28-mangadex-fluent-ui-redesign.md)
 
 - **M7 (`m7-mangadex-catalog`):** `MangaCatalogPort`, `LibraryRepositoryPort`, hỗ trợ đa ngôn ngữ nguồn (`ja`/`zh`/`ko`/`en`/`auto`) + `rtl`/`ltr`, `MangaDexApiClient` (`api.mangadex.org` + rate-limit `<= 4 req/s` + cache bìa), lưu tủ truyện/lịch sử đọc SQLite, catalog use cases + unit/contract tests.
-- **M8 (`m8-fluent-shell-catalog-ui`):** Cài `PySide6-Fluent-Widgets`, MVI Qt-free `AppStore`/`reduce_app`, `MainWindow` (`FluentWindow`) + `ExploreInterface`, `MangaDetailInterface`, `LibraryInterface`, `SettingsInterface` + unit & `pytest-qt` tests.
+- **M8 (`m8-fluent-shell-catalog-ui`):** Cài `PySide6-Fluent-Widgets`, MVI Qt-free `AppStore`/`reduce_app`, `MainWindow` (`FluentWindow`) + `ExploreInterface`, `MangaDetailInterface`, `LibraryInterface`, `SettingsInterface` + unit & `pytest-qt` tests. *(Đã hoàn thành & kiểm chứng: `PySide6-Fluent-Widgets 1.11.3`, 46/46 `pytest` + `ruff` xanh, `navigationInterface` tự ẩn khi vào Reader. Lưu ý M9: chuẩn hóa public method `AppStore.get_glossary`/`upsert_glossary` thay vì chạm `_glossary_uc`, và thay `ReaderWindow` cũ bằng `ZenReaderInterface` auto-hide HUD + bubble-click Flyout).*
 - **M9 (`m9-zen-reader-ux`):** `ZenReaderInterface` nhúng trong `FluentWindow` (auto-hide HUD, click bong bóng mở `Flyout` sửa trực tiếp, đọc xuyên chương + prefetch, `InfoBar`) + E2E test Catalog → Reader.
 
 ---
