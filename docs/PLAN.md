@@ -267,6 +267,13 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
 
 ---
 
+## Giai đoạn 4 — Chẩn đoán vận hành M11
+
+- **M11 (`m11-diagnostics`)** thêm log có cấu trúc vào terminal và file JSONL xoay
+  vòng, bảng Chẩn đoán trong Reader, truy vết từ catalog hoặc bridge qua scheduler
+  đến xử lý trang và SQLite, cùng gói ZIP đã lọc dữ liệu.
+- Kế hoạch chi tiết nằm trong [plan M11](superpowers/plans/2026-11-28-m11-diagnostics.md).
+
 ## Phụ lục: Kết quả Phase 0 Benchmark (M0)
 
 Đã chạy thực tế trên `benchmarks/data/sample_page_01_som.jpg` (6 box) và `sample_page_02_som.jpg` (4 box) bằng `benchmarks/bench_agy_manga.py` với `gemini-3.8-flash-low` (`--effort low`, `--disable-slash-commands`, `--json-schema`, `--add-dir`).
