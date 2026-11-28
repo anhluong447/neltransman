@@ -29,11 +29,12 @@ from nelmantrans.presentation.app.intents import (
     RefreshLibraryIntent,
     SaveReadingProgressIntent,
     SearchMangaIntent,
+    SetThemeModeIntent,
 )
-from nelmantrans.presentation.app.state import AppScreen, AppState
+from nelmantrans.presentation.app.state import AppScreen, AppState, ThemeMode
 from nelmantrans.presentation.app.store import AppStore
 from nelmantrans.presentation.reader.store import ReaderStore
-from nelmantrans.presentation.theme import PALETTE, build_global_qss
+from nelmantrans.presentation.theme import build_global_qss, palette_for
 from nelmantrans.presentation.views.detail_interface import MangaDetailInterface
 from nelmantrans.presentation.views.diagnostics_dialog import DiagnosticsDialog
 from nelmantrans.presentation.views.explore_interface import ExploreInterface
@@ -58,15 +59,13 @@ class MainWindow(FluentWindow):
         parent=None,
     ) -> None:
         super().__init__(parent)
-        setTheme(Theme.DARK)
-        setThemeColor(PALETTE.accent)
         self.setMicaEffectEnabled(False)
-        self.setCustomBackgroundColor(QColor(PALETTE.canvas_bg), QColor(PALETTE.canvas_bg))
         self.setWindowTitle("NelManTrans — MangaDex AI Reader")
         self.resize(1360, 880)
-        self.setStyleSheet(build_global_qss())
 
         self._app_store = app_store
+        self._theme_mode: ThemeMode | None = None
+        self._apply_theme(app_store.state.settings.theme_mode)
         self._reader_store = reader_store
         self._cover_loader = AsyncCoverLoader(cover_fetcher, self)
         self._last_progress_key: tuple[str, str, int] | None = None
@@ -94,6 +93,7 @@ class MainWindow(FluentWindow):
             on_back=lambda: self._app_store.dispatch(BackFromReaderIntent()),
             on_next_chapter=lambda: self._app_store.dispatch(NextChapterIntent()),
             on_prev_chapter=lambda: self._app_store.dispatch(PrevChapterIntent()),
+            on_toggle_theme=self._toggle_theme,
             parent=self,
         )
         self.reader_host = self.reader_view
@@ -189,7 +189,26 @@ class MainWindow(FluentWindow):
             parent=self,
         )
 
+    def _apply_theme(self, mode: ThemeMode) -> None:
+        if self._theme_mode == mode:
+            return
+        self._theme_mode = mode
+        palette = palette_for(mode)
+        setTheme(Theme.DARK if mode == ThemeMode.NIGHT else Theme.LIGHT)
+        setThemeColor(palette.accent)
+        color = QColor(palette.canvas_bg)
+        self.setCustomBackgroundColor(color, color)
+        self.setStyleSheet(build_global_qss(palette))
+
+    def _toggle_theme(self) -> None:
+        current = self._app_store.state.settings.theme_mode
+        self._app_store.dispatch(
+            SetThemeModeIntent(ThemeMode.DREAM if current == ThemeMode.NIGHT else ThemeMode.NIGHT)
+        )
+
     def render_state(self, state: AppState) -> None:
+        self._apply_theme(state.settings.theme_mode)
+        self.reader_view.render_theme(state.settings.theme_mode)
         target = self._screen_widgets.get(state.screen, self.explore_interface)
         was_reader = self.stackedWidget.currentWidget() is self.reader_host
         if self.stackedWidget.currentWidget() is not target:

@@ -25,8 +25,23 @@ from PySide6.QtWidgets import (
 )
 
 from nelmantrans.presentation.diagnostics import DiagnosticsSource, LogRow
+from nelmantrans.presentation.theme import ThemePalette, style_with_palette
 
 _LEVEL_NAMES = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+def _diagnostics_style(palette: ThemePalette) -> str:
+    return (
+        f"#diagnosticsDialog {{ background-color: {palette.canvas_bg}; }}"
+        f"QWidget {{ color: {palette.text_primary}; }}"
+        "QLineEdit, QComboBox, QPushButton, QPlainTextEdit, QTableWidget, "
+        "QAbstractItemView, QHeaderView::section { "
+        f"background-color: {palette.card_bg}; "
+        f"border: 1px solid {palette.border_subtle}; "
+        f"selection-color: {palette.on_accent}; selection-background-color: {palette.accent}; }}"
+        "QLineEdit, QComboBox, QPushButton { padding: 4px 7px; border-radius: 5px; }"
+        f"QPushButton:hover {{ background-color: {palette.elevated_bg}; }}"
+    )
 
 
 class DiagnosticsDialog(QDialog):
@@ -42,6 +57,8 @@ class DiagnosticsDialog(QDialog):
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
+        self.setObjectName("diagnosticsDialog")
+        style_with_palette(self, _diagnostics_style)
         self.setWindowTitle("Chẩn đoán NelManTrans")
         self.resize(1000, 620)
         self._read_since, self._set_level = read_since, set_level

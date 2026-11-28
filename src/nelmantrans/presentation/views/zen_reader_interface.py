@@ -5,12 +5,13 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer
-from PySide6.QtGui import QFocusEvent, QKeyEvent, QMouseEvent
+from PySide6.QtGui import QFocusEvent, QKeyEvent, QKeySequence, QMouseEvent, QShortcut
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLineEdit,
     QScrollArea,
+    QSizePolicy,
     QSlider,
     QTableWidgetItem,
     QVBoxLayout,
@@ -31,6 +32,7 @@ from qfluentwidgets import (
 )
 
 from nelmantrans.domain.models import GlossaryCategory, GlossaryEntry
+from nelmantrans.presentation.app.state import ThemeMode
 from nelmantrans.presentation.reader.effects import ReaderEffect, ShowToastEffect
 from nelmantrans.presentation.reader.intents import (
     NavigateToPageIntent,
@@ -48,8 +50,15 @@ from nelmantrans.presentation.reader.state import (
     ReaderState,
 )
 from nelmantrans.presentation.reader.store import ReaderStore
-from nelmantrans.presentation.theme import PALETTE
+from nelmantrans.presentation.theme import ThemePalette, style_with_palette
 from nelmantrans.presentation.views.reader_window import FadePageCanvas
+
+
+def _hud_style(palette: ThemePalette) -> str:
+    return (
+        f"QFrame {{ background-color: {palette.card_bg}; "
+        f"border: 1px solid {palette.border_subtle}; border-radius: 10px; }}"
+    )
 
 
 class ZenFadeCanvas(FadePageCanvas):
@@ -62,6 +71,7 @@ class ZenFadeCanvas(FadePageCanvas):
         image_resolver: Callable[[str, bool], bytes | None] | None = None,
     ) -> None:
         super().__init__(parent, image_resolver=image_resolver)
+        style_with_palette(self.base_label, lambda palette: f"background: {palette.zen_bg};")
         self._page_vm: PageViewModel | None = None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -106,6 +116,7 @@ class ZenReaderInterface(QWidget):
         on_back: Callable[[], None],
         on_next_chapter: Callable[[], None],
         on_prev_chapter: Callable[[], None],
+        on_toggle_theme: Callable[[], None] | None = None,
         hud_idle_ms: int = 3200,
         parent: QWidget | None = None,
     ) -> None:
@@ -125,7 +136,12 @@ class ZenReaderInterface(QWidget):
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setStyleSheet(f"background-color: {PALETTE.zen_bg};")
+        style_with_palette(
+            self, lambda palette: (
+                "#zenReaderInterface, #zenReaderViewport, #zenReaderPages "
+                f"{{ background-color: {palette.zen_bg}; }}"
+            ),
+        )
 
         outer = QHBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -135,8 +151,10 @@ class ZenReaderInterface(QWidget):
         self.scroll_area = _ReaderScrollArea(self)
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll_area.viewport().setObjectName("zenReaderViewport")
 
         self.viewport_container = QWidget(self.scroll_area)
+        self.viewport_container.setObjectName("zenReaderPages")
         self.viewport_container.setMouseTracking(True)
         self.viewport_container.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.viewport_layout = QVBoxLayout(self.viewport_container)
@@ -167,8 +185,11 @@ class ZenReaderInterface(QWidget):
         # Optional collapsible Glossary / Info Drawer
         self.drawer_panel = QFrame(self)
         self.drawer_panel.setFixedWidth(340)
-        self.drawer_panel.setStyleSheet(
-            f"background-color: {PALETTE.card_bg}; border-left: 1px solid {PALETTE.border_subtle};"
+        style_with_palette(
+            self.drawer_panel, lambda palette: (
+                f"background-color: {palette.card_bg}; "
+                f"border-left: 1px solid {palette.border_subtle};"
+            ),
         )
         dr_layout = QVBoxLayout(self.drawer_panel)
         dr_layout.setContentsMargins(12, 56, 12, 12)
@@ -196,16 +217,28 @@ class ZenReaderInterface(QWidget):
         # Floating Top HUD Overlay (parented directly to self)
         self.top_hud = QFrame(self)
         self.top_hud.setMouseTracking(True)
-        self.top_hud.setStyleSheet(
-            "QFrame { background-color: rgba(24, 26, 32, 232); "
-            f"border: 1px solid {PALETTE.border_subtle}; border-radius: 10px; }}"
-        )
+        style_with_palette(self.top_hud, _hud_style)
         top_l = QHBoxLayout(self.top_hud)
         top_l.setContentsMargins(12, 8, 12, 8)
         top_l.setSpacing(8)
 
         self.back_btn = PushButton("◀ Quay lại", self.top_hud)
         self.title_label = BodyLabel("NelManTrans", self.top_hud)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.theme_btn = PushButton("☀", self.top_hud)
+        self.theme_btn.setFixedWidth(38)
+        self.theme_btn.setCheckable(True)
+        self.theme_btn.setAccessibleName("Chế độ Đêm Sao")
+        self.theme_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.theme_btn.setVisible(on_toggle_theme is not None)
+        if on_toggle_theme is not None:
+            self.theme_btn.clicked.connect(on_toggle_theme)
+            self._theme_enter = QShortcut(QKeySequence(Qt.Key.Key_Return), self.theme_btn)
+            self._theme_enter.setKeys([
+                QKeySequence(Qt.Key.Key_Return), QKeySequence(Qt.Key.Key_Enter),
+            ])
+            self._theme_enter.setContext(Qt.ShortcutContext.WidgetShortcut)
+            self._theme_enter.activated.connect(self.theme_btn.click)
         self.prev_chapter_btn = PushButton("◀ Ch. trước", self.top_hud)
         self.next_chapter_btn = PushButton("Ch. sau ▶", self.top_hud)
         self.mode_combo = ComboBox(self.top_hud)
@@ -214,6 +247,7 @@ class ZenReaderInterface(QWidget):
         self.mode_combo.addItem("Long Strip", userData=ReaderMode.LONG_STRIP.value)
         self.retranslate_btn = PushButton("Dịch lại Pro (R)", self.top_hud)
         self.drawer_btn = PushButton("Glossary", self.top_hud)
+        self.drawer_btn.setToolTip("Mở từ điển (G)")
 
         for w in (
             self.back_btn,
@@ -226,6 +260,7 @@ class ZenReaderInterface(QWidget):
             w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
         top_l.addWidget(self.back_btn)
+        top_l.addWidget(self.theme_btn)
         top_l.addWidget(self.title_label, 1)
         top_l.addWidget(self.prev_chapter_btn)
         top_l.addWidget(self.next_chapter_btn)
@@ -236,10 +271,7 @@ class ZenReaderInterface(QWidget):
         # Floating Bottom HUD Overlay
         self.bottom_hud = QFrame(self)
         self.bottom_hud.setMouseTracking(True)
-        self.bottom_hud.setStyleSheet(
-            "QFrame { background-color: rgba(24, 26, 32, 232); "
-            f"border: 1px solid {PALETTE.border_subtle}; border-radius: 10px; }}"
-        )
+        style_with_palette(self.bottom_hud, _hud_style)
         bot_l = QHBoxLayout(self.bottom_hud)
         bot_l.setContentsMargins(14, 8, 14, 8)
         bot_l.setSpacing(10)
@@ -261,9 +293,11 @@ class ZenReaderInterface(QWidget):
         # Corner Loading Pill (shown when user flips ahead to an untranslated page)
         self.corner_loading_pill = QFrame(self)
         self.corner_loading_pill.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.corner_loading_pill.setStyleSheet(
-            "QFrame { background-color: rgba(24, 26, 32, 224); "
-            f"border: 1px solid {PALETTE.accent}; border-radius: 16px; }}"
+        style_with_palette(
+            self.corner_loading_pill, lambda palette: (
+                f"QFrame {{ background-color: {palette.card_bg}; "
+                f"border: 1px solid {palette.accent}; border-radius: 16px; }}"
+            ),
         )
         pill_l = QHBoxLayout(self.corner_loading_pill)
         pill_l.setContentsMargins(12, 6, 14, 6)
@@ -298,6 +332,22 @@ class ZenReaderInterface(QWidget):
         self._unsub_effect = self._store.register_effect_handler(self._on_effect)
         self.show_hud()
 
+    def render_theme(self, mode: ThemeMode) -> None:
+        night = mode == ThemeMode.NIGHT
+        self.theme_btn.setChecked(night)
+        self.theme_btn.setText("☾" if night else "☀")
+        self.theme_btn.setToolTip("Chuyển sang Vườn Mơ" if night else "Chuyển sang Đêm Sao")
+
+    def focusNextPrevChild(self, next: bool) -> bool:  # noqa: A002, N802
+        if next and self.hasFocus() and not self.theme_btn.isHidden():
+            self.show_hud()
+            self.theme_btn.setFocus(Qt.FocusReason.TabFocusReason)
+            return True
+        if not next and self.theme_btn.hasFocus():
+            self.focus_reader()
+            return True
+        return super().focusNextPrevChild(next)
+
     def focus_reader(self) -> None:
         """Restore keyboard focus onto ZenReaderInterface so arrow keys and Space always work."""
         self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
@@ -316,6 +366,7 @@ class ZenReaderInterface(QWidget):
         if not force and (
             self.top_hud.underMouse()
             or self.bottom_hud.underMouse()
+            or self.theme_btn.hasFocus()
             or self._drawer_open
         ):
             self._idle_timer.start(self._hud_idle_ms)
@@ -587,7 +638,11 @@ class ZenReaderInterface(QWidget):
             self._store.dispatch(NavigateToPageIntent(self._store.state.total_pages - 1))
             event.accept()
             return True
-        if key == Qt.Key.Key_Tab:
+        if key in (Qt.Key.Key_Tab, Qt.Key.Key_G):
+            if key == Qt.Key.Key_Tab and self.hasFocus() and not self.theme_btn.isHidden():
+                self.focusNextPrevChild(True)
+                event.accept()
+                return True
             self._toggle_drawer()
             event.accept()
             return True

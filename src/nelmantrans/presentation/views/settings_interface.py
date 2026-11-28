@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
@@ -11,13 +12,14 @@ from qfluentwidgets import (
     CardWidget,
     ComboBox,
     PrimaryPushButton,
+    RadioButton,
     ScrollArea,
     SwitchButton,
     TitleLabel,
 )
 
-from nelmantrans.presentation.app.intents import UpdateSettingsIntent
-from nelmantrans.presentation.app.state import AppSettings, AppState
+from nelmantrans.presentation.app.intents import SetThemeModeIntent, UpdateSettingsIntent
+from nelmantrans.presentation.app.state import AppState, ThemeMode
 from nelmantrans.presentation.app.store import AppStore
 
 
@@ -28,12 +30,33 @@ class SettingsInterface(ScrollArea):
         super().__init__(parent)
         self.setObjectName("settingsInterface")
         self._store = app_store
+        self._form_settings: tuple[str, str, bool] | None = None
 
         container = QWidget(self)
         root = QVBoxLayout(container)
         root.setContentsMargins(28, 24, 28, 24)
         root.setSpacing(14)
         root.addWidget(TitleLabel("Cài đặt ứng dụng", container))
+
+        appearance = CardWidget(container)
+        appearance_layout = QVBoxLayout(appearance)
+        appearance_layout.setContentsMargins(20, 16, 20, 16)
+        heading = BodyLabel("Giao diện", appearance)
+        appearance_layout.addWidget(heading)
+        themes = QHBoxLayout()
+        self.dream_theme_btn = RadioButton("Vườn Mơ · Sáng", appearance)
+        self.night_theme_btn = RadioButton("Đêm Sao · Tối", appearance)
+        self.dream_theme_btn.clicked.connect(
+            lambda: self._store.dispatch(SetThemeModeIntent(ThemeMode.DREAM))
+        )
+        self.night_theme_btn.clicked.connect(
+            lambda: self._store.dispatch(SetThemeModeIntent(ThemeMode.NIGHT))
+        )
+        themes.addWidget(self.dream_theme_btn)
+        themes.addWidget(self.night_theme_btn)
+        themes.addStretch(1)
+        appearance_layout.addLayout(themes)
+        root.addWidget(appearance)
 
         card = CardWidget(container)
         form = QVBoxLayout(card)
@@ -83,7 +106,8 @@ class SettingsInterface(ScrollArea):
     def _on_save(self) -> None:
         self._store.dispatch(
             UpdateSettingsIntent(
-                AppSettings(
+                replace(
+                    self._store.state.settings,
                     default_source_language=str(self.lang_combo.currentData() or "all"),
                     prefer_high_quality=self.pro_switch.isChecked(),
                     default_reader_mode=str(self.mode_combo.currentData() or "single"),
@@ -97,6 +121,17 @@ class SettingsInterface(ScrollArea):
         self._settings_layout.insertWidget(self._settings_layout.count() - 1, button)
 
     def render_state(self, state: AppState) -> None:
+        self.dream_theme_btn.setChecked(state.settings.theme_mode == ThemeMode.DREAM)
+        self.night_theme_btn.setChecked(state.settings.theme_mode == ThemeMode.NIGHT)
+
+        form_settings = (
+            state.settings.default_source_language,
+            state.settings.default_reader_mode,
+            state.settings.prefer_high_quality,
+        )
+        if form_settings == self._form_settings:
+            return
+        self._form_settings = form_settings
         lang_idx = self.lang_combo.findData(state.settings.default_source_language)
         if lang_idx >= 0 and self.lang_combo.currentIndex() != lang_idx:
             self.lang_combo.blockSignals(True)
