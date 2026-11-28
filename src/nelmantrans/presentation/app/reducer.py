@@ -41,6 +41,7 @@ from nelmantrans.presentation.app.intents import (
     SearchMangaIntent,
     SeriesDirectionLoadedIntent,
     SetSeriesReadingDirectionIntent,
+    SyncBridgeChapterIntent,
     ToggleBookmarkIntent,
     UpdateSettingsIntent,
 )
@@ -384,6 +385,39 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
                     initial_index=0,
                     series=state.active_series,
                     request_id=next_req,
+                ),
+            ),
+        )
+
+    if isinstance(intent, SyncBridgeChapterIntent):
+        prev = state.screen if state.screen != AppScreen.READER else state.previous_screen
+        ch_list = intent.chapters or state.active_chapter_list
+        fallback_lang = (
+            state.settings.default_source_language
+            if state.settings.default_source_language not in ("", "all")
+            else "auto"
+        )
+        direction = intent.series.default_reading_direction.value
+        return (
+            replace(
+                state,
+                screen=AppScreen.READER,
+                previous_screen=prev,
+                chapter_loading=False,
+                chapter_request_id=state.chapter_request_id + 1,
+                active_series=intent.series,
+                active_chapter=intent.chapter,
+                active_chapter_list=ch_list,
+            ),
+            (
+                DispatchLoadChapterToReaderEffect(
+                    series=intent.series,
+                    chapter=intent.chapter,
+                    page_images=intent.page_images,
+                    initial_index=intent.initial_index,
+                    reading_direction=direction,
+                    prefer_high_quality=state.settings.prefer_high_quality,
+                    fallback_source_language=fallback_lang,
                 ),
             ),
         )

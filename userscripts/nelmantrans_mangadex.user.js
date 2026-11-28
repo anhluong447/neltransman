@@ -1,20 +1,49 @@
 // ==UserScript==
 // @name         NelManTrans MangaDex Bridge
 // @namespace    https://github.com/anhluong447/neltransman
-// @version      0.1.0
+// @version      0.2.0
 // @description  Sync active MangaDex chapter & page focus to the local NelManTrans desktop reader
 // @match        https://mangadex.org/*
 // @grant        GM_xmlhttpRequest
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
 // @connect      127.0.0.1
 // @connect      api.mangadex.org
+// @connect      api.mangadex.network
 // ==/UserScript==
 
 (function () {
   "use strict";
 
   const BRIDGE_URL = "http://127.0.0.1:18765";
-  let lastChapterId = null;
-  let lastPageIndex = -1;
+  const TOKEN_KEY = "bridge_token";
+  const REQUEST_TIMEOUT_MS = 15000;
+  const MAX_RETRIES = 3;
+
+  let lastSyncedChapterId = null;
+  let lastSyncedPageIndex = -1;
+  let inFlightChapterId = null;
+  let syncSeq = 0;
+  let retryCount = 0;
+  let retryTimer = null;
+
+  if (typeof GM_registerMenuCommand === "function") {
+    GM_registerMenuCommand("NelManTrans: Đặt Bridge Token", () => {
+      const current = typeof GM_getValue === "function" ? GM_getValue(TOKEN_KEY, "") : "";
+      const entered = prompt("Nhập X-NelManTrans-Token từ desktop app:", current);
+      if (entered !== null && typeof GM_setValue === "function") {
+        GM_setValue(TOKEN_KEY, String(entered).trim());
+      }
+    });
+  }
+
+  function getAuthToken() {
+    if (typeof GM_getValue === "function") {
+      return String(GM_getValue(TOKEN_KEY, "") || "").trim();
+    }
+    return "";
+  }
 
   function parseLocation() {
     const match = window.location.pathname.match(/^\/chapter\/([0-9a-f-]+)(?:\/(\d+))?/i);
@@ -24,26 +53,79 @@
     return { chapterId, pageIndex };
   }
 
-  function postBridge(path, body) {
+  function postBridge(path, body, onSuccess, onFailure) {
+    const headers = { "Content-Type": "application/json" };
+    const token = getAuthToken();
+    if (token) {
+      headers["X-NelManTrans-Token"] = token;
+    }
     GM_xmlhttpRequest({
       method: "POST",
       url: `${BRIDGE_URL}${path}`,
-      headers: { "Content-Type": "application/json" },
+      headers,
       data: JSON.stringify(body),
-      onerror: (err) => console.debug("[NelManTrans] Bridge offline:", err),
+      timeout: REQUEST_TIMEOUT_MS,
+      onload: (resp) => {
+        if (resp && resp.status >= 200 && resp.status < 300) {
+          if (onSuccess) onSuccess(resp);
+        } else {
+          if (onFailure) onFailure(new Error(`Bridge HTTP ${resp ? resp.status : "unknown"}`));
+        }
+      },
+      onerror: (err) => {
+        console.debug("[NelManTrans] Bridge offline:", err);
+        if (onFailure) onFailure(err);
+      },
+      ontimeout: () => {
+        console.debug("[NelManTrans] Bridge timeout");
+        if (onFailure) onFailure(new Error("Bridge request timeout"));
+      },
     });
   }
 
-  async function syncChapter(chapterId, pageIndex) {
+  function scheduleRetry(chapterId) {
+    if (retryTimer !== null || retryCount >= MAX_RETRIES) return;
+    retryCount += 1;
+    const delayMs = 800 * retryCount;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      const latest = parseLocation();
+      if (latest && latest.chapterId === chapterId && lastSyncedChapterId !== chapterId) {
+        syncChapter(chapterId, latest.pageIndex);
+      }
+    }, delayMs);
+  }
+
+  async function syncChapter(chapterId) {
+    if (inFlightChapterId === chapterId) return;
+
+    const mySeq = ++syncSeq;
+    inFlightChapterId = chapterId;
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+
     try {
       const [metaRes, atHomeRes] = await Promise.all([
         fetch(`https://api.mangadex.org/chapter/${chapterId}?includes[]=manga`),
         fetch(`https://api.mangadex.org/at-home/server/${chapterId}`),
       ]);
-      if (!metaRes.ok || !atHomeRes.ok) return;
+      if (mySeq !== syncSeq) return;
+      const curRoute = parseLocation();
+      if (!curRoute || curRoute.chapterId !== chapterId) return;
+      if (!metaRes.ok || !atHomeRes.ok) {
+        inFlightChapterId = null;
+        scheduleRetry(chapterId);
+        return;
+      }
 
       const meta = await metaRes.json();
       const atHome = await atHomeRes.json();
+      if (mySeq !== syncSeq) return;
+      const latestRoute = parseLocation();
+      if (!latestRoute || latestRoute.chapterId !== chapterId) return;
+
       const chData = meta.data;
       const mangaRel = (chData.relationships || []).find((r) => r.type === "manga");
       const seriesId = mangaRel ? mangaRel.id : chapterId;
@@ -51,35 +133,73 @@
       const seriesTitle = titles.en || titles.ja || Object.values(titles)[0] || "MangaDex";
       const chNum = chData.attributes?.chapter || "?";
       const chapterLabel = `Ch. ${chNum}`;
+      const sourceLang = chData.attributes?.translatedLanguage || "auto";
+      const origLang = mangaRel?.attributes?.originalLanguage || "";
 
       const baseUrl = atHome.baseUrl;
       const hash = atHome.chapter.hash;
       const files = atHome.chapter.data || [];
       const pageUrls = files.map((file) => `${baseUrl}/data/${hash}/${file}`);
-      if (!pageUrls.length) return;
+      if (!pageUrls.length) {
+        inFlightChapterId = null;
+        return;
+      }
 
-      lastChapterId = chapterId;
-      lastPageIndex = pageIndex;
-      postBridge("/v1/chapter/sync", {
-        series_id: seriesId,
-        series_title: seriesTitle,
-        chapter_id: chapterId,
-        chapter_label: chapterLabel,
-        current_page: pageIndex,
-        page_urls: pageUrls,
-      });
+      const sentPageIndex = latestRoute.pageIndex;
+      postBridge(
+        "/v1/chapter/sync",
+        {
+          series_id: seriesId,
+          series_title: seriesTitle,
+          chapter_id: chapterId,
+          chapter_label: chapterLabel,
+          current_page: sentPageIndex,
+          page_urls: pageUrls,
+          source_language: sourceLang,
+          original_language: origLang,
+        },
+        () => {
+          if (mySeq === syncSeq) {
+            inFlightChapterId = null;
+            retryCount = 0;
+            lastSyncedChapterId = chapterId;
+            const nowRoute = parseLocation();
+            lastSyncedPageIndex = sentPageIndex;
+            if (nowRoute && nowRoute.chapterId === chapterId && nowRoute.pageIndex !== sentPageIndex) {
+              lastSyncedPageIndex = nowRoute.pageIndex;
+              postBridge("/v1/page/focus", {
+                chapter_id: chapterId,
+                current_page: nowRoute.pageIndex,
+              });
+            }
+          }
+        },
+        () => {
+          if (inFlightChapterId === chapterId) {
+            inFlightChapterId = null;
+          }
+          scheduleRetry(chapterId);
+        }
+      );
     } catch (e) {
       console.debug("[NelManTrans] Sync failed:", e);
+      if (inFlightChapterId === chapterId) {
+        inFlightChapterId = null;
+      }
+      scheduleRetry(chapterId);
     }
   }
 
   function handleRouteChange() {
     const info = parseLocation();
     if (!info) return;
-    if (info.chapterId !== lastChapterId) {
-      syncChapter(info.chapterId, info.pageIndex);
-    } else if (info.pageIndex !== lastPageIndex) {
-      lastPageIndex = info.pageIndex;
+    if (info.chapterId !== lastSyncedChapterId) {
+      if (inFlightChapterId !== info.chapterId) {
+        retryCount = 0;
+        syncChapter(info.chapterId);
+      }
+    } else if (info.pageIndex !== lastSyncedPageIndex) {
+      lastSyncedPageIndex = info.pageIndex;
       postBridge("/v1/page/focus", {
         chapter_id: info.chapterId,
         current_page: info.pageIndex,

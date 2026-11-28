@@ -36,6 +36,7 @@ from nelmantrans.presentation.app.intents import (
     SearchMangaIntent,
     SeriesDirectionLoadedIntent,
     SetSeriesReadingDirectionIntent,
+    SyncBridgeChapterIntent,
     ToggleBookmarkIntent,
     UpdateSettingsIntent,
 )
@@ -79,6 +80,7 @@ __all__ = [
     "SearchMangaIntent",
     "SeriesDirectionLoadedIntent",
     "SetSeriesReadingDirectionIntent",
+    "SyncBridgeChapterIntent",
     "ShowInfoBannerEffect",
     "ToggleBookmarkEffect",
     "ToggleBookmarkIntent",

@@ -147,20 +147,23 @@ class MainWindow(FluentWindow):
 
     def _on_app_effect(self, effect: AppEffect) -> None:
         if isinstance(effect, ShowInfoBannerEffect):
-            fn = {
-                "success": InfoBar.success,
-                "warning": InfoBar.warning,
-                "error": InfoBar.error,
-            }.get(effect.level, InfoBar.info)
-            fn(
-                title=effect.title,
-                content=effect.message,
-                orient=Qt.Orientation.Horizontal,
-                isClosable=True,
-                position=InfoBarPosition.TOP_RIGHT,
-                duration=3500,
-                parent=self,
-            )
+            self.show_banner(effect.level, effect.title, effect.message)
+
+    def show_banner(self, level: str, title: str, message: str) -> None:
+        fn = {
+            "success": InfoBar.success,
+            "warning": InfoBar.warning,
+            "error": InfoBar.error,
+        }.get(level, InfoBar.info)
+        fn(
+            title=title,
+            content=message,
+            orient=Qt.Orientation.Horizontal,
+            isClosable=True,
+            position=InfoBarPosition.TOP_RIGHT,
+            duration=4500,
+            parent=self,
+        )
 
     def render_state(self, state: AppState) -> None:
         target = self._screen_widgets.get(state.screen, self.explore_interface)

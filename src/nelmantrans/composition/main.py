@@ -9,9 +9,14 @@ from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 
-from nelmantrans.composition.container import AppConfig, AppContainer
-from nelmantrans.infrastructure.bridge import LocalBridgeServer
-from nelmantrans.presentation.app.intents import NavigateScreenIntent
+from nelmantrans.composition.container import (
+    AppConfig,
+    AppContainer,
+    resolve_or_create_bridge_token,
+)
+from nelmantrans.domain.catalog_models import ChapterInfo, MangaSeries
+from nelmantrans.infrastructure.bridge.http_server import BridgeStartError, LocalBridgeServer
+from nelmantrans.presentation.app.intents import NavigateScreenIntent, SyncBridgeChapterIntent
 from nelmantrans.presentation.app.state import AppScreen
 from nelmantrans.presentation.reader.intents import LoadChapterIntent, NavigateToPageIntent
 from nelmantrans.presentation.views import MainWindow, QtUiInvoker
@@ -79,20 +84,37 @@ def main(argv: list[str] | None = None) -> int:
             chapter_label: str,
             images: tuple[bytes, ...],
             initial_index: int,
+            source_language: str = "auto",
+            original_language: str = "",
         ) -> None:
             def _apply() -> None:
                 assert container is not None
-                container.reader_store.dispatch(
-                    LoadChapterIntent(
-                        series_id=series_id,
-                        series_title=series_title,
-                        chapter_id=chapter_id,
-                        chapter_label=chapter_label,
+                orig_lang = original_language or (
+                    "ja" if source_language == "auto" else source_language
+                )
+                series = MangaSeries(
+                    series_id=series_id,
+                    title=series_title,
+                    original_language=orig_lang,
+                )
+                ch_num = chapter_label.removeprefix("Ch.").strip()
+                chapter = ChapterInfo(
+                    chapter_id=chapter_id,
+                    series_id=series_id,
+                    chapter_number=ch_num,
+                    title="",
+                    language=source_language or "auto",
+                    pages_count=len(images),
+                )
+                container.app_store.dispatch(
+                    SyncBridgeChapterIntent(
+                        series=series,
+                        chapter=chapter,
+                        chapters=(chapter,),
                         page_images=images,
                         initial_index=initial_index,
                     )
                 )
-                container.app_store.dispatch(NavigateScreenIntent(AppScreen.READER))
 
             invoker.invoke(_apply)
 
@@ -105,13 +127,20 @@ def main(argv: list[str] | None = None) -> int:
             invoker.invoke(_dispatch_focus)
 
         if not args.no_bridge:
+            token = resolve_or_create_bridge_token(cfg.work_dir)
             bridge = LocalBridgeServer(
                 on_chapter_sync=_on_chapter_sync,
                 on_page_focus=_on_page_focus,
+                on_chapter_sync_full=_on_chapter_sync,
                 host=cfg.bridge_host,
                 port=cfg.bridge_port,
+                auth_token=token,
             )
-            bridge.start()
+            try:
+                bridge.start()
+            except BridgeStartError as exc:
+                bridge = None
+                window.show_banner("warning", "Local Bridge", f"Không thể bật Local Bridge: {exc}")
 
         if args.dir and args.dir.is_dir():
             images = load_images_from_dir(args.dir)

@@ -28,7 +28,7 @@ from nelmantrans.domain.models import (
     TranslatedBox,
     TranslationContext,
 )
-from nelmantrans.infrastructure.bridge.http_server import LocalBridgeServer
+from nelmantrans.infrastructure.bridge.http_server import BridgeConfig, LocalBridgeServer
 from nelmantrans.infrastructure.detectors import (
     ComicTextDetectorConfig,
     ComicTextDetectorOnnx,
@@ -167,6 +167,12 @@ def test_full_pipeline_e2e_from_mangadex_sync_to_sqlite_cache_hit(tmp_path: Path
         ),
         on_page_focus=lambda _cid, _idx: None,
         port=bridge_port,
+        config=BridgeConfig(
+            allowed_hosts=("127.0.0.1",),
+            allow_private_ips=True,
+            report_at_home=False,
+        ),
+        auth_token="e2e-token",
     )
     bridge.start()
 
@@ -182,6 +188,7 @@ def test_full_pipeline_e2e_from_mangadex_sync_to_sqlite_cache_hit(tmp_path: Path
         urls = [f"http://127.0.0.1:{cdn_port}/p{i}.png" for i in range(3)]
         sync_resp = httpx.post(
             f"{bridge.url}/v1/chapter/sync",
+            headers={"X-NelManTrans-Token": "e2e-token"},
             json={
                 "series_id": "series-e2e",
                 "series_title": "E2E Manga",
@@ -208,6 +215,7 @@ def test_full_pipeline_e2e_from_mangadex_sync_to_sqlite_cache_hit(tmp_path: Path
         # Reload same chapter -> 100% SQLite cache hit, ZERO additional translator calls
         sync_again = httpx.post(
             f"{bridge.url}/v1/chapter/sync",
+            headers={"X-NelManTrans-Token": "e2e-token"},
             json={
                 "series_id": "series-e2e",
                 "series_title": "E2E Manga",

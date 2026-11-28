@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,19 @@ from nelmantrans.presentation.app import AppStore
 from nelmantrans.presentation.reader.store import ReaderStore
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def resolve_or_create_bridge_token(work_dir: Path) -> str:
+    """Return the persistent per-installation bridge token stored under work_dir."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    token_file = work_dir / "bridge_token.txt"
+    if token_file.exists():
+        existing = token_file.read_text(encoding="utf-8").strip()
+        if existing:
+            return existing
+    token = secrets.token_urlsafe(24)
+    token_file.write_text(token, encoding="utf-8")
+    return token
 
 
 @dataclass(frozen=True)
