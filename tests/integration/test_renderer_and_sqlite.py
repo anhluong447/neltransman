@@ -196,3 +196,24 @@ def test_sqlite_transaction_rollback_migrations_and_pruning(tmp_path: Path) -> N
         assert repo.get_app_settings()["default_source_language"] == "zh"
         repo.save_series_reading_direction("s_tx", "ltr")
         assert repo.get_series_reading_direction("s_tx") == "ltr"
+
+
+def test_exif_transposed_jpeg_maintains_consistent_dimensions() -> None:
+    from nelmantrans.infrastructure.detectors.som_annotator import annotate_som
+
+    # Portrait buffer (200x300) with EXIF Orientation=6 (rotate 90deg -> 300x200)
+    im = Image.new("RGB", (200, 300), color=(240, 240, 240))
+    exif = im.getexif()
+    exif[274] = 6  # Orientation tag: 90 CW / 270 CCW
+    buf = BytesIO()
+    im.save(buf, format="JPEG", exif=exif)
+    raw = buf.getvalue()
+
+    boxes = (DetectedBox(id=1, bbox=BoundingBox(20, 20, 80, 40)),)
+    translated = (TranslatedBox(id=1, box_type=TextBoxType.DIALOGUE, src="a", vi="Xin chào"),)
+
+    som_bytes = annotate_som(raw, boxes)
+    rendered_bytes = OpenCvPillowRenderer().render_page(raw, boxes, translated)
+    with Image.open(BytesIO(som_bytes)) as som_im, Image.open(BytesIO(rendered_bytes)) as ren_im:
+        assert som_im.size == (300, 200)
+        assert ren_im.size == (300, 200)

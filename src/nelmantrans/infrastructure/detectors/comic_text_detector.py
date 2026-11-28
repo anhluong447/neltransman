@@ -12,6 +12,7 @@ import onnxruntime as ort
 
 from nelmantrans.domain.models import BoundingBox, DetectedBox, TextBoxType
 from nelmantrans.domain.ports import DetectionOutput
+from nelmantrans.domain.slicing import ImageSlice, merge_slice_boxes, plan_slices
 
 _DEFAULT_MODEL_PATH = Path(__file__).resolve().parents[4] / "models" / "comictextdetector.pt.onnx"
 
@@ -26,6 +27,8 @@ class ComicTextDetectorConfig:
     nms_thresh: float = 0.35
     mask_thresh: float = 0.30
     min_box_size: int = 6
+    max_aspect_ratio: float = 3.0
+    slice_overlap_px: int = 128
     providers: tuple[str, ...] = (
         "DmlExecutionProvider",
         "CUDAExecutionProvider",
@@ -98,15 +101,7 @@ class ComicTextDetectorOnnx:
     def active_providers(self) -> list[str]:
         return self._ensure_session().get_providers()
 
-    def detect(self, image_bytes: bytes) -> DetectionOutput:
-        if not image_bytes:
-            raise ValueError("Empty image bytes passed to ComicTextDetectorOnnx.detect")
-
-        arr = np.frombuffer(image_bytes, dtype=np.uint8)
-        img_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-        if img_bgr is None:
-            raise ValueError("Failed to decode image bytes in ComicTextDetectorOnnx.detect")
-
+    def _detect_crop(self, img_bgr: np.ndarray) -> tuple[tuple[DetectedBox, ...], np.ndarray]:
         im_h, im_w = img_bgr.shape[:2]
         size = self._config.input_size
         ratio = min(size / im_h, size / im_w)
@@ -176,11 +171,45 @@ class ComicTextDetectorOnnx:
             for i, b in enumerate(detected_boxes)
         )
 
-        # Postprocess segmentation mask: crop padding and resize back to original resolution.
+        # Postprocess segmentation mask: crop padding and resize back to crop resolution.
         seg = np.squeeze(seg_raw)
         seg = seg[: size - dh, : size - dw]
         seg_u8 = np.where(seg >= self._config.mask_thresh, 255, 0).astype(np.uint8)
         seg_resized = cv2.resize(seg_u8, (im_w, im_h), interpolation=cv2.INTER_NEAREST)
+        return raw_boxes, seg_resized
+
+    def detect(self, image_bytes: bytes) -> DetectionOutput:
+        if not image_bytes:
+            raise ValueError("Empty image bytes passed to ComicTextDetectorOnnx.detect")
+
+        arr = np.frombuffer(image_bytes, dtype=np.uint8)
+        img_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        if img_bgr is None:
+            raise ValueError("Failed to decode image bytes in ComicTextDetectorOnnx.detect")
+
+        im_h, im_w = img_bgr.shape[:2]
+        slices = plan_slices(
+            im_w,
+            im_h,
+            max_aspect=self._config.max_aspect_ratio,
+            overlap=self._config.slice_overlap_px,
+        )
+
+        if len(slices) <= 1:
+            raw_boxes, seg_resized = self._detect_crop(img_bgr)
+        else:
+            slice_results: list[tuple[ImageSlice, tuple[DetectedBox, ...]]] = []
+            full_mask = np.zeros((im_h, im_w), dtype=np.uint8)
+            for sl in slices:
+                crop = img_bgr[sl.y_start : sl.y_end, :]
+                crop_boxes, crop_mask = self._detect_crop(crop)
+                slice_results.append((sl, crop_boxes))
+                full_mask[sl.y_start : sl.y_end, :] = np.maximum(
+                    full_mask[sl.y_start : sl.y_end, :], crop_mask
+                )
+            raw_boxes = merge_slice_boxes(slice_results)
+            seg_resized = full_mask
+
         ok, mask_buf = cv2.imencode(".png", seg_resized)
         mask_png_bytes = mask_buf.tobytes() if ok else None
 

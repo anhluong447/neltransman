@@ -17,6 +17,11 @@ import os
 import sys
 import time
 
+if hasattr(sys.stdin, "reconfigure"):
+    sys.stdin.reconfigure(encoding="utf-8")
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
 # Consume CLI args; fail/behave according to FAKE_AGY_MODE
 mode = os.environ.get("FAKE_AGY_MODE", "normal")
 pid = os.getpid()

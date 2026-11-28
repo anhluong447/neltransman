@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import shutil
 import subprocess
@@ -98,6 +99,7 @@ class _StreamWorker:
             "--add-dir",
             str(allowed_dir),
         ]
+        child_env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1"}
         self._proc = subprocess.Popen(
             cmd,
             cwd=str(allowed_dir),
@@ -108,6 +110,7 @@ class _StreamWorker:
             encoding="utf-8",
             errors="replace",
             bufsize=1,
+            env=child_env,
         )
         self._stdout_thread = threading.Thread(target=self._pump_stdout, daemon=True)
         self._stderr_thread = threading.Thread(target=self._pump_stderr, daemon=True)
@@ -290,6 +293,12 @@ class AgyCliTranslator:
             else Path(self._config.work_dir)
         )
         self._work_dir.mkdir(parents=True, exist_ok=True)
+        for stale in self._work_dir.glob("som_*"):
+            try:
+                if stale.is_file():
+                    stale.unlink(missing_ok=True)
+            except OSError:
+                pass
         self._workers: dict[tuple[str, str], _StreamWorker] = {}
         self._lock = threading.Lock()
         self.last_metrics: TurnMetrics | None = None
