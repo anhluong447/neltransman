@@ -94,6 +94,8 @@ class TranslationContext:
     chapter_id: str
     chapter_label: str
     page_index: int
+    source_language: str = "auto"
+    reading_direction: str = "rtl"
     glossary: tuple[GlossaryEntry, ...] = ()
     chapter_summary: str = ""
     recent_lines: tuple[str, ...] = ()

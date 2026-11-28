@@ -32,3 +32,13 @@ def test_vertical_stack_sorts_top_to_bottom() -> None:
     sorted_boxes = sort_boxes_manga_order([bot, top, mid])
     assert [b.bbox for b in sorted_boxes] == [top.bbox, mid.bbox, bot.bbox]
     assert [b.id for b in sorted_boxes] == [1, 2, 3]
+
+
+def test_ltr_reading_order_sorts_left_to_right_within_band() -> None:
+    left_top = DetectedBox(id=1, bbox=BoundingBox(50, 40, 100, 60))
+    right_top = DetectedBox(id=2, bbox=BoundingBox(350, 45, 100, 60))
+    bottom = DetectedBox(id=3, bbox=BoundingBox(200, 220, 120, 60))
+
+    sorted_boxes = sort_boxes_manga_order([right_top, bottom, left_top], rtl=False)
+    assert [b.bbox for b in sorted_boxes] == [left_top.bbox, right_top.bbox, bottom.bbox]
+    assert [b.id for b in sorted_boxes] == [1, 2, 3]

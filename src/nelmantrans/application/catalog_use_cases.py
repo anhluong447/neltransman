@@ -1,0 +1,122 @@
+"""Application use cases for remote MangaDex catalog browsing and library state."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+
+from nelmantrans.domain.catalog_models import (
+    CatalogQuery,
+    ChapterInfo,
+    MangaSeries,
+    ReadingProgress,
+)
+from nelmantrans.domain.ports import LibraryRepositoryPort, MangaCatalogPort
+
+
+@dataclass(frozen=True)
+class MangaDetailResult:
+    """Bundled manga metadata, chapter feed, bookmark flag, and resume progress."""
+
+    series: MangaSeries
+    chapters: tuple[ChapterInfo, ...]
+    is_bookmarked: bool
+    progress: ReadingProgress | None
+
+
+@dataclass(frozen=True)
+class LoadedRemoteChapter:
+    """Downloaded raw page images and metadata ready for the MVI reader."""
+
+    chapter: ChapterInfo
+    page_images: tuple[bytes, ...]
+
+
+class SearchMangaUseCase:
+    """Search or browse popular/latest manga from MangaCatalogPort."""
+
+    def __init__(self, catalog: MangaCatalogPort) -> None:
+        self._catalog = catalog
+
+    def execute(self, query: CatalogQuery) -> tuple[MangaSeries, ...]:
+        return self._catalog.search_manga(query)
+
+
+class GetMangaDetailUseCase:
+    """Load manga details, chapter feed, bookmark state, and saved reading progress."""
+
+    def __init__(self, catalog: MangaCatalogPort, library_repo: LibraryRepositoryPort) -> None:
+        self._catalog = catalog
+        self._library_repo = library_repo
+
+    def execute(
+        self,
+        series_id: str,
+        *,
+        languages: tuple[str, ...] = (),
+    ) -> MangaDetailResult:
+        series = self._catalog.get_manga_detail(series_id)
+        chapters = self._catalog.get_chapter_feed(series_id, languages=languages)
+        is_bookmarked = self._library_repo.is_bookmarked(series_id)
+        progress = self._library_repo.get_reading_progress(series_id)
+        return MangaDetailResult(
+            series=series,
+            chapters=chapters,
+            is_bookmarked=is_bookmarked,
+            progress=progress,
+        )
+
+
+class LoadRemoteChapterUseCase:
+    """Resolve MangaDex@Home page URLs and download page images concurrently."""
+
+    def __init__(self, catalog: MangaCatalogPort, *, max_workers: int = 4) -> None:
+        self._catalog = catalog
+        self._max_workers = max(1, max_workers)
+
+    def execute(self, chapter: ChapterInfo) -> LoadedRemoteChapter:
+        if chapter.external_url.strip():
+            raise ValueError(
+                f"Chapter {chapter.display_label} is hosted on an external site: "
+                f"{chapter.external_url}"
+            )
+        urls = self._catalog.get_chapter_page_urls(chapter.chapter_id)
+        if not urls:
+            raise ValueError(f"No readable pages returned for chapter {chapter.display_label}")
+
+        if self._max_workers == 1 or len(urls) == 1:
+            images = tuple(self._catalog.fetch_image(u) for u in urls)
+        else:
+            with ThreadPoolExecutor(max_workers=min(self._max_workers, len(urls))) as pool:
+                images = tuple(pool.map(self._catalog.fetch_image, urls))
+
+        return LoadedRemoteChapter(chapter=chapter, page_images=images)
+
+
+class ManageLibraryUseCase:
+    """Manage series bookmarks and per-series reading history."""
+
+    def __init__(self, library_repo: LibraryRepositoryPort) -> None:
+        self._repo = library_repo
+
+    def toggle_bookmark(self, series: MangaSeries) -> bool:
+        if self._repo.is_bookmarked(series.series_id):
+            self._repo.remove_bookmark(series.series_id)
+            return False
+        self._repo.save_bookmark(series)
+        return True
+
+    def is_bookmarked(self, series_id: str) -> bool:
+        return self._repo.is_bookmarked(series_id)
+
+    def list_bookmarks(self) -> tuple[MangaSeries, ...]:
+        return self._repo.list_bookmarks()
+
+    def save_progress(self, progress: ReadingProgress) -> None:
+        self._repo.save_reading_progress(progress)
+
+    def get_progress(self, series_id: str) -> ReadingProgress | None:
+        return self._repo.get_reading_progress(series_id)
+
+    def list_history(self, limit: int = 50) -> tuple[ReadingProgress, ...]:
+        return self._repo.list_reading_history(limit=limit)

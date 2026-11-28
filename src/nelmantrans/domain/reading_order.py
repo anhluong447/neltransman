@@ -8,8 +8,12 @@ from dataclasses import replace
 from nelmantrans.domain.models import DetectedBox
 
 
-def sort_boxes_manga_order(boxes: Iterable[DetectedBox]) -> tuple[DetectedBox, ...]:
-    """Sort detected text boxes into manga reading order (top-to-bottom bands, right-to-left).
+def sort_boxes_manga_order(
+    boxes: Iterable[DetectedBox],
+    *,
+    rtl: bool = True,
+) -> tuple[DetectedBox, ...]:
+    """Sort detected text boxes into reading order (top-to-bottom bands, RTL or LTR).
 
     Returns new DetectedBox instances with sequential 1-based IDs.
     """
@@ -18,7 +22,7 @@ def sort_boxes_manga_order(boxes: Iterable[DetectedBox]) -> tuple[DetectedBox, .
         return ()
 
     # First order top-to-bottom so band anchors progress naturally down the page.
-    items.sort(key=lambda b: (b.bbox.y, -b.bbox.center_x))
+    items.sort(key=lambda b: (b.bbox.y, -b.bbox.center_x if rtl else b.bbox.center_x))
 
     bands: list[list[DetectedBox]] = []
     band_anchor_y1 = 0
@@ -43,7 +47,7 @@ def sort_boxes_manga_order(boxes: Iterable[DetectedBox]) -> tuple[DetectedBox, .
     ordered: list[DetectedBox] = []
     next_id = 1
     for band in bands:
-        band.sort(key=lambda b: (-b.bbox.center_x, b.bbox.y))
+        band.sort(key=lambda b: (-b.bbox.center_x if rtl else b.bbox.center_x, b.bbox.y))
         for box in band:
             ordered.append(replace(box, id=next_id))
             next_id += 1

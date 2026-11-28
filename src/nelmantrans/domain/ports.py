@@ -5,6 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
+from nelmantrans.domain.catalog_models import (
+    CatalogQuery,
+    ChapterInfo,
+    MangaSeries,
+    ReadingProgress,
+)
 from nelmantrans.domain.models import (
     DetectedBox,
     GlossaryEntry,
@@ -95,3 +101,44 @@ class GlossaryRepositoryPort(Protocol):
     def get_chapter_summary(self, chapter_id: str) -> str: ...
 
     def save_chapter_summary(self, chapter_id: str, summary: str) -> None: ...
+
+
+class MangaCatalogPort(Protocol):
+    """Fetches remote manga metadata, chapter feeds, and page images."""
+
+    def search_manga(self, query: CatalogQuery) -> tuple[MangaSeries, ...]: ...
+
+    def get_manga_detail(self, series_id: str) -> MangaSeries: ...
+
+    def get_chapter_feed(
+        self,
+        series_id: str,
+        *,
+        languages: tuple[str, ...] = (),
+        limit: int = 100,
+        offset: int = 0,
+    ) -> tuple[ChapterInfo, ...]: ...
+
+    def get_chapter_page_urls(self, chapter_id: str) -> tuple[str, ...]: ...
+
+    def fetch_image(self, url: str) -> bytes: ...
+
+
+class LibraryRepositoryPort(Protocol):
+    """Persists bookmarked manga series and per-series reading history."""
+
+    def save_bookmark(self, series: MangaSeries) -> None: ...
+
+    def remove_bookmark(self, series_id: str) -> None: ...
+
+    def list_bookmarks(self) -> tuple[MangaSeries, ...]: ...
+
+    def is_bookmarked(self, series_id: str) -> bool: ...
+
+    def save_reading_progress(self, progress: ReadingProgress) -> None: ...
+
+    def get_reading_progress(self, series_id: str) -> ReadingProgress | None: ...
+
+    def list_reading_history(self, limit: int = 50) -> tuple[ReadingProgress, ...]: ...
+
+    def count_cached_pages(self, page_hashes: tuple[str, ...]) -> int: ...

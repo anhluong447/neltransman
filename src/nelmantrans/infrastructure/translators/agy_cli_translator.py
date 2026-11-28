@@ -213,6 +213,14 @@ class _StreamWorker:
                     self._proc.wait(timeout=2.0)
 
 
+_SOURCE_LANG_LABELS: dict[str, str] = {
+    "ja": "tiếng Nhật (chú ý kính ngữ -san/-kun/-chan, từ tượng thanh SFX)",
+    "zh": "tiếng Trung (chuyển âm Hán-Việt chuẩn tên riêng, xử lý thành ngữ/tiếng lóng)",
+    "ko": "tiếng Hàn (chú ý kính ngữ, xưng hô oppa/hyung/sunbae tự nhiên)",
+    "en": "tiếng Anh (dịch tự nhiên, đúng văn phong truyện tranh Việt)",
+}
+
+
 def build_manga_translation_prompt(
     *,
     image_path: Path,
@@ -232,14 +240,24 @@ def build_manga_translation_prompt(
         if context.recent_lines
         else "(Chưa có câu thoại gần đây)"
     )
+    lang_hint = _SOURCE_LANG_LABELS.get(
+        context.source_language.lower(),
+        "ngôn ngữ gốc trên ảnh (tự động nhận diện Nhật/Anh/Trung/Hàn)",
+    )
+    order_hint = (
+        "trái sang phải, trên xuống dưới"
+        if context.reading_direction.lower() == "ltr"
+        else "phải sang trái, trên xuống dưới"
+    )
 
     return (
-        "Bạn là biên dịch viên manga chuyên nghiệp sang tiếng Việt tự nhiên, "
+        "Bạn là biên dịch viên truyện tranh chuyên nghiệp sang tiếng Việt tự nhiên, "
         "xưng hô đúng vai vế và cảm xúc nhân vật.\n"
         f"Bộ truyện: {context.series_title} | Chương: {context.chapter_label} | "
         f"Trang: {context.page_index + 1}\n"
+        f"Ngôn ngữ nguồn: {lang_hint}\n"
         f"Hãy đọc file ảnh Set-of-Mark tại đường dẫn tuyệt đối: {image_path}\n"
-        f"Các khung chữ được đánh số theo thứ tự đọc manga: {box_ids}\n"
+        f"Các khung chữ được đánh số theo thứ tự đọc ({order_hint}): {box_ids}\n"
         f"Tóm tắt chương hiện tại: {summary_text}\n"
         f"Các câu gần nhất:\n{recent_text}\n"
         f"Glossary bộ truyện: {glossary_json}\n"

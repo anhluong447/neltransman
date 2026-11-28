@@ -7,6 +7,7 @@ import sqlite3
 import threading
 from pathlib import Path
 
+from nelmantrans.domain.catalog_models import MangaSeries, ReadingProgress
 from nelmantrans.domain.glossary import merge_glossary
 from nelmantrans.domain.models import (
     BoundingBox,
@@ -53,6 +54,31 @@ CREATE TABLE IF NOT EXISTS series_glossary (
 CREATE TABLE IF NOT EXISTS chapter_summaries (
     chapter_id TEXT PRIMARY KEY,
     summary TEXT NOT NULL,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS library_series (
+    series_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    author TEXT NOT NULL,
+    status TEXT NOT NULL,
+    original_language TEXT NOT NULL,
+    available_languages_json TEXT NOT NULL,
+    cover_url TEXT NOT NULL,
+    tags_json TEXT NOT NULL,
+    year INTEGER,
+    saved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS reading_progress (
+    series_id TEXT PRIMARY KEY,
+    series_title TEXT NOT NULL,
+    chapter_id TEXT NOT NULL,
+    chapter_label TEXT NOT NULL,
+    page_index INTEGER NOT NULL,
+    total_pages INTEGER NOT NULL,
+    cover_url TEXT NOT NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 """
@@ -329,6 +355,157 @@ class SqliteMangaRepository:
                 (chapter_id, summary),
             )
             self._conn.commit()
+
+    def save_bookmark(self, series: MangaSeries) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO library_series (
+                    series_id, title, description, author, status, original_language,
+                    available_languages_json, cover_url, tags_json, year
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(series_id) DO UPDATE SET
+                    title = excluded.title,
+                    description = excluded.description,
+                    author = excluded.author,
+                    status = excluded.status,
+                    original_language = excluded.original_language,
+                    available_languages_json = excluded.available_languages_json,
+                    cover_url = excluded.cover_url,
+                    tags_json = excluded.tags_json,
+                    year = excluded.year,
+                    saved_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    series.series_id,
+                    series.title,
+                    series.description,
+                    series.author,
+                    series.status,
+                    series.original_language,
+                    json.dumps(list(series.available_languages), ensure_ascii=False),
+                    series.cover_url,
+                    json.dumps(list(series.tags), ensure_ascii=False),
+                    series.year,
+                ),
+            )
+            self._conn.commit()
+
+    def remove_bookmark(self, series_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM library_series WHERE series_id = ?", (series_id,))
+            self._conn.commit()
+
+    def list_bookmarks(self) -> tuple[MangaSeries, ...]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM library_series ORDER BY saved_at DESC"
+            ).fetchall()
+        return tuple(
+            MangaSeries(
+                series_id=str(r["series_id"]),
+                title=str(r["title"]),
+                description=str(r["description"]),
+                author=str(r["author"]),
+                status=str(r["status"]),
+                original_language=str(r["original_language"]),
+                available_languages=tuple(json.loads(r["available_languages_json"])),
+                cover_url=str(r["cover_url"]),
+                tags=tuple(json.loads(r["tags_json"])),
+                year=int(r["year"]) if r["year"] is not None else None,
+            )
+            for r in rows
+        )
+
+    def is_bookmarked(self, series_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM library_series WHERE series_id = ?",
+                (series_id,),
+            ).fetchone()
+        return row is not None
+
+    def save_reading_progress(self, progress: ReadingProgress) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO reading_progress (
+                    series_id, series_title, chapter_id, chapter_label,
+                    page_index, total_pages, cover_url
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(series_id) DO UPDATE SET
+                    series_title = excluded.series_title,
+                    chapter_id = excluded.chapter_id,
+                    chapter_label = excluded.chapter_label,
+                    page_index = excluded.page_index,
+                    total_pages = excluded.total_pages,
+                    cover_url = excluded.cover_url,
+                    updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    progress.series_id,
+                    progress.series_title,
+                    progress.chapter_id,
+                    progress.chapter_label,
+                    progress.page_index,
+                    progress.total_pages,
+                    progress.cover_url,
+                ),
+            )
+            self._conn.commit()
+
+    def get_reading_progress(self, series_id: str) -> ReadingProgress | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM reading_progress WHERE series_id = ?",
+                (series_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return ReadingProgress(
+            series_id=str(row["series_id"]),
+            series_title=str(row["series_title"]),
+            chapter_id=str(row["chapter_id"]),
+            chapter_label=str(row["chapter_label"]),
+            page_index=int(row["page_index"]),
+            total_pages=int(row["total_pages"]),
+            cover_url=str(row["cover_url"]),
+            updated_at=str(row["updated_at"]),
+        )
+
+    def list_reading_history(self, limit: int = 50) -> tuple[ReadingProgress, ...]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM reading_progress ORDER BY updated_at DESC LIMIT ?",
+                (max(1, limit),),
+            ).fetchall()
+        return tuple(
+            ReadingProgress(
+                series_id=str(r["series_id"]),
+                series_title=str(r["series_title"]),
+                chapter_id=str(r["chapter_id"]),
+                chapter_label=str(r["chapter_label"]),
+                page_index=int(r["page_index"]),
+                total_pages=int(r["total_pages"]),
+                cover_url=str(r["cover_url"]),
+                updated_at=str(r["updated_at"]),
+            )
+            for r in rows
+        )
+
+    def count_cached_pages(self, page_hashes: tuple[str, ...]) -> int:
+        if not page_hashes:
+            return 0
+        placeholders = ",".join("?" for _ in page_hashes)
+        with self._lock:
+            sql = (
+                "SELECT COUNT(*) AS cnt FROM page_translations "
+                f"WHERE page_hash IN ({placeholders})"
+            )
+            row = self._conn.execute(sql, page_hashes).fetchone()
+        return int(row["cnt"]) if row is not None else 0
 
     def close(self) -> None:
         with self._lock:

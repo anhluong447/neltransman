@@ -20,6 +20,7 @@ from nelmantrans.domain.ports import (
     TextDetectorPort,
     TranslationCachePort,
 )
+from nelmantrans.domain.reading_order import sort_boxes_manga_order
 
 
 class TranslatePageUseCase:
@@ -85,6 +86,8 @@ class TranslatePageUseCase:
                 )
 
         det = self._get_or_detect(page_hash, page.image_bytes)
+        if page.reading_direction == "ltr" and det.boxes:
+            det = replace(det, boxes=sort_boxes_manga_order(det.boxes, rtl=False))
         if not det.boxes:
             empty_tr = PageTranslationResult(
                 page_hash=page_hash,
@@ -110,6 +113,8 @@ class TranslatePageUseCase:
             chapter_id=page.chapter_id,
             chapter_label=page.chapter_label,
             page_index=page.page_index,
+            source_language=page.source_language,
+            reading_direction=page.reading_direction,
             glossary=glossary,
             chapter_summary=chapter_summary,
             recent_lines=page.recent_lines,
