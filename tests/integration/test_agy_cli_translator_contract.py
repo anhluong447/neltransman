@@ -208,6 +208,8 @@ def test_auto_restart_after_crash_and_model_routing(tmp_path: Path, monkeypatch)
 
 
 def test_text_fence_fallback_and_timeout_recovery(tmp_path: Path, monkeypatch) -> None:
+    from nelmantrans.infrastructure.diagnostics import start_diagnostics
+
     monkeypatch.setenv("FAKE_AGY_MODE", "text_fence_fallback")
     fake_cli, img, boxes, ctx = _make_sample_inputs(tmp_path)
 
@@ -217,7 +219,10 @@ def test_text_fence_fallback_and_timeout_recovery(tmp_path: Path, monkeypatch) -
         command=(sys.executable, str(fake_cli)),
     )
 
-    with AgyCliTranslator(cfg) as translator:
+    with (
+        start_diagnostics(tmp_path / "logs", "DEBUG") as runtime,
+        AgyCliTranslator(cfg) as translator,
+    ):
         res = translator.translate_page(str(img), boxes, ctx, "h_fence")
         assert res.boxes[0].box_type == TextBoxType.SFX
         assert res.boxes[0].vi == "RẦM!"
@@ -228,3 +233,14 @@ def test_text_fence_fallback_and_timeout_recovery(tmp_path: Path, monkeypatch) -
         res_timeout = translator.translate_page(str(img), boxes, ctx, "h_timeout")
         assert res_timeout.boxes == ()
         assert res_timeout.warnings
+        assert runtime.flush()
+        rows = runtime.read_since(0).records
+        assert {
+            row.context["outcome"] for row in rows
+            if row.event == "agy.turn.failed" and row.context["reason"] == "timeout"
+        } == {"retry", "fallback"}
+        assert any(
+            row.context.get("selection") == "text"
+            for row in rows if row.event == "agy.turn.finished"
+        )
+        assert "RẦM" not in (runtime.session_dir / "nelmantrans.jsonl").read_text(encoding="utf-8")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sys
 import threading
@@ -15,6 +16,9 @@ import onnxruntime as ort
 from nelmantrans.domain.models import BoundingBox, DetectedBox, TextBoxType
 from nelmantrans.domain.ports import DetectionOutput
 from nelmantrans.domain.slicing import ImageSlice, merge_slice_boxes, plan_slices
+from nelmantrans.infrastructure.diagnostics.records import log_event
+
+_LOG = logging.getLogger(__name__)
 
 
 def _resolve_model_path() -> Path:
@@ -111,6 +115,8 @@ class ComicTextDetectorOnnx:
             if not selected:
                 selected = ["CPUExecutionProvider"]
             self._session = ort.InferenceSession(str(model_path), providers=selected)
+            for provider in self._session.get_providers():
+                log_event(_LOG, "detector.provider.active", level=logging.INFO, provider=provider)
             self._input_name = self._session.get_inputs()[0].name
         return self._session
 
@@ -229,6 +235,10 @@ class ComicTextDetectorOnnx:
 
         ok, mask_buf = cv2.imencode(".png", seg_resized)
         mask_png_bytes = mask_buf.tobytes() if ok else None
+        log_event(
+            _LOG, "detector.completed", width=im_w, height=im_h,
+            slice_count=max(1, len(slices)), box_count=len(raw_boxes),
+        )
 
         return DetectionOutput(
             boxes=raw_boxes,

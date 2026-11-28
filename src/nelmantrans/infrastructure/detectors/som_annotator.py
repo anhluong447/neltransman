@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 from io import BytesIO
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from nelmantrans.domain.models import BoundingBox, DetectedBox
+from nelmantrans.infrastructure.diagnostics.records import log_event
+
+_LOG = logging.getLogger(__name__)
 
 
 def _load_badge_font(size: int = 18) -> ImageFont.ImageFont:
@@ -128,4 +132,7 @@ class FileSomAnnotator:
         safe_prefix = page_hash[:16] if page_hash else "page"
         out_path = self._work_dir / f"som_{safe_prefix}.jpg"
         out_path.write_bytes(annotated_bytes)
+        log_event(
+            _LOG, "pipeline.som.written", box_count=len(boxes), bytes_count=len(annotated_bytes)
+        )
         return str(out_path)

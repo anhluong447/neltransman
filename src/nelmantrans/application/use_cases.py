@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
+from time import perf_counter
 
+from nelmantrans.application.diagnostic_context import log_event
 from nelmantrans.application.dtos import PageInput, TranslatedPageArtifact
 from nelmantrans.domain.models import (
     GlossaryEntry,
@@ -23,6 +28,26 @@ from nelmantrans.domain.ports import (
 from nelmantrans.domain.reading_order import resolve_reading_order
 
 PIPELINE_VERSION = 2
+_LOG = logging.getLogger(__name__)
+
+
+@contextmanager
+def _stage(name: str) -> Iterator[None]:
+    started = perf_counter()
+    log_event(_LOG, "pipeline.stage.started", stage=name)
+    try:
+        yield
+    except Exception:
+        log_event(
+            _LOG, "pipeline.stage.failed", stage=name, level=logging.ERROR, exc_info=True,
+            duration_ms=round((perf_counter() - started) * 1000, 2),
+        )
+        raise
+    else:
+        log_event(
+            _LOG, "pipeline.stage.success", stage=name,
+            duration_ms=round((perf_counter() - started) * 1000, 2),
+        )
 
 
 class TranslatePageUseCase:
@@ -51,10 +76,14 @@ class TranslatePageUseCase:
         if self._detection_cache is not None:
             cached_det = self._detection_cache.get_detection(page_hash)
             if cached_det is not None:
+                log_event(_LOG, "cache.detection", cache_status="hit")
                 return cached_det
-        det = self._detector.detect(image_bytes)
+        log_event(_LOG, "cache.detection", cache_status="miss")
+        with _stage("detector"):
+            det = self._detector.detect(image_bytes)
         if self._detection_cache is not None:
-            self._detection_cache.save_detection(page_hash, det)
+            with _stage("save_detection"):
+                self._detection_cache.save_detection(page_hash, det)
         return det
 
     def execute(
@@ -66,9 +95,14 @@ class TranslatePageUseCase:
     ) -> TranslatedPageArtifact:
         page_hash = page.resolved_hash()
         desired_tier = "hq" if high_quality else "live"
+        log_event(
+            _LOG, "pipeline.page.started", source_language=page.source_language,
+            reading_direction=page.reading_direction, model_tier=desired_tier,
+        )
 
         if not force_retranslate:
-            cached_tr = self._translation_cache.get_translation(page_hash)
+            with _stage("lookup_translation"):
+                cached_tr = self._translation_cache.get_translation(page_hash)
             cache_valid = (
                 cached_tr is not None
                 and cached_tr.status == "complete"
@@ -78,6 +112,7 @@ class TranslatePageUseCase:
                 and (not high_quality or cached_tr.model_tier == "hq")
             )
             if cache_valid and cached_tr is not None:
+                log_event(_LOG, "cache.translation", cache_status="hit", from_cache=True)
                 raw_det = self._get_or_detect(page_hash, page.image_bytes)
                 det = replace(
                     raw_det,
@@ -86,12 +121,10 @@ class TranslatePageUseCase:
                 if not det.boxes or not cached_tr.boxes:
                     rendered = page.image_bytes
                 else:
-                    rendered = self._renderer.render_page(
-                        page.image_bytes,
-                        det.boxes,
-                        cached_tr.boxes,
-                        det.mask_png_bytes,
-                    )
+                    with _stage("render"):
+                        rendered = self._renderer.render_page(
+                            page.image_bytes, det.boxes, cached_tr.boxes, det.mask_png_bytes,
+                        )
                 return TranslatedPageArtifact(
                     page_hash=page_hash,
                     rendered_image_bytes=rendered,
@@ -99,6 +132,13 @@ class TranslatePageUseCase:
                     translation=cached_tr,
                     from_cache=True,
                 )
+            log_event(
+                _LOG, "cache.translation",
+                cache_status=cached_tr.status if cached_tr and cached_tr.status != "complete" else
+                ("incompatible" if cached_tr else "miss"),
+            )
+        else:
+            log_event(_LOG, "cache.translation", cache_status="bypassed", force=True)
 
         raw_det = self._get_or_detect(page_hash, page.image_bytes)
         det = replace(
@@ -106,6 +146,7 @@ class TranslatePageUseCase:
             boxes=resolve_reading_order(raw_det.boxes, page.reading_direction),
         )
         if not det.boxes:
+            log_event(_LOG, "pipeline.page.no_text", level=logging.INFO, box_count=0)
             empty_tr = PageTranslationResult(
                 page_hash=page_hash,
                 boxes=(),
@@ -118,7 +159,8 @@ class TranslatePageUseCase:
                 reading_direction=page.reading_direction,
                 status="complete",
             )
-            self._translation_cache.save_translation(empty_tr)
+            with _stage("save_translation"):
+                self._translation_cache.save_translation(empty_tr)
             return TranslatedPageArtifact(
                 page_hash=page_hash,
                 rendered_image_bytes=page.image_bytes,
@@ -127,8 +169,9 @@ class TranslatePageUseCase:
                 from_cache=False,
             )
 
-        glossary = self._glossary_repo.get_glossary(page.series_id)
-        chapter_summary = self._glossary_repo.get_chapter_summary(page.chapter_id)
+        with _stage("load_context"):
+            glossary = self._glossary_repo.get_glossary(page.series_id)
+            chapter_summary = self._glossary_repo.get_chapter_summary(page.chapter_id)
         context = TranslationContext(
             series_id=page.series_id,
             series_title=page.series_title,
@@ -142,23 +185,25 @@ class TranslatePageUseCase:
             recent_lines=page.recent_lines,
         )
 
-        som_path = self._som_annotator.annotate_to_file(page.image_bytes, det.boxes, page_hash)
+        with _stage("som"):
+            som_path = self._som_annotator.annotate_to_file(page.image_bytes, det.boxes, page_hash)
         try:
-            raw_translation = self._translator.translate_page(
-                som_path,
-                det.boxes,
-                context,
-                page_hash,
-                high_quality=high_quality,
-            )
+            with _stage("translate"):
+                raw_translation = self._translator.translate_page(
+                    som_path, det.boxes, context, page_hash, high_quality=high_quality,
+                )
         finally:
             try:
                 Path(som_path).unlink(missing_ok=True)
             except OSError:
-                pass
+                log_event(_LOG, "pipeline.som_cleanup_failed", level=logging.WARNING, exc_info=True)
 
         # Total failure fallback: do NOT poison cache, return original image with warnings.
         if not raw_translation.boxes and raw_translation.warnings:
+            log_event(
+                _LOG, "pipeline.original_fallback", level=logging.WARNING,
+                reason="no_valid_translation", box_count=len(det.boxes), cacheable=False,
+            )
             return TranslatedPageArtifact(
                 page_hash=page_hash,
                 rendered_image_bytes=page.image_bytes,
@@ -185,18 +230,23 @@ class TranslatePageUseCase:
             status="partial" if is_partial else "complete",
         )
 
-        self._translation_cache.save_translation(translation)
+        log_event(
+            _LOG, "pipeline.translation.validated", partial=is_partial,
+            box_count=len(translation.boxes),
+            missing_count=max(0, len(det.boxes) - len(translation.boxes)),
+        )
+        with _stage("save_translation"):
+            self._translation_cache.save_translation(translation)
         if translation.glossary_updates:
-            self._glossary_repo.merge_glossary(page.series_id, translation.glossary_updates)
+            with _stage("merge_glossary"):
+                self._glossary_repo.merge_glossary(page.series_id, translation.glossary_updates)
         if translation.summary:
             self._glossary_repo.save_chapter_summary(page.chapter_id, translation.summary)
 
-        rendered = self._renderer.render_page(
-            page.image_bytes,
-            det.boxes,
-            translation.boxes,
-            det.mask_png_bytes,
-        )
+        with _stage("render"):
+            rendered = self._renderer.render_page(
+                page.image_bytes, det.boxes, translation.boxes, det.mask_png_bytes,
+            )
         return TranslatedPageArtifact(
             page_hash=page_hash,
             rendered_image_bytes=rendered,
@@ -254,7 +304,8 @@ class EditBoxTranslationUseCase:
             for b in existing.boxes
         )
         updated_tr = replace(existing, boxes=updated_boxes)
-        self._translation_cache.save_translation(updated_tr)
+        with _stage("edit_translation"):
+            self._translation_cache.save_translation(updated_tr)
 
         raw_det = self._detection_cache.get_detection(page_hash) if self._detection_cache else None
         if raw_det is None:

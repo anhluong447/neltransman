@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import lru_cache
@@ -13,6 +14,9 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from nelmantrans.domain.models import BoundingBox, DetectedBox, TextBoxType, TranslatedBox
+from nelmantrans.infrastructure.diagnostics.records import log_event
+
+_LOG = logging.getLogger(__name__)
 
 _DEFAULT_FONT_CANDIDATES = (
     "segoeuib.ttf",
@@ -384,6 +388,12 @@ class OpenCvPillowRenderer:
 
         out = BytesIO()
         pil_canvas.save(out, format=self._config.output_format)
+        log_event(
+            _LOG, "renderer.page.completed", width=pil_canvas.width, height=pil_canvas.height,
+            rendered_count=len(render_specs),
+            inpaint_count=sum(not is_bubble for _, _, is_bubble, _ in render_specs),
+            bytes_count=out.tell(),
+        )
         return out.getvalue()
 
     def _inpaint_region(
