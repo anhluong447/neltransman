@@ -273,6 +273,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     reading_direction=direction,
                     glossary=glossary,
                     prefer_high_quality=effect.prefer_high_quality,
+                    page_errors=effect.page_errors,
                 )
             )
             try:

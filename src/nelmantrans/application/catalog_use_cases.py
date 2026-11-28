@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import threading
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from nelmantrans.domain.catalog_models import (
     CatalogQuery,
@@ -26,10 +27,11 @@ class MangaDetailResult:
 
 @dataclass(frozen=True)
 class LoadedRemoteChapter:
-    """Downloaded raw page images and metadata ready for the MVI reader."""
+    """Downloaded raw page images, metadata, and per-page failures ready for the MVI reader."""
 
     chapter: ChapterInfo
     page_images: tuple[bytes, ...]
+    page_errors: dict[int, str] = field(default_factory=dict)
 
 
 class SearchMangaUseCase:
@@ -84,13 +86,52 @@ class LoadRemoteChapterUseCase:
         if not urls:
             raise ValueError(f"No readable pages returned for chapter {chapter.display_label}")
 
+        fallback_lock = threading.Lock()
+        fallback_urls: tuple[str, ...] | None = None
+
+        def _get_fallback_url(idx: int) -> str | None:
+            nonlocal fallback_urls
+            with fallback_lock:
+                if fallback_urls is None:
+                    try:
+                        fallback_urls = self._catalog.get_chapter_page_urls(chapter.chapter_id)
+                    except Exception:
+                        fallback_urls = ()
+            if fallback_urls and idx < len(fallback_urls):
+                return fallback_urls[idx]
+            return None
+
+        def _fetch_one(args: tuple[int, str]) -> tuple[bytes, str | None]:
+            idx, url = args
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                try:
+                    return self._catalog.fetch_image(url), None
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        continue
+            fb = _get_fallback_url(idx)
+            if fb and fb != url:
+                try:
+                    return self._catalog.fetch_image(fb), None
+                except Exception as exc:
+                    last_exc = exc
+            return b"", str(last_exc or "Unknown page download error")
+
+        indexed = list(enumerate(urls))
         if self._max_workers == 1 or len(urls) == 1:
-            images = tuple(self._catalog.fetch_image(u) for u in urls)
+            outcomes = [_fetch_one(item) for item in indexed]
         else:
             with ThreadPoolExecutor(max_workers=min(self._max_workers, len(urls))) as pool:
-                images = tuple(pool.map(self._catalog.fetch_image, urls))
+                outcomes = list(pool.map(_fetch_one, indexed))
 
-        return LoadedRemoteChapter(chapter=chapter, page_images=images)
+        images = tuple(img for img, _ in outcomes)
+        errors = {idx: err for idx, (_, err) in enumerate(outcomes) if err is not None}
+        if errors and not any(images):
+            raise RuntimeError(f"Failed downloading chapter pages: {next(iter(errors.values()))}")
+
+        return LoadedRemoteChapter(chapter=chapter, page_images=images, page_errors=errors)
 
 
 class ManageLibraryUseCase:

@@ -22,6 +22,7 @@ class LoadChapterIntent:
     glossary: tuple[GlossaryEntry, ...] = ()
     chapter_summary: str = ""
     prefer_high_quality: bool | None = None
+    page_errors: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True)

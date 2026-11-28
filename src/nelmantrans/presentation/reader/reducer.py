@@ -159,9 +159,18 @@ def reduce_reader(
 ) -> tuple[ReaderState, tuple[ReaderEffect, ...]]:
     """Pure state transition function for the manga reader MVI loop."""
     if isinstance(intent, LoadChapterIntent):
-        pages = tuple(
-            PageViewModel.from_raw(idx, raw) for idx, raw in enumerate(intent.page_images)
-        )
+        err_map = dict(intent.page_errors)
+        raw_pages: list[PageViewModel] = []
+        for idx, raw in enumerate(intent.page_images):
+            vm = PageViewModel.from_raw(idx, raw)
+            if idx in err_map or not raw:
+                vm = replace(
+                    vm,
+                    status=PageStatus.ERROR,
+                    error_message=err_map.get(idx, "Page download failed"),
+                )
+            raw_pages.append(vm)
+        pages = tuple(raw_pages)
         idx = _clamp_index(intent.initial_index, len(pages))
         prefer_hq = (
             state.prefer_high_quality

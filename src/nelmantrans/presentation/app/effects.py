@@ -57,6 +57,7 @@ class DispatchLoadChapterToReaderEffect:
     reading_direction: str = "rtl"
     prefer_high_quality: bool = False
     fallback_source_language: str = "auto"
+    page_errors: tuple[tuple[int, str], ...] = ()
 
 
 @dataclass(frozen=True)

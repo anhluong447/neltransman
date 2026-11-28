@@ -121,3 +121,34 @@ def test_catalog_use_cases_search_detail_load_and_external_guard() -> None:
     assert manage.toggle_bookmark(catalog.series) is False
     manage.save_progress(ReadingProgress("m1", "Test", "c1", "Ch. 1", 1, 2))
     assert manage.get_progress("m1") is not None
+
+
+def test_load_remote_chapter_retries_at_home_fallback_and_isolates_page_error() -> None:
+    class _FallbackCatalog(_FakeCatalog):
+        def __init__(self) -> None:
+            super().__init__()
+            self.at_home_calls = 0
+
+        def get_chapter_page_urls(self, chapter_id: str) -> tuple[str, ...]:
+            self.at_home_calls += 1
+            host = "node1.bad" if self.at_home_calls == 1 else "node2.good"
+            return (
+                f"https://{host}/1.jpg",
+                f"https://{host}/2.jpg",
+                f"https://{host}/3.jpg",
+            )
+
+        def fetch_image(self, url: str) -> bytes:
+            if "node1.bad/2.jpg" in url or url.endswith("/3.jpg"):
+                raise RuntimeError("500 node error")
+            return f"ok:{url}".encode()
+
+    cat = _FallbackCatalog()
+    loaded = LoadRemoteChapterUseCase(cat, max_workers=3).execute(
+        ChapterInfo("c1", "m1", "1", language="ja", pages_count=3)
+    )
+    assert cat.at_home_calls >= 2
+    assert loaded.page_images[0].startswith(b"ok:")
+    assert loaded.page_images[1] == b"ok:https://node2.good/2.jpg"
+    assert loaded.page_images[2] == b""
+    assert 2 in loaded.page_errors

@@ -62,7 +62,7 @@ class AppContainer:
 
         self.repository = SqliteMangaRepository(self.config.db_path)
         self.catalog = MangaDexApiClient(
-            MangaDexClientConfig(cache_dir=self.config.cover_cache_dir)
+            MangaDexClientConfig(cover_cache_dir=self.config.cover_cache_dir)
         )
         self.detector = ComicTextDetectorOnnx(
             ComicTextDetectorConfig(model_path=self.config.detector_model_path)

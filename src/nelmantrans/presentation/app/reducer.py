@@ -277,6 +277,7 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
                     reading_direction=direction,
                     prefer_high_quality=state.settings.prefer_high_quality,
                     fallback_source_language=fallback_lang,
+                    page_errors=intent.page_errors,
                 ),
             ),
         )
