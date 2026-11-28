@@ -206,3 +206,161 @@ def test_zen_reader_hud_autohide_peek_and_bubble_click_edit(qtbot, tmp_path: Pat
         zen.close()
         store.shutdown(wait=True)
         scheduler.shutdown(wait=True)
+
+
+def test_zen_reader_double_ltr_long_strip_sync_glossary_flyout_target_and_focus_out(
+    qtbot, tmp_path: Path
+) -> None:
+    from nelmantrans.domain.models import GlossaryCategory
+    from nelmantrans.presentation.reader.intents import (
+        GlossaryLoadedIntent,
+        NavigateToPageIntent,
+        SwitchModeIntent,
+    )
+    from nelmantrans.presentation.reader.state import ReaderMode
+
+    retranslated_pages: list[int] = []
+
+    class _TrackingTr(_ZenTr):
+        def translate_page(self, path, boxes, ctx: TranslationContext, page_hash: str, **kw):
+            retranslated_pages.append(ctx.page_index)
+            return super().translate_page(path, boxes, ctx, page_hash, **kw)
+
+    repo = _ZenRepo()
+    det = _ZenDet()
+    rnd = _ZenRnd()
+    scheduler = PrefetchScheduler(
+        TranslatePageUseCase(
+            detector=det,
+            som_annotator=_ZenSom(tmp_path),
+            translator=_TrackingTr(),
+            renderer=rnd,
+            translation_cache=repo,
+            glossary_repo=repo,
+            detection_cache=repo,
+        )
+    )
+    invoker = QtUiInvoker()
+    store = ReaderStore(
+        scheduler=scheduler,
+        edit_box_use_case=EditBoxTranslationUseCase(
+            detector=det, renderer=rnd, translation_cache=repo, detection_cache=repo
+        ),
+        glossary_use_case=UpdateGlossaryUseCase(repo),
+        ui_invoker=invoker.invoke,
+    )
+    zen = ZenReaderInterface(
+        store,
+        on_back=lambda: None,
+        on_next_chapter=lambda: None,
+        on_prev_chapter=lambda: None,
+        hud_idle_ms=5000,
+    )
+    zen.resize(800, 600)
+    qtbot.addWidget(zen)
+    zen.show()
+
+    try:
+        pages = tuple(_make_png((200 + i * 10, 220, 230)) for i in range(4))
+        store.dispatch(
+            LoadChapterIntent(
+                series_id="s1",
+                series_title="Manhua LTR",
+                chapter_id="c1",
+                chapter_label="Ch. 1",
+                page_images=pages,
+                reading_direction="ltr",
+            )
+        )
+        qtbot.waitUntil(
+            lambda: store.state.pages[0].status == PageStatus.READY
+            and store.state.pages[1].status == PageStatus.READY,
+            timeout=4000,
+        )
+
+        # 1) Double Spread with LTR puts [page 0, page 1] (NOT [1, 0])
+        store.dispatch(SwitchModeIntent(ReaderMode.DOUBLE))
+        assert [c._page_vm.page_index for c in zen._canvases if c._page_vm is not None] == [0, 1]
+
+        # 2) Flyout opened on 2nd canvas (page 1) retranslates page 1 (not page 0)
+        retranslated_pages.clear()
+        c1 = zen._canvases[1]
+        qtbot.mouseClick(
+            c1, Qt.MouseButton.LeftButton, pos=QPoint(c1.width() // 2, c1.height() // 2)
+        )
+        assert zen._active_flyout is not None
+        assert zen._active_retranslate_btn is not None
+        zen._active_retranslate_btn.click()
+        qtbot.waitUntil(lambda: 1 in retranslated_pages, timeout=3000)
+
+        # If chapter changes while flyout is open, clicking Save must NOT mutate new chapter
+        c1 = zen._canvases[1]
+        qtbot.mouseClick(
+            c1, Qt.MouseButton.LeftButton, pos=QPoint(c1.width() // 2, c1.height() // 2)
+        )
+        assert zen._active_flyout is not None
+        store.dispatch(
+            LoadChapterIntent(
+                series_id="s1",
+                series_title="Manhua LTR",
+                chapter_id="c2",
+                chapter_label="Ch. 2",
+                page_images=(_make_png((180, 180, 180)), _make_png((190, 190, 190))),
+                reading_direction="ltr",
+            )
+        )
+        qtbot.waitUntil(lambda: store.state.pages[0].status == PageStatus.READY, timeout=3000)
+        if zen._active_edit_input is not None and zen._active_save_btn is not None:
+            zen._active_edit_input.setText("STALE WRITE")
+            zen._active_save_btn.click()
+            qtbot.wait(50)
+        assert store.state.pages[0].boxes[0].vi != "STALE WRITE"
+
+        # 3) Glossary table refreshes when same count has changed values
+        store.dispatch(
+            GlossaryLoadedIntent(
+                (GlossaryEntry(src="K1", vi="Nghĩa 1", category=GlossaryCategory.TERM),)
+            )
+        )
+        assert zen.glossary_table.item(0, 1).text() == "Nghĩa 1"
+        store.dispatch(
+            GlossaryLoadedIntent(
+                (GlossaryEntry(src="K1", vi="Nghĩa Sửa", category=GlossaryCategory.TERM),)
+            )
+        )
+        assert zen.glossary_table.item(0, 1).text() == "Nghĩa Sửa"
+
+        # 4) Long Strip two-way scroll sync
+        store.dispatch(
+            LoadChapterIntent(
+                series_id="s1",
+                series_title="Webtoon",
+                chapter_id="c3",
+                chapter_label="Ch. 3",
+                page_images=pages,
+                reading_direction="ltr",
+            )
+        )
+        store.dispatch(SwitchModeIntent(ReaderMode.LONG_STRIP))
+        zen._canvases[0].setMinimumHeight(760)
+        qtbot.wait(50)
+        sb = zen.scroll_area.verticalScrollBar()
+        assert sb.maximum() > 0
+        sb.setValue(sb.maximum())
+        qtbot.waitUntil(lambda: store.state.current_index >= 2, timeout=2000)
+
+        store.dispatch(NavigateToPageIntent(0))
+        qtbot.waitUntil(lambda: sb.value() < 200, timeout=2000)
+
+        # 5) Space peek resets on focusOutEvent
+        qtbot.keyPress(zen, Qt.Key.Key_Space)
+        assert store.state.peek_original is True
+        from PySide6.QtCore import QEvent
+        from PySide6.QtGui import QFocusEvent
+
+        zen.focusOutEvent(QFocusEvent(QEvent.Type.FocusOut))
+        assert store.state.peek_original is False
+    finally:
+        zen.close()
+        store.shutdown(wait=True)
+        scheduler.shutdown(wait=True)

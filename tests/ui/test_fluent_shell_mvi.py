@@ -267,3 +267,163 @@ def test_fluent_main_window_explore_detail_bookmark_and_reader_nav(qtbot, tmp_pa
         win.close()
         app_store.shutdown()
         scheduler.shutdown(wait=True)
+
+
+def test_settings_persistence_wiring_debounce_and_resume_after_back(qtbot, tmp_path: Path) -> None:
+    import time
+
+    from nelmantrans.composition.container import AppConfig, AppContainer
+    from nelmantrans.presentation.reader.intents import NextPageIntent, SetPeekOriginalIntent
+    from nelmantrans.presentation.reader.state import PageStatus, ReaderMode
+
+    # 1) Persist settings across AppContainer restarts & check prefer_high_quality / lang wiring
+    db_path = tmp_path / "persist.db"
+    cfg = AppConfig(
+        db_path=db_path,
+        work_dir=tmp_path / "work",
+        cover_cache_dir=tmp_path / "covers",
+        detector_model_path=tmp_path / "missing.onnx",
+    )
+    c1 = AppContainer(cfg)
+    try:
+        from nelmantrans.presentation.app import UpdateSettingsIntent
+        from nelmantrans.presentation.app.state import AppSettings
+
+        c1.app_store.dispatch(
+            UpdateSettingsIntent(
+                AppSettings(
+                    default_source_language="ko",
+                    prefer_high_quality=True,
+                    default_reader_mode="double",
+                )
+            )
+        )
+        time.sleep(0.1)
+    finally:
+        c1.close()
+
+    c2 = AppContainer(cfg)
+    try:
+        assert c2.app_store.state.settings.default_source_language == "ko"
+        assert c2.app_store.state.settings.prefer_high_quality is True
+        assert c2.app_store.state.settings.default_reader_mode == "double"
+        assert c2.reader_store.state.prefer_high_quality is True
+    finally:
+        c2.close()
+
+    # 2) Space peek -> ZERO progress saves; page turn -> debounced save; Back -> Detail CTA updates
+    save_calls: list[ReadingProgress] = []
+
+    class _SpyRepo(_FakeRepo):
+        def save_reading_progress(self, progress: ReadingProgress) -> None:
+            save_calls.append(progress)
+            super().save_reading_progress(progress)
+
+    hq_flags: list[bool] = []
+
+    class _SpyTr(_Tr):
+        def translate_page(self, path, boxes, ctx: TranslationContext, page_hash: str, **kw):
+            hq_flags.append(bool(kw.get("high_quality", False)))
+            return super().translate_page(path, boxes, ctx, page_hash, **kw)
+
+    catalog = _FakeCatalog()
+    repo = _SpyRepo()
+    invoker = QtUiInvoker()
+    det = _Det()
+    rnd = _Rnd()
+    scheduler = PrefetchScheduler(
+        TranslatePageUseCase(
+            detector=det,
+            som_annotator=_Som(tmp_path),
+            translator=_SpyTr(),
+            renderer=rnd,
+            translation_cache=repo,
+            glossary_repo=repo,
+        )
+    )
+    reader_store = ReaderStore(
+        scheduler=scheduler,
+        edit_box_use_case=EditBoxTranslationUseCase(
+            detector=det, renderer=rnd, translation_cache=repo
+        ),
+        glossary_use_case=UpdateGlossaryUseCase(repo),
+        ui_invoker=invoker.invoke,
+    )
+    app_store = AppStore(
+        search_use_case=SearchMangaUseCase(catalog),
+        detail_use_case=GetMangaDetailUseCase(catalog, repo),
+        load_chapter_use_case=LoadRemoteChapterUseCase(catalog, max_workers=1),
+        library_use_case=ManageLibraryUseCase(repo),
+        glossary_use_case=UpdateGlossaryUseCase(repo),
+        reader_store=reader_store,
+        ui_invoker=invoker.invoke,
+    )
+    win = MainWindow(
+        app_store=app_store,
+        reader_store=reader_store,
+        cover_fetcher=catalog.fetch_image,
+        auto_load_initial=False,
+        progress_debounce_ms=80,
+    )
+    qtbot.addWidget(win)
+    win.show()
+
+    try:
+        from nelmantrans.presentation.app import OpenMangaDetailIntent, UpdateSettingsIntent
+        from nelmantrans.presentation.app.state import AppSettings
+
+        app_store.dispatch(
+            UpdateSettingsIntent(
+                AppSettings(
+                    default_source_language="ja",
+                    prefer_high_quality=True,
+                    default_reader_mode="double",
+                )
+            )
+        )
+        # SettingsInterface UI combos must reflect AppState
+        assert win.settings_interface.lang_combo.currentData() == "ja"
+        assert win.settings_interface.mode_combo.currentData() == "double"
+        assert win.settings_interface.pro_switch.isChecked() is True
+
+        app_store.dispatch(OpenMangaDetailIntent("s1"))
+        qtbot.waitUntil(
+            lambda: app_store.state.selected_detail is not None
+            and not app_store.state.detail_loading,
+            timeout=3000,
+        )
+        # default_source_language="ja" filtered detail chapters down to ja only
+        assert all(c.language == "ja" for c in app_store.state.selected_detail.chapters)
+
+        win.detail_interface._chapter_buttons[0].click()
+        qtbot.waitUntil(lambda: app_store.state.screen == AppScreen.READER, timeout=3000)
+        qtbot.waitUntil(
+            lambda: all(p.status == PageStatus.READY for p in reader_store.state.pages),
+            timeout=3000,
+        )
+        assert reader_store.state.mode == ReaderMode.DOUBLE
+        assert all(hq_flags)  # prefer_high_quality reached translator
+
+        # Wait initial load debounce flush then reset counter
+        qtbot.wait(150)
+        save_calls.clear()
+
+        # Space press + release must trigger ZERO progress saves
+        reader_store.dispatch(SetPeekOriginalIntent(True))
+        reader_store.dispatch(SetPeekOriginalIntent(False))
+        qtbot.wait(150)
+        assert save_calls == []
+
+        # Navigate to page 1 -> debounced save fires and updates Detail Resume CTA on Back
+        reader_store.dispatch(NextPageIntent())
+        qtbot.waitUntil(lambda: len(save_calls) == 1, timeout=1500)
+        assert save_calls[0].page_index == 1
+
+        win.reader_back_btn.click()
+        assert app_store.state.screen == AppScreen.DETAIL
+        assert "Trang 2" in win.detail_interface.read_cta_btn.text()
+    finally:
+        win.close()
+        app_store.shutdown()
+        reader_store.shutdown()
+        scheduler.shutdown(wait=True)

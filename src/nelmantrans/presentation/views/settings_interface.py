@@ -88,4 +88,18 @@ class SettingsInterface(ScrollArea):
         )
 
     def render_state(self, state: AppState) -> None:
+        lang_idx = self.lang_combo.findData(state.settings.default_source_language)
+        if lang_idx >= 0 and self.lang_combo.currentIndex() != lang_idx:
+            self.lang_combo.blockSignals(True)
+            self.lang_combo.setCurrentIndex(lang_idx)
+            self.lang_combo.blockSignals(False)
+
+        mode_idx = self.mode_combo.findData(state.settings.default_reader_mode)
+        if mode_idx >= 0 and self.mode_combo.currentIndex() != mode_idx:
+            self.mode_combo.blockSignals(True)
+            self.mode_combo.setCurrentIndex(mode_idx)
+            self.mode_combo.blockSignals(False)
+
+        self.pro_switch.blockSignals(True)
         self.pro_switch.setChecked(state.settings.prefer_high_quality)
+        self.pro_switch.blockSignals(False)

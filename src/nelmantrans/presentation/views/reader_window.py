@@ -179,7 +179,7 @@ class ReaderWindow(QMainWindow):
         super().__init__(parent)
         self._store = store
         self._last_box_signature: tuple[object, ...] = ()
-        self._last_glossary_len = -1
+        self._last_glossary: tuple[GlossaryEntry, ...] = ()
 
         self.setWindowTitle("NelManTrans Reader")
         self.resize(1280, 860)
@@ -317,7 +317,9 @@ class ReaderWindow(QMainWindow):
         self.gloss_vi_input.clear()
         self._store.dispatch(
             UpsertGlossaryIntent(
-                GlossaryEntry(src=src, vi=vi, category=GlossaryCategory.TERM)
+                GlossaryEntry(
+                    src=src, vi=vi, category=GlossaryCategory.TERM, origin="user"
+                )
             )
         )
 
@@ -382,8 +384,12 @@ class ReaderWindow(QMainWindow):
             for canvas, page in zip(self._canvases, visible, strict=True):
                 canvas.set_page(page, peek_original=state.peek_original)
         elif state.mode == ReaderMode.DOUBLE:
-            # Manga right-to-left spread order: page N+1 on the left, page N on the right
-            ordered = tuple(reversed(visible))
+            # Manga RTL puts [N+1, N]; LTR puts [N, N+1]
+            ordered = (
+                tuple(reversed(visible))
+                if state.reading_direction.strip().lower() == "rtl"
+                else visible
+            )
             self._ensure_canvas_count(len(ordered), vertical=False)
             for canvas, page in zip(self._canvases, ordered, strict=True):
                 canvas.set_page(page, peek_original=state.peek_original)
@@ -432,11 +438,11 @@ class ReaderWindow(QMainWindow):
             self.boxes_layout.addWidget(row_w)
 
     def _render_glossary(self, state: ReaderState) -> None:
-        if len(state.glossary) == self._last_glossary_len and self.glossary_table.rowCount() == len(
+        if state.glossary == self._last_glossary and self.glossary_table.rowCount() == len(
             state.glossary
         ):
             return
-        self._last_glossary_len = len(state.glossary)
+        self._last_glossary = state.glossary
         self.glossary_table.setRowCount(len(state.glossary))
         for row, entry in enumerate(state.glossary):
             self.glossary_table.setItem(row, 0, QTableWidgetItem(entry.src))

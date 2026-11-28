@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import QPoint, Qt, QTimer, Signal
-from PySide6.QtGui import QKeyEvent, QMouseEvent
+from PySide6.QtGui import QFocusEvent, QKeyEvent, QMouseEvent
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -40,6 +40,7 @@ from nelmantrans.presentation.reader.intents import (
     NextPageIntent,
     PrevPageIntent,
     RetranslateCurrentPageIntent,
+    RetranslatePageIntent,
     SetPeekOriginalIntent,
     SwitchModeIntent,
     UpsertGlossaryIntent,
@@ -161,10 +162,15 @@ class ZenReaderInterface(QWidget):
         self._on_prev_chapter = on_prev_chapter
         self._hud_idle_ms = hud_idle_ms
         self._drawer_open = False
-        self._last_glossary_len = -1
+        self._last_glossary: tuple[GlossaryEntry, ...] = ()
         self._active_flyout: Flyout | None = None
         self._active_edit_input: LineEdit | None = None
         self._active_save_btn: PrimaryPushButton | None = None
+        self._active_retranslate_btn: PushButton | None = None
+        self._syncing_scroll = False
+        self._scrolling_from_user = False
+        self._last_rendered_index = -1
+        self._last_rendered_mode: ReaderMode | None = None
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -306,6 +312,7 @@ class ZenReaderInterface(QWidget):
         self.drawer_btn.clicked.connect(self._toggle_drawer)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         self.page_slider.valueChanged.connect(self._on_slider_changed)
+        self.scroll_area.verticalScrollBar().valueChanged.connect(self._on_long_strip_scrolled)
 
         self._unsub_state = self._store.subscribe(self.render_state, emit_current=True)
         self._unsub_effect = self._store.register_effect_handler(self._on_effect)
@@ -360,9 +367,39 @@ class ZenReaderInterface(QWidget):
         self.gloss_vi_input.clear()
         self._store.dispatch(
             UpsertGlossaryIntent(
-                GlossaryEntry(src=src, vi=vi, category=GlossaryCategory.TERM)
+                GlossaryEntry(
+                    src=src, vi=vi, category=GlossaryCategory.TERM, origin="user"
+                )
             )
         )
+
+    def _on_long_strip_scrolled(self, value: int) -> None:
+        if self._syncing_scroll or self._store.state.mode != ReaderMode.LONG_STRIP:
+            return
+        if not self._canvases:
+            return
+        mid_y = value + max(1, self.scroll_area.viewport().height()) // 2
+        best_idx = self._store.state.current_index
+        best_dist: float | None = None
+        for canvas in self._canvases:
+            vm = canvas._page_vm
+            if vm is None:
+                continue
+            top = canvas.y()
+            bot = top + canvas.height()
+            if top <= mid_y <= bot:
+                best_idx = vm.page_index
+                break
+            dist = abs(mid_y - (top + canvas.height() / 2.0))
+            if best_dist is None or dist < best_dist:
+                best_dist = dist
+                best_idx = vm.page_index
+        if best_idx != self._store.state.current_index:
+            self._scrolling_from_user = True
+            try:
+                self._store.dispatch(NavigateToPageIntent(best_idx))
+            finally:
+                self._scrolling_from_user = False
 
     def _on_effect(self, effect: ReaderEffect) -> None:
         if isinstance(effect, ShowToastEffect):
@@ -400,6 +437,7 @@ class ZenReaderInterface(QWidget):
                 canvas.setMinimumHeight(760)
                 self.viewport_layout.addWidget(canvas)
                 canvas.show()
+            self.viewport_container.adjustSize()
         else:
             self._page_row_widget.show()
             for canvas in self._canvases:
@@ -411,6 +449,7 @@ class ZenReaderInterface(QWidget):
         state = self._store.state
         if not (0 <= page_index < state.total_pages):
             return
+        opened_chapter_id = state.chapter_id
         page = state.pages[page_index]
         tr_box = next((b for b in page.boxes if b.id == box_id), None)
         src_txt = tr_box.src if tr_box else ""
@@ -421,13 +460,15 @@ class ZenReaderInterface(QWidget):
             self._active_flyout = None
 
         def _save(new_vi: str) -> None:
-            self._store.dispatch(EditBoxIntent(page_index, box_id, new_vi))
+            if self._store.state.chapter_id == opened_chapter_id:
+                self._store.dispatch(EditBoxIntent(page_index, box_id, new_vi))
             if self._active_flyout is not None:
                 self._active_flyout.close()
                 self._active_flyout = None
 
         def _retranslate() -> None:
-            self._store.dispatch(RetranslateCurrentPageIntent())
+            if self._store.state.chapter_id == opened_chapter_id:
+                self._store.dispatch(RetranslatePageIntent(page_index))
             if self._active_flyout is not None:
                 self._active_flyout.close()
                 self._active_flyout = None
@@ -441,8 +482,14 @@ class ZenReaderInterface(QWidget):
         )
         self._active_edit_input = view.edit_input
         self._active_save_btn = view.save_btn
+        self._active_retranslate_btn = view.retranslate_btn
 
-        target = self._canvases[0] if self._canvases else self
+        sender = self.sender()
+        target: QWidget = (
+            sender
+            if isinstance(sender, QWidget)
+            else (self._canvases[0] if self._canvases else self)
+        )
         flyout = Flyout.make(
             view=view,
             target=target,
@@ -457,6 +504,7 @@ class ZenReaderInterface(QWidget):
         self._active_flyout = None
         self._active_edit_input = None
         self._active_save_btn = None
+        self._active_retranslate_btn = None
         self._idle_timer.start(self._hud_idle_ms)
 
     def render_state(self, state: ReaderState) -> None:
@@ -485,8 +533,26 @@ class ZenReaderInterface(QWidget):
             self._ensure_canvas_count(len(visible), vertical=True)
             for canvas, page in zip(self._canvases, visible, strict=True):
                 canvas.set_page(page, peek_original=state.peek_original)
+            if (
+                not self._scrolling_from_user
+                and (
+                    state.current_index != self._last_rendered_index
+                    or self._last_rendered_mode != ReaderMode.LONG_STRIP
+                )
+                and 0 <= state.current_index < len(self._canvases)
+            ):
+                self._syncing_scroll = True
+                try:
+                    target_canvas = self._canvases[state.current_index]
+                    self.scroll_area.verticalScrollBar().setValue(max(0, target_canvas.y()))
+                finally:
+                    self._syncing_scroll = False
         elif state.mode == ReaderMode.DOUBLE:
-            ordered = tuple(reversed(visible))
+            ordered = (
+                tuple(reversed(visible))
+                if state.reading_direction.strip().lower() == "rtl"
+                else visible
+            )
             self._ensure_canvas_count(len(ordered), vertical=False)
             for canvas, page in zip(self._canvases, ordered, strict=True):
                 canvas.set_page(page, peek_original=state.peek_original)
@@ -495,8 +561,11 @@ class ZenReaderInterface(QWidget):
             for canvas, page in zip(self._canvases, visible, strict=True):
                 canvas.set_page(page, peek_original=state.peek_original)
 
-        if len(state.glossary) != self._last_glossary_len:
-            self._last_glossary_len = len(state.glossary)
+        self._last_rendered_index = state.current_index
+        self._last_rendered_mode = state.mode
+
+        if state.glossary != self._last_glossary:
+            self._last_glossary = state.glossary
             self.glossary_table.setRowCount(len(state.glossary))
             for row, entry in enumerate(state.glossary):
                 self.glossary_table.setItem(row, 0, QTableWidgetItem(entry.src))
@@ -551,6 +620,11 @@ class ZenReaderInterface(QWidget):
             self._store.dispatch(SetPeekOriginalIntent(False))
             return
         super().keyReleaseEvent(event)
+
+    def focusOutEvent(self, event: QFocusEvent) -> None:  # noqa: N802
+        if self._store.state.peek_original:
+            self._store.dispatch(SetPeekOriginalIntent(False))
+        super().focusOutEvent(event)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._idle_timer.stop()

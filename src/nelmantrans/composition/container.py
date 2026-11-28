@@ -29,7 +29,8 @@ from nelmantrans.infrastructure.detectors import (
 from nelmantrans.infrastructure.renderers import OpenCvPillowRenderer
 from nelmantrans.infrastructure.storage import SqliteMangaRepository
 from nelmantrans.infrastructure.translators import AgyCliTranslator, AgyTranslatorConfig
-from nelmantrans.presentation.app import AppStore
+from nelmantrans.presentation.app import AppSettings, AppState, AppStore
+from nelmantrans.presentation.reader.state import ReaderState
 from nelmantrans.presentation.reader.store import ReaderStore
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -107,12 +108,20 @@ class AppContainer:
         self.load_chapter_use_case = LoadRemoteChapterUseCase(self.catalog)
         self.library_use_case = ManageLibraryUseCase(self.repository)
 
+        saved_raw = self.repository.get_app_settings()
+        initial_settings = AppSettings(
+            default_source_language=saved_raw.get("default_source_language", "all"),
+            prefer_high_quality=saved_raw.get("prefer_high_quality", "0") == "1",
+            default_reader_mode=saved_raw.get("default_reader_mode", "single"),
+        )
+
         self.scheduler = PrefetchScheduler(self.translate_use_case)
         self.reader_store = ReaderStore(
             scheduler=self.scheduler,
             edit_box_use_case=self.edit_box_use_case,
             glossary_use_case=self.glossary_use_case,
             ui_invoker=ui_invoker,
+            initial_state=ReaderState(prefer_high_quality=initial_settings.prefer_high_quality),
         )
         self.app_store = AppStore(
             search_use_case=self.search_use_case,
@@ -122,6 +131,16 @@ class AppContainer:
             glossary_use_case=self.glossary_use_case,
             reader_store=self.reader_store,
             ui_invoker=ui_invoker,
+            initial_state=AppState(settings=initial_settings),
+            settings_saver=lambda s: self.repository.save_app_settings(
+                {
+                    "default_source_language": s.default_source_language,
+                    "prefer_high_quality": "1" if s.prefer_high_quality else "0",
+                    "default_reader_mode": s.default_reader_mode,
+                }
+            ),
+            direction_getter=self.repository.get_series_reading_direction,
+            direction_saver=self.repository.save_series_reading_direction,
         )
         self._closed = False
 

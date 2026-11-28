@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QWidget
 from qfluentwidgets import (
     FluentIcon,
@@ -51,6 +51,7 @@ class MainWindow(FluentWindow):
         reader_store: ReaderStore,
         cover_fetcher: Callable[[str], bytes],
         auto_load_initial: bool = True,
+        progress_debounce_ms: int = 500,
         parent=None,
     ) -> None:
         super().__init__(parent)
@@ -63,6 +64,12 @@ class MainWindow(FluentWindow):
         self._app_store = app_store
         self._reader_store = reader_store
         self._cover_loader = AsyncCoverLoader(cover_fetcher, self)
+        self._last_progress_key: tuple[str, str, int] | None = None
+        self._pending_progress: ReadingProgress | None = None
+        self._progress_timer = QTimer(self)
+        self._progress_timer.setSingleShot(True)
+        self._progress_timer.setInterval(max(10, progress_debounce_ms))
+        self._progress_timer.timeout.connect(self._flush_pending_progress)
 
         self.explore_interface = ExploreInterface(app_store, self._cover_loader, self)
         self.library_interface = LibraryInterface(app_store, self._cover_loader, self)
@@ -129,21 +136,30 @@ class MainWindow(FluentWindow):
     def _on_reader_state_changed(self, r_state) -> None:
         if not r_state.series_id or not r_state.chapter_id or not r_state.total_pages:
             return
+        key = (r_state.series_id, r_state.chapter_id, r_state.current_index)
+        if key == self._last_progress_key:
+            return
+        self._last_progress_key = key
         series = self._app_store.state.active_series
         cover_url = series.cover_url if series and series.series_id == r_state.series_id else ""
-        self._app_store.dispatch(
-            SaveReadingProgressIntent(
-                ReadingProgress(
-                    series_id=r_state.series_id,
-                    series_title=r_state.series_title,
-                    chapter_id=r_state.chapter_id,
-                    chapter_label=r_state.chapter_label,
-                    page_index=r_state.current_index,
-                    total_pages=r_state.total_pages,
-                    cover_url=cover_url,
-                )
-            )
+        self._pending_progress = ReadingProgress(
+            series_id=r_state.series_id,
+            series_title=r_state.series_title,
+            chapter_id=r_state.chapter_id,
+            chapter_label=r_state.chapter_label,
+            page_index=r_state.current_index,
+            total_pages=r_state.total_pages,
+            cover_url=cover_url,
         )
+        self._progress_timer.start()
+
+    def _flush_pending_progress(self) -> None:
+        if self._progress_timer.isActive():
+            self._progress_timer.stop()
+        pending = self._pending_progress
+        if pending is not None:
+            self._pending_progress = None
+            self._app_store.dispatch(SaveReadingProgressIntent(pending))
 
     def _on_app_effect(self, effect: AppEffect) -> None:
         if isinstance(effect, ShowInfoBannerEffect):
@@ -183,6 +199,7 @@ class MainWindow(FluentWindow):
         self._app_store.upsert_glossary(series_id, entry)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._flush_pending_progress()
         self._unsub_app()
         self._unsub_app_fx()
         self._unsub_reader_progress()
