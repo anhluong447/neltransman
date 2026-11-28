@@ -85,6 +85,10 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
 
 ### Tiêu chí hoàn thành
 - Toàn bộ test M0 + M1 pass; adapter chạy ổn định với mock NDJSON và smoke test 1 trang thật qua `agy`.
+- **M1 Post-Milestone Brainstorm & Audit (Đã kiểm chứng):**
+  - Đã fix bug khóa file `mkstemp` trên Windows khi stage ảnh ngoài `work_dir`.
+  - Live smoke test `AgyCliTranslator` trên `sample_page_01_som.jpg` chạy `8.101s` CLI (`10.449s` wall), `0` warnings, SFX trả sạch `"Rẹt"` không dính `*...*`.
+  - **Lưu ý cho M2/M4:** Ở `M4` Composition Root, cấu hình SoM temp directory trùng với `AgyTranslatorConfig.work_dir` để tránh copy file mỗi lượt; ở `M2` cần kiểm tra exact input/output tensor của `comictextdetector.pt.onnx` và ExecutionProvider (`DmlExecutionProvider` / `CUDAExecutionProvider` / `CPUExecutionProvider`) trong `.venv` Python 3.12.
 
 ---
 
