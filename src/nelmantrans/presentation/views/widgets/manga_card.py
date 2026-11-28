@@ -38,8 +38,8 @@ class MangaCoverCard(CardWidget):
         self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         style_with_palette(
             self.cover_label, lambda palette: (
-                f"background-color: {palette.elevated_bg}; border-radius: 6px; "
-                f"color: {palette.text_muted}; font-size: 28px; font-weight: 700;"
+                f"QLabel {{ background-color: {palette.elevated_bg}; border-radius: 6px; "
+                f"color: {palette.text_muted}; font-size: 28px; font-weight: 700; }}"
             ),
         )
         initial = series.title[:1].upper() if series.title else "M"
@@ -54,8 +54,8 @@ class MangaCoverCard(CardWidget):
         lang_pill = CaptionLabel(series.original_language.upper() or "?", self)
         style_with_palette(
             lang_pill, lambda palette: (
-                f"background-color: {palette.accent}; color: {palette.on_accent}; "
-                "padding: 1px 6px; border-radius: 4px; font-weight: 600;"
+                f"QLabel {{ background-color: {palette.accent}; color: {palette.on_accent}; "
+                "padding: 1px 6px; border-radius: 4px; font-weight: 600; }"
             ),
         )
         status_txt = series.status.capitalize() if series.status else ""

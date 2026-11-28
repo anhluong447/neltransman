@@ -9,11 +9,14 @@ from threading import Event
 from PIL import Image
 from PySide6.QtCore import Qt
 
+from nelmantrans.application.catalog_use_cases import MangaDetailResult
 from nelmantrans.application.dtos import TranslatedPageArtifact
 from nelmantrans.composition.container import AppConfig, AppContainer
+from nelmantrans.domain.catalog_models import MangaSeries
 from nelmantrans.domain.models import PageTranslationResult
 from nelmantrans.domain.ports import DetectionOutput
-from nelmantrans.presentation.app import AppScreen, NavigateScreenIntent
+from nelmantrans.presentation import theme
+from nelmantrans.presentation.app import AppScreen, DetailLoadedIntent, NavigateScreenIntent
 from nelmantrans.presentation.reader.intents import (
     LoadChapterIntent,
     NavigateToPageIntent,
@@ -33,7 +36,10 @@ def _config(tmp_path):
     )
 
 
-def test_settings_and_reader_switch_palette_without_resetting_the_page(qtbot, tmp_path):
+def test_settings_and_reader_switch_palette_without_resetting_the_page(
+    qtbot, tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(theme, "_animations_enabled", lambda: True)
     invoker = QtUiInvoker()
     container = AppContainer(_config(tmp_path), ui_invoker=invoker.invoke)
     app = container.app_store
@@ -44,6 +50,9 @@ def test_settings_and_reader_switch_palette_without_resetting_the_page(qtbot, tm
     qtbot.addWidget(win)
     win.show()
     try:
+        empty = win.explore_interface.empty_label
+        empty.ensurePolished()
+        assert empty.palette().color(empty.foregroundRole()).name() == "#655e76"
         app.dispatch(NavigateScreenIntent(AppScreen.SETTINGS))
         assert getattr(win.settings_interface, "dream_theme_btn", None) is not None
         settings = win.settings_interface
@@ -51,6 +60,8 @@ def test_settings_and_reader_switch_palette_without_resetting_the_page(qtbot, tm
         qtbot.mouseClick(settings.night_theme_btn, Qt.MouseButton.LeftButton)
         assert app.state.settings.theme_mode == "night"
         assert settings.night_theme_btn.isChecked()
+        assert win.backgroundColorAni.duration() == 170
+        assert empty.palette().color(empty.foregroundRole()).name() == "#c2b8d4"
 
         img = BytesIO()
         Image.new("RGB", (40, 60), (255, 255, 255)).save(img, format="PNG")
@@ -61,7 +72,7 @@ def test_settings_and_reader_switch_palette_without_resetting_the_page(qtbot, tm
         )
         reader.dispatch(
             LoadChapterIntent(
-                "s", "Truyện", "c", "Chương 1", (original,) * 4,
+                "s", "Tiệm sách của phù thủy", "c", "Chương 1", (original,) * 4,
                 pre_translated=tuple((i, artifact) for i in range(4)),
             )
         )
@@ -72,9 +83,11 @@ def test_settings_and_reader_switch_palette_without_resetting_the_page(qtbot, tm
         qtbot.waitUntil(lambda: win.reader_view.scroll_area.verticalScrollBar().value() > 0)
 
         zen = win.reader_view
-        zen.resize(650, 550)
+        win.resize(650, 600)
         zen.focus_reader()
         qtbot.wait(30)
+        assert zen.title_label.width() >= 90
+        unfocused = zen.theme_btn.grab().toImage()
         dark_style = zen.styleSheet()
         canvas = zen._canvases[2]
         scroll = zen.scroll_area.verticalScrollBar().value()
@@ -82,15 +95,25 @@ def test_settings_and_reader_switch_palette_without_resetting_the_page(qtbot, tm
         zen._hide_hud(force=True)
         qtbot.keyClick(zen, Qt.Key.Key_Tab)
         assert zen.theme_btn.hasFocus() and zen.theme_btn.isVisible()
+        assert zen.theme_btn.grab().toImage() != unfocused
         assert zen.theme_btn.geometry().right() < zen.top_hud.width()
+        monkeypatch.setattr(theme, "_animations_enabled", lambda: False)
         qtbot.keyClick(zen.theme_btn, Qt.Key.Key_Return)
         assert app.state.settings.theme_mode == "dream"
+        assert win.backgroundColorAni.duration() == 0
         assert zen.theme_btn.hasFocus()
         assert zen.styleSheet() != dark_style
         assert zen._canvases[2] is canvas
         assert zen.scroll_area.verticalScrollBar().value() == scroll
         assert reader.state.current_index == 2 and reader.state.mode is ReaderMode.LONG_STRIP
         assert reader.get_page_bytes(page_hash) == original
+
+        light_style = zen.styleSheet()
+        for _ in range(4):
+            zen.theme_btn.click()
+            assert zen.styleSheet() == dark_style
+            zen.theme_btn.click()
+            assert zen.styleSheet() == light_style
 
         zen.focus_reader()
         qtbot.keyPress(zen, Qt.Key.Key_Space)
@@ -105,6 +128,37 @@ def test_settings_and_reader_switch_palette_without_resetting_the_page(qtbot, tm
         qtbot.mouseClick(settings.save_btn, Qt.MouseButton.LeftButton)
         assert app.state.settings.theme_mode == "night"
         assert app.state.settings.default_source_language == "ko"
+    finally:
+        win.close()
+        container.close()
+
+
+def test_theme_toggle_does_not_reload_the_hidden_detail(qtbot, tmp_path, monkeypatch):
+    container = AppContainer(_config(tmp_path))
+    app = container.app_store
+    queries = []
+
+    def read_glossary(series_id):
+        queries.append(series_id)
+        return ()
+
+    monkeypatch.setattr(app, "get_glossary", read_glossary)
+    win = MainWindow(
+        app_store=app,
+        reader_store=container.reader_store,
+        cover_fetcher=lambda _: b"",
+        auto_load_initial=False,
+    )
+    qtbot.addWidget(win)
+    try:
+        detail = MangaDetailResult(MangaSeries("s", "Truyện"), (), False, None)
+        app.dispatch(DetailLoadedIntent(detail))
+        app.dispatch(NavigateScreenIntent(AppScreen.READER))
+        assert queries
+        queries.clear()
+        win.reader_view.theme_btn.click()
+        assert app.state.settings.theme_mode == "night"
+        assert queries == []
     finally:
         win.close()
         container.close()

@@ -144,7 +144,7 @@ class MangaDetailInterface(ScrollArea):
         self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         style_with_palette(
             self.cover_label, lambda palette: (
-                f"background-color: {palette.elevated_bg}; border-radius: 8px;"
+                f"QLabel {{ background-color: {palette.elevated_bg}; border-radius: 8px; }}"
             ),
         )
         hero_layout.addWidget(self.cover_label)
@@ -157,7 +157,9 @@ class MangaDetailInterface(ScrollArea):
         set_secondary_text(self.meta_label)
         self.tags_label = CaptionLabel("", hero)
         self.tags_label.setWordWrap(True)
-        style_with_palette(self.tags_label, lambda palette: f"color: {palette.accent};")
+        style_with_palette(
+            self.tags_label, lambda palette: f"QLabel {{ color: {palette.accent}; }}",
+        )
         self.desc_label = BodyLabel("", hero)
         self.desc_label.setWordWrap(True)
 

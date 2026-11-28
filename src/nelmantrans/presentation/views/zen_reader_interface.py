@@ -71,7 +71,9 @@ class ZenFadeCanvas(FadePageCanvas):
         image_resolver: Callable[[str, bool], bytes | None] | None = None,
     ) -> None:
         super().__init__(parent, image_resolver=image_resolver)
-        style_with_palette(self.base_label, lambda palette: f"background: {palette.zen_bg};")
+        style_with_palette(
+            self.base_label, lambda palette: f"QLabel {{ background: {palette.zen_bg}; }}",
+        )
         self._page_vm: PageViewModel | None = None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -133,6 +135,7 @@ class ZenReaderInterface(QWidget):
         self._scrolling_from_user = False
         self._last_rendered_index = -1
         self._last_rendered_mode: ReaderMode | None = None
+        self._compact_hud: bool | None = None
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -187,8 +190,8 @@ class ZenReaderInterface(QWidget):
         self.drawer_panel.setFixedWidth(340)
         style_with_palette(
             self.drawer_panel, lambda palette: (
-                f"background-color: {palette.card_bg}; "
-                f"border-left: 1px solid {palette.border_subtle};"
+                f"QFrame {{ background-color: {palette.card_bg}; "
+                f"border-left: 1px solid {palette.border_subtle}; }}"
             ),
         )
         dr_layout = QVBoxLayout(self.drawer_panel)
@@ -223,11 +226,18 @@ class ZenReaderInterface(QWidget):
         top_l.setSpacing(8)
 
         self.back_btn = PushButton("◀ Quay lại", self.top_hud)
+        self.back_btn.setToolTip("Quay lại")
         self.title_label = BodyLabel("NelManTrans", self.top_hud)
-        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.title_label.setMinimumWidth(96)
         self.theme_btn = PushButton("☀", self.top_hud)
         self.theme_btn.setFixedWidth(38)
         self.theme_btn.setCheckable(True)
+        style_with_palette(
+            self.theme_btn, lambda palette: (
+                f"QPushButton:focus {{ border: 2px solid {palette.accent}; }}"
+            ),
+        )
         self.theme_btn.setAccessibleName("Chế độ Đêm Sao")
         self.theme_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         self.theme_btn.setVisible(on_toggle_theme is not None)
@@ -241,11 +251,14 @@ class ZenReaderInterface(QWidget):
             self._theme_enter.activated.connect(self.theme_btn.click)
         self.prev_chapter_btn = PushButton("◀ Ch. trước", self.top_hud)
         self.next_chapter_btn = PushButton("Ch. sau ▶", self.top_hud)
+        self.prev_chapter_btn.setToolTip("Chương trước")
+        self.next_chapter_btn.setToolTip("Chương sau")
         self.mode_combo = ComboBox(self.top_hud)
         self.mode_combo.addItem("Single", userData=ReaderMode.SINGLE.value)
         self.mode_combo.addItem("Double", userData=ReaderMode.DOUBLE.value)
         self.mode_combo.addItem("Long Strip", userData=ReaderMode.LONG_STRIP.value)
         self.retranslate_btn = PushButton("Dịch lại Pro (R)", self.top_hud)
+        self.retranslate_btn.setToolTip("Dịch lại bằng Pro (R)")
         self.drawer_btn = PushButton("Glossary", self.top_hud)
         self.drawer_btn.setToolTip("Mở từ điển (G)")
 
@@ -386,6 +399,14 @@ class ZenReaderInterface(QWidget):
         avail_w = max(420, self.width() - (self.drawer_panel.width() if self._drawer_open else 0))
         margin = 18
         top_w = max(360, avail_w - 2 * margin)
+        compact = top_w < 780
+        if compact != self._compact_hud:
+            self._compact_hud = compact
+            self.back_btn.setText("←" if compact else "◀ Quay lại")
+            self.prev_chapter_btn.setText("‹" if compact else "◀ Ch. trước")
+            self.next_chapter_btn.setText("›" if compact else "Ch. sau ▶")
+            self.retranslate_btn.setText("R" if compact else "Dịch lại Pro (R)")
+            self.drawer_btn.setText("≡" if compact else "Glossary")
         self.top_hud.setGeometry(margin, 12, top_w, 48)
         bot_w = min(760, top_w)
         bot_x = max(margin, (avail_w - bot_w) // 2)
@@ -507,7 +528,9 @@ class ZenReaderInterface(QWidget):
                 canvas.show()
 
     def render_state(self, state: ReaderState) -> None:
-        self.title_label.setText(f"{state.series_title} — {state.chapter_label}".strip(" —"))
+        title = f"{state.series_title} — {state.chapter_label}".strip(" —")
+        self.title_label.setText(title)
+        self.title_label.setToolTip(title)
         cur = state.current_page
         status_txt = cur.status.value if cur is not None else "idle"
         peek_txt = " [GỐC]" if state.peek_original else ""
