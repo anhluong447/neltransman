@@ -11,6 +11,14 @@ from nelmantrans.domain.models import GlossaryEntry
 @dataclass(frozen=True)
 class SwitchChapterSchedulerEffect:
     chapter_id: str
+    chapter_generation: int = 0
+
+
+@dataclass(frozen=True)
+class PromotePagesEffect:
+    chapter_id: str
+    chapter_generation: int
+    pages: tuple[tuple[int, int], ...]  # (page_index, generation)
 
 
 @dataclass(frozen=True)
@@ -28,6 +36,7 @@ class TranslatePageEffect:
     generation: int = 1
     force_retranslate: bool = False
     high_quality: bool = False
+    chapter_generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -43,6 +52,7 @@ class TranslateBatchEffect:
     priority: JobPriority
     force_retranslate: bool = False
     high_quality: bool = False
+    chapter_generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -54,6 +64,7 @@ class EditBoxEffect:
     reading_direction: str = "rtl"
     chapter_id: str = ""
     generation: int = 0
+    chapter_generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -74,6 +85,7 @@ class ShowToastEffect:
 
 type ReaderEffect = (
     SwitchChapterSchedulerEffect
+    | PromotePagesEffect
     | TranslatePageEffect
     | TranslateBatchEffect
     | EditBoxEffect

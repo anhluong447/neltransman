@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -100,6 +101,7 @@ class TranslationContext:
     glossary: tuple[GlossaryEntry, ...] = ()
     chapter_summary: str = ""
     recent_lines: tuple[str, ...] = ()
+    is_cancelled: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

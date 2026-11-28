@@ -94,6 +94,7 @@ class PageTranslationCompletedIntent:
     artifact: TranslatedPageArtifact
     chapter_id: str = ""
     generation: int = 0
+    chapter_generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -102,6 +103,7 @@ class PageTranslationFailedIntent:
     error: str
     chapter_id: str = ""
     generation: int = 0
+    chapter_generation: int = 0
 
 
 @dataclass(frozen=True)
