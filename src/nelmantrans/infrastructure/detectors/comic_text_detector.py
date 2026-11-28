@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
+import sys
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -14,14 +16,29 @@ from nelmantrans.domain.models import BoundingBox, DetectedBox, TextBoxType
 from nelmantrans.domain.ports import DetectionOutput
 from nelmantrans.domain.slicing import ImageSlice, merge_slice_boxes, plan_slices
 
-_DEFAULT_MODEL_PATH = Path(__file__).resolve().parents[4] / "models" / "comictextdetector.pt.onnx"
+
+def _resolve_model_path() -> Path:
+    env_model = os.environ.get("NELMANTRANS_MODEL_PATH", "").strip()
+    if env_model:
+        return Path(env_model)
+    try:
+        checkout_root = Path(__file__).resolve().parents[4]
+        if (checkout_root / "pyproject.toml").exists():
+            return checkout_root / "models" / "comictextdetector.pt.onnx"
+    except IndexError:
+        pass
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+        return base / "NelManTrans" / "models" / "comictextdetector.pt.onnx"
+    base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
+    return base / "nelmantrans" / "models" / "comictextdetector.pt.onnx"
 
 
 @dataclass(frozen=True)
 class ComicTextDetectorConfig:
     """Configuration for comic-text-detector ONNX inference."""
 
-    model_path: Path = _DEFAULT_MODEL_PATH
+    model_path: Path = field(default_factory=_resolve_model_path)
     input_size: int = 1024
     conf_thresh: float = 0.40
     nms_thresh: float = 0.35

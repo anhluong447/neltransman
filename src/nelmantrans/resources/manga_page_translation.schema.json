@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "MangaPageTranslation",
+  "type": "object",
+  "properties": {
+    "boxes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer", "minimum": 1 },
+          "type": {
+            "type": "string",
+            "enum": ["dialogue", "sfx", "narration"]
+          },
+          "src": { "type": "string" },
+          "vi": { "type": "string" }
+        },
+        "required": ["id", "type", "src", "vi"],
+        "additionalProperties": false
+      }
+    },
+    "summary": { "type": "string" },
+    "glossary_updates": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "src": { "type": "string" },
+          "vi": { "type": "string" },
+          "category": {
+            "type": "string",
+            "enum": ["character", "term", "place", "other"]
+          },
+          "note": { "type": "string" }
+        },
+        "required": ["src", "vi", "category", "note"],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": ["boxes", "summary", "glossary_updates"],
+  "additionalProperties": false
+}

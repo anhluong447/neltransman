@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import sys
 from pathlib import Path
 
@@ -141,6 +142,21 @@ def main(argv: list[str] | None = None) -> int:
             except BridgeStartError as exc:
                 bridge = None
                 window.show_banner("warning", "Local Bridge", f"Không thể bật Local Bridge: {exc}")
+
+        if not cfg.detector_model_path.exists():
+            window.show_banner(
+                "warning",
+                "Thiếu model nhận diện chữ",
+                f"Không tìm thấy ONNX model tại {cfg.detector_model_path}. "
+                "Đặt comictextdetector.pt.onnx vào đó hoặc đặt biến môi trường "
+                "NELMANTRANS_MODEL_PATH.",
+            )
+        if shutil.which("agy") is None:
+            window.show_banner(
+                "warning",
+                "Thiếu Antigravity CLI (agy)",
+                "Không tìm thấy lệnh 'agy' trên PATH. Cần cài agy để dịch trang live.",
+            )
 
         if args.dir and args.dir.is_dir():
             images = load_images_from_dir(args.dir)

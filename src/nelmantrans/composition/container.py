@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import secrets
+import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from nelmantrans.application.catalog_use_cases import (
@@ -36,6 +38,34 @@ from nelmantrans.presentation.reader.store import ReaderStore
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
+def resolve_default_data_dir(*, repo_root: Path | None = None) -> Path:
+    """Resolve user-writable data dir (preserves repo ./data in editable checkouts)."""
+    env_dir = os.environ.get("NELMANTRANS_DATA_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir)
+    root = _REPO_ROOT if repo_root is None else Path(repo_root)
+    if (root / "pyproject.toml").exists():
+        return root / "data"
+    if sys.platform == "win32":
+        local_app = os.environ.get("LOCALAPPDATA", "").strip()
+        base = Path(local_app) if local_app else (Path.home() / "AppData" / "Local")
+        return base / "NelManTrans"
+    xdg_data = os.environ.get("XDG_DATA_HOME", "").strip()
+    base = Path(xdg_data) if xdg_data else (Path.home() / ".local" / "share")
+    return base / "nelmantrans"
+
+
+def resolve_default_model_path(*, repo_root: Path | None = None) -> Path:
+    """Resolve detector ONNX path (env override -> checkout models/ -> user data dir models/)."""
+    env_model = os.environ.get("NELMANTRANS_MODEL_PATH", "").strip()
+    if env_model:
+        return Path(env_model)
+    root = _REPO_ROOT if repo_root is None else Path(repo_root)
+    if (root / "pyproject.toml").exists():
+        return root / "models" / "comictextdetector.pt.onnx"
+    return resolve_default_data_dir(repo_root=root) / "models" / "comictextdetector.pt.onnx"
+
+
 def resolve_or_create_bridge_token(work_dir: Path) -> str:
     """Return the persistent per-installation bridge token stored under work_dir."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -53,10 +83,10 @@ def resolve_or_create_bridge_token(work_dir: Path) -> str:
 class AppConfig:
     """Application runtime configuration."""
 
-    db_path: Path = _REPO_ROOT / "data" / "nelmantrans.db"
-    work_dir: Path = _REPO_ROOT / "data" / "work"
-    cover_cache_dir: Path = _REPO_ROOT / "data" / "covers"
-    detector_model_path: Path = _REPO_ROOT / "models" / "comictextdetector.pt.onnx"
+    db_path: Path = field(default_factory=lambda: resolve_default_data_dir() / "nelmantrans.db")
+    work_dir: Path = field(default_factory=lambda: resolve_default_data_dir() / "work")
+    cover_cache_dir: Path = field(default_factory=lambda: resolve_default_data_dir() / "covers")
+    detector_model_path: Path = field(default_factory=resolve_default_model_path)
     bridge_host: str = "127.0.0.1"
     bridge_port: int = 18765
 

@@ -21,10 +21,9 @@ from nelmantrans.domain.models import (
     TranslationContext,
 )
 from nelmantrans.domain.validation import parse_translation_payload
+from nelmantrans.resources import get_translation_schema_path
 
-_DEFAULT_SCHEMA_PATH = (
-    Path(__file__).resolve().parents[4] / "schemas" / "manga_page_translation.schema.json"
-)
+_DEFAULT_SCHEMA_PATH = get_translation_schema_path()
 
 
 @dataclass(frozen=True)
