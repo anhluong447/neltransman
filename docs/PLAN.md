@@ -1,0 +1,219 @@
+# NelManTrans — Kế hoạch triển khai chi tiết (Clean Architecture + MVI)
+
+Tài liệu này mô tả lộ trình phát triển đầy đủ cho **NelManTrans** — ứng dụng đọc và dịch manga live trên desktop Windows, sử dụng **Userscript MangaDex → Local Python App (PySide6 MVI + `comic-text-detector` ONNX + Antigravity CLI `agy`)**.
+
+Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← `application` ← `infrastructure` / `presentation` ← `composition`), **MVI** ở tầng giao diện, môi trường `.venv` cô lập, và **bắt buộc có bộ test tự động** trước khi chuyển sang milestone tiếp theo.
+
+---
+
+## Tổng quan kiến trúc
+
+```text
+[Tampermonkey Userscript (MangaDex)]
+        │ POST localhost (series, chapter, current_page, page_urls)
+        ▼
+[infrastructure/bridge] ──► [application: PrefetchScheduler & UseCases]
+                                    │
+        ┌───────────────────────────┼───────────────────────────┐
+        ▼                           ▼                           ▼
+[domain: Ports & Models]   [infrastructure/detectors]  [infrastructure/translators]
+(BoundingBox, Glossary,    (comic-text-detector ONNX    (agy CLI: gemini-3.8-flash-low
+ ReadingOrder, Schemas)     + Set-of-Mark Annotator)     live / Pro re-translate)
+        │                                                       │
+        └───────────────────────────┬───────────────────────────┘
+                                    ▼
+                     [infrastructure/renderers & storage]
+                     (OpenCV+Pillow adaptive render, SQLite cache/glossary)
+                                    │
+                                    ▼
+                     [presentation (MVI): Intent -> Reducer -> State / Effect -> PySide6 View]
+```
+
+---
+
+## Milestone 0 (M0) — Foundation, Guardrails & Phase 0 `agy` Benchmark
+
+### Mục tiêu
+- Thiết lập repository sạch, `.venv` cô lập hoàn toàn, rule bền vững (`AGENTS.md`), bộ khung Clean Architecture + MVI, JSON Schema chuẩn cho output của `agy`, và chạy benchmark thực tế `agy` (`gemini-3.8-flash-low`, `--effort low`) trên trang manga thật.
+
+### Phạm vi Clean Architecture & MVI
+- `AGENTS.md`: Khai báo luật `.venv`, Dependency Rule, MVI contract và quy tắc test cho mọi AI/contributor.
+- `schemas/manga_page_translation.schema.json`: Hợp đồng dữ liệu JSON giữa `agy` và app.
+- `src/nelmantrans/domain/models.py`, `ports.py`: Entities (`BoundingBox`, `DetectedBox`, `TranslatedBox`, `GlossaryEntry`, `TranslationContext`, `PageTranslationResult`) và `Protocol` ports.
+- `src/nelmantrans/presentation/mvi.py`: Core `Store[StateT, IntentT, EffectT]` độc lập hoàn toàn với PySide6.
+- `benchmarks/`: Script tạo Set-of-Mark mẫu + benchmark `agy -p` vs `agy --input-format stream-json --output-format stream-json`.
+
+### Thiết kế & Edge cases chính
+- Chặn ngay từ đầu việc tầng `domain`/`application`/`presentation` import nhầm thư viện hạ tầng (`PySide6`, `cv2`, `onnxruntime`, `sqlite3`, `subprocess`).
+- Đo rõ trong benchmark: cold-start vs warm turn trong `stream-json`, hành vi của `--json-schema` ở từng turn, xử lý UTF-8 trên Windows pipe, và token usage tích lũy theo turn.
+
+### Bộ Test bắt buộc
+- `tests/unit/test_architecture_boundaries.py`: AST import-boundary guard kiểm tra toàn bộ `src/nelmantrans/`.
+- `tests/unit/test_translation_schema.py`: Kiểm tra validate schema hợp lệ, thiếu trường bắt buộc, sai enum, thừa field (`additionalProperties: false`).
+- `tests/unit/test_mvi_core.py`: Kiểm tra `Store.dispatch`, tính bất biến của `State`, thứ tự emit `State`/`Effect`, và `unsubscribe`.
+
+### Tiêu chí hoàn thành
+- `.venv\Scripts\pytest.exe -v` và `.venv\Scripts\ruff.exe check` pass 100%.
+- Có số liệu benchmark thực tế tại `benchmarks/results/phase0_benchmark.md` để chốt phương án cho M1.
+
+---
+
+## Milestone 1 (M1) — `agy` Translation Gateway Adapter
+
+### Mục tiêu
+- Xây dựng adapter `AgyCliTranslator` triển khai `PageTranslatorPort`, tối ưu theo kết quả benchmark M0 (persistent `stream-json` hoặc single-shot / SDK tùy số liệu đo thực tế).
+
+### Phạm vi Clean Architecture & MVI
+- `src/nelmantrans/domain/validation.py`: Parser + JSON schema validator + fallback khôi phục từng box khi output bị lỗi một phần.
+- `src/nelmantrans/infrastructure/translators/agy_cli_translator.py`: Quản lý subprocess `agy`, truyền prompt + ảnh Set-of-Mark + `TranslationContext`, tính delta token usage theo turn, tự reset worker sau mỗi `N` trang (10–15 trang) để tránh phình context.
+- Hỗ trợ 2 profile model: `live` (`gemini-3.8-flash-low`, `--effort low`) và `high_quality` (`gemini-4-neon-medium` / `claude-sonnet-5-5-medium`).
+
+### Thiết kế & Edge cases chính
+- Tự động restart worker nếu process crash hoặc vượt timeout (`--print-timeout` / watchdog).
+- Đảm bảo encoding `utf-8` trên `stdin`/`stdout`/`stderr` ở Windows.
+- Dùng `--disable-slash-commands` để văn bản manga chứa `/` không kích hoạt nhầm slash command.
+
+### Bộ Test bắt buộc
+- `tests/unit/test_translation_validation.py`: Test parse JSON sạch, JSON bọc trong markdown code fence, JSON thiếu box hoặc sai kiểu, fallback an toàn không làm crash app.
+- `tests/integration/test_agy_cli_translator_contract.py`: Dùng fake subprocess script mô phỏng NDJSON `stream-json` (multi-turn success, usage delta calculation, session reset tại trang `N+1`, timeout/crash auto-restart).
+
+### Tiêu chí hoàn thành
+- Toàn bộ test M0 + M1 pass; adapter chạy ổn định với mock NDJSON và smoke test 1 trang thật qua `agy`.
+
+---
+
+## Milestone 2 (M2) — Local Text Detector (`comic-text-detector` ONNX) & Set-of-Mark Annotator
+
+### Mục tiêu
+- Detect toàn bộ vùng chữ (thoại + SFX + narration) bằng `comic-text-detector` ONNX tận dụng GPU RTX 3050 Ti (CUDA/DirectML, fallback CPU), sắp xếp đúng thứ tự đọc manga, và vẽ ảnh Set-of-Mark đánh số rõ ràng không che mất chữ gốc.
+
+### Phạm vi Clean Architecture & MVI
+- `src/nelmantrans/domain/reading_order.py`: Thuật toán thuần sắp xếp `DetectedBox` theo thứ tự đọc manga (cột phải → trái, trên → dưới, gom nhóm theo dải Y giao nhau).
+- `src/nelmantrans/infrastructure/detectors/comic_text_detector.py`: Tải/kiểm tra model `comictextdetector.pt.onnx` vào `models/`, chạy ONNX Runtime inference trả về `DetectionOutput` (boxes + mask PNG).
+- `src/nelmantrans/infrastructure/detectors/som_annotator.py`: Vẽ khung mỏng + badge số `[1]..[k]` đặt lệch ra mép ngoài box (tự tránh đè chữ trong box nhỏ và tránh vượt biên ảnh).
+
+### Thiết kế & Edge cases chính
+- Tự phát hiện Execution Provider tối ưu (`CUDAExecutionProvider` / `DmlExecutionProvider` / `CPUExecutionProvider`) không làm crash nếu thiếu DLL CUDA.
+- Trang đôi (double-page spread) hoặc trang không có chữ (tranh toàn cảnh / trang bìa) trả về `boxes = ()` sạch sẽ, bỏ qua bước gọi `agy`.
+
+### Bộ Test bắt buộc
+- `tests/unit/test_reading_order.py`: Test sắp xếp 1 cột, 2 cột phải→trái, hai bong bóng cùng hàng ngang nhưng hơi lệch Y.
+- `tests/unit/test_som_annotator.py`: Test nhãn số nằm trong kích thước ảnh, không che trung tâm box nhỏ.
+- `tests/integration/test_comic_text_detector.py`: Smoke test trên `sample_page_01.jpg` xác nhận phát hiện được box và mask hợp lệ.
+
+### Tiêu chí hoàn thành
+- Detect + Set-of-Mark chạy dưới 300ms/trang trên máy local; toàn bộ test M0–M2 pass.
+
+---
+
+## Milestone 3 (M3) — Adaptive Vietnamese Renderer & SQLite Storage
+
+### Mục tiêu
+- Render chữ Việt đẹp, dễ đọc lên trang manga gốc và lưu bền vững cache theo `page_hash`, `glossary` theo bộ truyện, `summary` theo chương.
+
+### Phạm vi Clean Architecture & MVI
+- `src/nelmantrans/domain/glossary.py`: Hàm thuần `merge_glossary(existing, updates)` giữ bền vững term cũ và bổ sung/cập nhật hợp lệ.
+- `src/nelmantrans/infrastructure/renderers/adaptive_renderer.py`:
+  - Kiểm tra **color variance** ở rìa box:
+    - Thấp (bong bóng trơn): tìm vùng đồng màu để **nới rộng chiều ngang** cho chữ Việt nằm ngang không bị co bé xíu, rồi phủ hình bo tròn cùng màu.
+    - Cao (SFX / chữ đè tranh): dùng `mask` từ CTD + `cv2.inpaint` (Telea) xóa nét chữ gốc, vẽ chữ Việt có viền (stroke) tương phản.
+  - Tự tính cỡ chữ và xuống dòng hỗ trợ đầy đủ dấu tiếng Việt (font comic chuẩn Unicode).
+- `src/nelmantrans/infrastructure/storage/sqlite_repositories.py`: Triển khai `TranslationCachePort` và `GlossaryRepositoryPort` trên SQLite (WAL mode).
+
+### Thiết kế & Edge cases chính
+- Hỗ trợ chỉnh tay lại nội dung 1 box và re-render tức thì từ cache `DetectionOutput` + ảnh gốc mà không phải gọi lại `agy`.
+- Fallback sang box gốc nếu flood-fill tràn ra ngoài bong bóng hở viền.
+
+### Bộ Test bắt buộc
+- `tests/unit/test_glossary_merge.py`: Test merge delta không làm mất term cũ, chuẩn hóa khoảng trắng/case.
+- `tests/unit/test_text_layout.py`: Test auto-fit font size + wrap tiếng Việt có dấu (tránh cắt chữ/tràn box).
+- `tests/integration/test_renderer_and_sqlite.py`: Render ảnh synthetic (1 bong bóng trắng trơn + 1 vùng nền gradient phức tạp) kiểm tra ảnh đầu ra hợp lệ; test CRUD + WAL + cache hit trên SQLite temp file.
+
+### Tiêu chí hoàn thành
+- Render đọc mượt tiếng Việt cả bong bóng dọc lẫn chữ đè nền; test M0–M3 pass 100%.
+
+---
+
+## Milestone 4 (M4) — Application Use Cases & Prefetch Scheduler
+
+### Mục tiêu
+- Hoàn thiện tầng `application` điều phối luồng đọc thực tế: ưu tiên trang đang xem (`HIGH`), tự prefetch `N+1`, `N+2` (`PREFETCH`), hủy tác vụ cũ khi người dùng lật trang nhanh, và sửa tay / dịch lại bằng model Pro.
+
+### Phạm vi Clean Architecture & MVI
+- `src/nelmantrans/application/use_cases.py`: `TranslatePageUseCase`, `RetranslatePageUseCase`, `EditBoxTranslationUseCase`, `UpdateGlossaryUseCase`.
+- `src/nelmantrans/application/scheduler.py`: Priority queue worker pool với cancellation token theo `page_hash` / `chapter_id`.
+
+### Thiết kế & Edge cases chính
+- Trang đang hiển thị `N` luôn chen lên đầu hàng đợi nếu đang bận prefetch `N-1`.
+- Nếu `agy` trả lỗi mạng/quota ở trang prefetch, không văng popup làm phiền người đọc mà chỉ đánh dấu trạng thái để retry khi người dùng thực sự mở trang đó.
+
+### Bộ Test bắt buộc
+- `tests/unit/test_use_cases.py`: Test với fake ports (in-memory) kiểm tra cache-hit bỏ qua detector/translator, `high_quality=True` gọi model Pro, `EditBoxTranslationUseCase` cập nhật đúng box & cache.
+- `tests/unit/test_prefetch_scheduler.py`: Test thứ tự ưu tiên `HIGH` vượt mặt `PREFETCH`, và hủy đúng các job cũ khi chuyển chương.
+
+### Tiêu chí hoàn thành
+- Logic ứng dụng độc lập hoàn toàn với PySide6 và SQLite; mọi test M0–M4 pass.
+
+---
+
+## Milestone 5 (M5) — PySide6 Fullscreen MVI Reader UI
+
+### Mục tiêu
+- Xây dựng trình đọc desktop toàn màn hình theo chuẩn **MVI** thuần túy: hiện ảnh gốc ngay lập tức, fade-in lớp bản dịch, giữ `Space` để soi ảnh gốc, hỗ trợ Single/Double Page & Long Strip, sidebar sửa nhanh & quản lý Glossary.
+
+### Phạm vi Clean Architecture & MVI
+- `src/nelmantrans/presentation/reader/state.py`: `ReaderState`, `PageViewModel`, `ReaderMode` (`SINGLE`, `DOUBLE`, `LONG_STRIP`).
+- `src/nelmantrans/presentation/reader/intents.py`: `LoadChapterIntent`, `NextPageIntent`, `PrevPageIntent`, `TogglePeekOriginalIntent`, `EditBoxIntent`, `RetranslatePageIntent`, `UpsertGlossaryIntent`, `SwitchModeIntent`...
+- `src/nelmantrans/presentation/reader/effects.py`: `RequestPageTranslationEffect`, `TriggerPrefetchEffect`, `ShowToastEffect`, ...
+- `src/nelmantrans/presentation/reader/reducer.py`: Pure `reduce_reader(state, intent)`.
+- `src/nelmantrans/presentation/reader/store.py`: `ReaderStore` nối effect handlers tới `Application` use cases.
+- `src/nelmantrans/presentation/views/`: Thin PySide6 fullscreen reader + collapsible glossary/edit sidebar + opacity fade-in animation.
+- `src/nelmantrans/composition/container.py` & `main.py`.
+
+### Bộ Test bắt buộc
+- `tests/unit/test_reader_reducer.py`: Test 100% các transition của `reduce_reader` (không cần Qt).
+- `tests/ui/test_reader_window_mvi.py`: Dùng `pytest-qt` chạy headless kiểm tra `ReaderWindow` render đúng từ `ReaderState`, phím `Space` / mũi tên phát đúng `Intent`, và view không import trực tiếp `infrastructure`.
+
+### Tiêu chí hoàn thành
+- Mở được app đọc folder ảnh local mượt mà với fade-in và sidebar; mọi test M0–M5 pass.
+
+---
+
+## Milestone 6 (M6) — Local HTTP Bridge & MangaDex Tampermonkey Userscript (E2E)
+
+### Mục tiêu
+- Kết nối trực tiếp tab MangaDex trên trình duyệt với app desktop **NelManTrans** để vừa mở chương trên web là app tự nhận danh sách trang, metadata bộ truyện/chương, tải ảnh gốc và prefetch trước 2 trang.
+
+### Phạm vi Clean Architecture & MVI
+- `src/nelmantrans/infrastructure/bridge/http_server.py`: FastAPI/aiohttp server chỉ bind `127.0.0.1` nhận `POST /v1/chapter/sync` và `POST /v1/page/focus`.
+- `userscripts/nelmantrans_mangadex.user.js`: Userscript Tampermonkey gọn nhẹ (~50 dòng) theo dõi URL/DOM/API MangaDex, gửi `{series_id, series_title, chapter_id, chapter_label, current_page, page_urls}` về local bridge.
+
+### Thiết kế & Edge cases chính
+- Chỉ bind `127.0.0.1` + kiểm tra origin/token cục bộ để an toàn.
+- Xử lý SPA navigation của MangaDex (chuyển chương không reload trang) bằng `history.pushState` / `MutationObserver`.
+
+### Bộ Test bắt buộc
+- `tests/integration/test_local_bridge_api.py`: Test endpoint `/v1/chapter/sync` & `/v1/page/focus` (payload hợp lệ, payload thiếu field trả 422, CORS check).
+- `tests/e2e/test_full_pipeline_e2e.py`: Server HTTP giả lập MangaDex phát 3 trang mẫu → Bridge nhận sync → Detector + Fake `agy` + Renderer + SQLite chạy hoàn chỉnh → kiểm tra cache hit ở lần truy cập thứ 2.
+
+### Tiêu chí hoàn thành
+- Đọc live MangaDex mượt, lật trang kế tiếp gần như 0ms khi prefetch xong; toàn bộ test M0–M6 pass và `ruff` sạch 0 lỗi.
+
+---
+
+## Phụ lục: Kết quả Phase 0 Benchmark (M0)
+
+Đã chạy thực tế trên `benchmarks/data/sample_page_01_som.jpg` (6 box) và `sample_page_02_som.jpg` (4 box) bằng `benchmarks/bench_agy_manga.py` với `gemini-3.8-flash-low` (`--effort low`, `--disable-slash-commands`, `--json-schema`, `--add-dir`).
+
+| Chế độ / Lượt | Trạng thái | Wall (s) | CLI Delta (s) | Input Tok | Cached Tok | Output Tok | Schema OK |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `single_shot` / `cold_page1` | `SUCCESS` | `12.131` | `8.612` | `16,175` | `10,874` | `380` | `YES` |
+| `single_shot` / `page2` | `SUCCESS` | `18.840` | `15.677` | `16,232` | `10,921` | `346` | `YES` |
+| `stream_json` / `turn_1` | `SUCCESS` | `10.197` | `7.687` | `16,177` | `10,876` | `393` | `YES` |
+| `stream_json` / `turn_2` | `SUCCESS` | **`8.136`** | `8.154` | **`5,765`** | **`25,558`** | `328` | `YES` |
+
+### Kết luận kỹ thuật cho M1
+1. **`stream-json` thắng rõ rệt:** Bỏ được ~2.5–3s startup overhead mỗi trang, tái sử dụng cache tới `25,558` tokens ở turn 2 (chỉ tốn `5,765` input token mới), và `--json-schema` điền `structured_output` đầy đủ ở **mọi turn** (`turn_1` lẫn `turn_2`), không cần `--dangerously-skip-permissions` (chỉ cần `--add-dir`).
+2. **Đủ nhanh cho đọc live kèm Prefetch:** ~8s/trang kết hợp prefetch `N+1`, `N+2` giúp lật trang gần như 0s chờ (thời gian đọc trung bình mỗi trang manga ~10–20s).
+3. **Lưu ý cần xử lý ở M1/M3:** Model có xu hướng bọc SFX bằng markdown (`*Roẹt!*`) → cần strip dấu `*` hoặc nhắc trong prompt không dùng markdown formatting; reset session `stream-json` mỗi 10–12 trang để tránh context phình quá mức.
+

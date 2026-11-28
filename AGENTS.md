@@ -1,0 +1,55 @@
+# NelManTrans — Project Engineering Rules
+
+These rules are mandatory for every AI agent and contributor working in `D:\Shits\Prj\nelmantrans`.
+
+## 1. Python Environment Isolation (STRICT)
+- **NEVER** install packages into the global Python interpreter.
+- **ALWAYS** use the project-local virtual environment at `D:\Shits\Prj\nelmantrans\.venv`.
+- Run Python, pytest, and ruff strictly via:
+  - `.venv\Scripts\python.exe`
+  - `.venv\Scripts\pytest.exe`
+  - `.venv\Scripts\ruff.exe`
+  - `uv pip install --python .venv\Scripts\python.exe ...`
+
+## 2. Clean Architecture + MVI Rules (STRICT)
+Dependencies MUST point **inward only** (`composition` -> `presentation`/`infrastructure` -> `application` -> `domain`).
+Automated AST boundary enforcement lives in `tests/unit/test_architecture_boundaries.py` and **MUST** pass on every milestone.
+
+### Layer Responsibilities & Import Boundaries
+
+1. **`src/nelmantrans/domain/`**
+   - Contains: Immutable entities/value objects (`@dataclass(frozen=True)`), domain enums, domain exceptions, `Protocol` ports, and pure domain algorithms (e.g. manga right-to-left reading-order sorting, glossary delta merge rules).
+   - **FORBIDDEN imports:** `application`, `infrastructure`, `presentation`, `composition`, `PySide6`, `cv2`, `onnxruntime`, `PIL`, `fastapi`, `aiohttp`, `sqlite3`, `subprocess`.
+
+2. **`src/nelmantrans/application/`**
+   - Contains: Use cases (`TranslatePageUseCase`, `RetranslatePageUseCase`, etc.), DTOs, chapter/glossary coordination, prefetch scheduler orchestration.
+   - Allowed imports: Python stdlib + `nelmantrans.domain`.
+   - **FORBIDDEN imports:** `infrastructure`, `presentation`, `composition`, `PySide6`, `cv2`, `onnxruntime`, `fastapi`, `aiohttp`.
+
+3. **`src/nelmantrans/infrastructure/`**
+   - Contains: Concrete adapters implementing `domain.ports` (`agy` CLI/SDK translator adapter, `comic-text-detector` ONNX detector, OpenCV/Pillow renderer, SQLite repositories, local HTTP MangaDex bridge).
+   - Allowed imports: `nelmantrans.domain`, `nelmantrans.application` (DTOs only if needed), third-party libraries.
+   - **FORBIDDEN imports:** `presentation`, `composition`, `PySide6`.
+
+4. **`src/nelmantrans/presentation/` (Strict MVI — Model-View-Intent)**
+   - Every UI screen/feature MUST follow unidirectional MVI data flow:
+     - `intents.py`: Immutable `Intent` dataclasses representing every user/system action.
+     - `state.py`: Single immutable `State` (`@dataclass(frozen=True)`) representing the entire UI state.
+     - `effects.py`: Immutable one-shot `Effect` dataclasses (toasts, error banners, async work triggers).
+     - `reducer.py`: Pure deterministic function `reduce(state, intent) -> tuple[State, tuple[Effect, ...]]` with zero I/O and zero Qt dependency.
+     - `store.py` / `mvi.py`: `Store` holding current `State`, running `reduce`, notifying subscribers, and executing effects via injected Application use cases.
+     - `views/`: Thin PySide6 widgets that ONLY render `State` and dispatch `Intent`s. Zero business logic, zero direct DB/ONNX/CLI calls.
+   - **FORBIDDEN imports in `presentation`:** `infrastructure`, `composition`, `cv2`, `onnxruntime`, `sqlite3`, `subprocess`.
+
+5. **`src/nelmantrans/composition/`**
+   - The **ONLY** layer allowed to import concrete `infrastructure` adapters and wire them into `application` use cases and `presentation` MVI stores (`container.py`, `main.py`).
+
+## 3. Milestone & Testing Discipline
+- Every milestone MUST include automated tests covering new domain logic, MVI reducers/stores, adapter contracts, and integration smoke checks.
+- Do not bypass, skip, or weaken `tests/unit/test_architecture_boundaries.py`.
+- Before reporting any milestone complete, run `.venv\Scripts\pytest.exe -v` and `.venv\Scripts\ruff.exe check src tests benchmarks` and confirm zero errors.
+
+## 4. Manga Translation Domain Guardrails
+- Validate `agy` outputs against `schemas/manga_page_translation.schema.json` and provide a graceful fallback when output is malformed.
+- Merge `glossary_updates` incrementally (delta merge); never wipe existing series glossary terms on a single-page failure.
+- Cache translations keyed by `sha256` of raw image bytes; always support instant original-image display and Space-key peek toggle.

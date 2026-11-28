@@ -1,0 +1,111 @@
+"""Pure domain entities and value objects for manga translation."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+
+class TextBoxType(StrEnum):
+    """Semantic category of a detected text region."""
+
+    DIALOGUE = "dialogue"
+    SFX = "sfx"
+    NARRATION = "narration"
+    UNKNOWN = "unknown"
+
+
+class GlossaryCategory(StrEnum):
+    """Category of a persistent series glossary entry."""
+
+    CHARACTER = "character"
+    TERM = "term"
+    PLACE = "place"
+    OTHER = "other"
+
+
+@dataclass(frozen=True)
+class BoundingBox:
+    """Axis-aligned pixel bounding box in original image coordinates."""
+
+    x: int
+    y: int
+    width: int
+    height: int
+
+    def __post_init__(self) -> None:
+        if self.width <= 0 or self.height <= 0:
+            raise ValueError(f"BoundingBox dimensions must be positive: {self}")
+
+    @property
+    def x2(self) -> int:
+        return self.x + self.width
+
+    @property
+    def y2(self) -> int:
+        return self.y + self.height
+
+    @property
+    def center_x(self) -> float:
+        return self.x + self.width / 2.0
+
+    @property
+    def center_y(self) -> float:
+        return self.y + self.height / 2.0
+
+
+@dataclass(frozen=True)
+class DetectedBox:
+    """A text region detected locally before translation."""
+
+    id: int
+    bbox: BoundingBox
+    box_type: TextBoxType = TextBoxType.UNKNOWN
+    is_vertical: bool = True
+    confidence: float = 1.0
+
+
+@dataclass(frozen=True)
+class TranslatedBox:
+    """A translated text region paired with its original reading-order ID."""
+
+    id: int
+    box_type: TextBoxType
+    src: str
+    vi: str
+
+
+@dataclass(frozen=True)
+class GlossaryEntry:
+    """Consistent series-level term/character translation rule."""
+
+    src: str
+    vi: str
+    category: GlossaryCategory = GlossaryCategory.OTHER
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class TranslationContext:
+    """Bounded contextual window passed to the translator for a single page."""
+
+    series_id: str
+    series_title: str
+    chapter_id: str
+    chapter_label: str
+    page_index: int
+    glossary: tuple[GlossaryEntry, ...] = ()
+    chapter_summary: str = ""
+    recent_lines: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PageTranslationResult:
+    """Structured translation output produced for a single manga page."""
+
+    page_hash: str
+    boxes: tuple[TranslatedBox, ...] = ()
+    summary: str = ""
+    glossary_updates: tuple[GlossaryEntry, ...] = ()
+    model_used: str = ""
+    warnings: tuple[str, ...] = field(default_factory=tuple)
