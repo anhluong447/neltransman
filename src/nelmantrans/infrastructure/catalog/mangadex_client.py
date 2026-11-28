@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import httpx
 
 from nelmantrans.domain.catalog_models import CatalogQuery, ChapterInfo, MangaSeries
+from nelmantrans.infrastructure.diagnostics.records import log_event
 
 _LOG = logging.getLogger(__name__)
 
@@ -174,9 +175,17 @@ class MangaDexApiClient:
         throttle: bool = True,
     ) -> httpx.Response:
         last_exc: Exception | None = None
+        path = urlparse(url).path.rstrip("/")
+        route = (
+            "image" if not throttle else "feed" if path.endswith("/feed")
+            else "at_home" if "/at-home/server/" in path else "search" if path.endswith("/manga")
+            else "detail"
+        )
         for attempt in range(self._config.max_retries + 1):
             if throttle:
                 self._throttle()
+            started = time.perf_counter()
+            fields = {"attempt": attempt + 1, "route": route, "target": "mangadex"}
             try:
                 resp = self._client.get(
                     url,
@@ -186,8 +195,17 @@ class MangaDexApiClient:
             except httpx.HTTPError as exc:
                 last_exc = exc
                 if attempt >= self._config.max_retries:
+                    log_event(
+                        _LOG, "catalog.http.failed", level=logging.WARNING, exc_info=True,
+                        reason="transport", **fields,
+                    )
                     raise
-                time.sleep(0.2 * (attempt + 1))
+                delay = 0.2 * (attempt + 1)
+                log_event(
+                    _LOG, "catalog.http.retry", level=logging.WARNING,
+                    retry_delay_ms=int(delay * 1000), reason="transport", **fields,
+                )
+                time.sleep(delay)
                 continue
 
             if resp.status_code == 429 and attempt < self._config.max_retries:
@@ -196,9 +214,20 @@ class MangaDexApiClient:
                     delay = max(0.01, min(10.0, float(retry_after)))
                 except ValueError:
                     delay = 1.0
+                log_event(
+                    _LOG, "catalog.http.retry", level=logging.WARNING,
+                    status_code=429, retry_delay_ms=int(delay * 1000),
+                    reason="rate_limit", **fields,
+                )
                 time.sleep(delay)
                 continue
 
+            log_event(
+                _LOG, "catalog.http.finished",
+                level=logging.WARNING if resp.is_error else logging.DEBUG,
+                **fields, status_code=resp.status_code,
+                duration_ms=round((time.perf_counter() - started) * 1000, 2),
+            )
             resp.raise_for_status()
             return resp
 
@@ -274,6 +303,10 @@ class MangaDexApiClient:
             )
             payload = resp.json()
             raw_items = payload.get("data") or ()
+            log_event(
+                _LOG, "catalog.feed.batch", offset=cur_offset, limit=batch_limit,
+                page_count=len(raw_items), total=payload.get("total"),
+            )
             for item in raw_items:
                 attrs = item.get("attributes") or {}
                 rels = item.get("relationships") or ()
@@ -373,10 +406,10 @@ class MangaDexApiClient:
                     },
                     timeout=2.0,
                 )
-            except Exception as exc:
+            except Exception:
                 with self._report_lock:
                     self._report_backoff_until = time.monotonic() + 60.0
-                _LOG.debug("MangaDex@Home report ignored failure for %s: %s", url, exc)
+                log_event(_LOG, "catalog.at_home.report_failed", exc_info=True)
 
         try:
             fut = self._report_executor.submit(_send)
@@ -460,6 +493,9 @@ class MangaDexApiClient:
                 cached_cov = self._cover_mem_images.get(url)
                 if cached_cov is not None:
                     self._cover_mem_images.move_to_end(url)
+                    log_event(
+                        _LOG, "catalog.image.cache", target="cover", cache_status="memory_hit"
+                    )
                     return cached_cov
             if self._cover_dir is not None:
                 key = hashlib.sha256(url.encode("utf-8")).hexdigest()
@@ -468,12 +504,16 @@ class MangaDexApiClient:
                     data = cache_file.read_bytes()
                     with self._mem_lock:
                         self._cover_mem_images[url] = data
+                    log_event(_LOG, "catalog.image.cache", target="cover", cache_status="disk_hit")
                     return data
         else:
             with self._mem_lock:
                 cached_page = self._page_mem_images.get(url)
                 if cached_page is not None:
                     self._page_mem_images.move_to_end(url)
+                    log_event(
+                        _LOG, "catalog.image.cache", target="page", cache_status="memory_hit"
+                    )
                     return cached_page
 
         with self._image_sem:
@@ -490,6 +530,10 @@ class MangaDexApiClient:
 
             data = resp.content
             elapsed_ms = int((time.monotonic() - t0) * 1000)
+            log_event(
+                _LOG, "catalog.image.fetched", target="cover" if is_cover else "page",
+                cache_status="miss", bytes_count=len(data), duration_ms=elapsed_ms,
+            )
             xcache = str(resp.headers.get("X-Cache", "")).strip().upper()
             if not is_cover:
                 self._post_at_home_report(

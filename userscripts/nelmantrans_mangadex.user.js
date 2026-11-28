@@ -73,11 +73,11 @@
         }
       },
       onerror: (err) => {
-        console.debug("[NelManTrans] Bridge offline:", err);
+        console.debug("[NelManTrans] bridge.request.offline");
         if (onFailure) onFailure(err);
       },
       ontimeout: () => {
-        console.debug("[NelManTrans] Bridge timeout");
+        console.debug("[NelManTrans] bridge.request.timeout");
         if (onFailure) onFailure(new Error("Bridge request timeout"));
       },
     });
@@ -87,6 +87,9 @@
     if (retryTimer !== null || retryCount >= MAX_RETRIES) return;
     retryCount += 1;
     const delayMs = 800 * retryCount;
+    console.debug("[NelManTrans] bridge.sync.retry", {
+      attempt: retryCount, retry_delay_ms: delayMs, trace_id: "browser-" + syncSeq,
+    });
     retryTimer = setTimeout(() => {
       retryTimer = null;
       const latest = parseLocation();
@@ -100,6 +103,8 @@
     if (inFlightChapterId === chapterId) return;
 
     const mySeq = ++syncSeq;
+    const traceId = "browser-" + mySeq;
+    console.debug("[NelManTrans] bridge.sync.started", {trace_id: traceId});
     inFlightChapterId = chapterId;
     if (retryTimer !== null) {
       clearTimeout(retryTimer);
@@ -158,8 +163,18 @@
           source_language: sourceLang,
           original_language: origLang,
         },
-        () => {
+        (response) => {
           if (mySeq === syncSeq) {
+            let requestId = "";
+            try {
+              const candidate = JSON.parse(response.responseText || "{}").request_id;
+              if (typeof candidate === "string" && /^bridge-[a-f0-9]{32}$/.test(candidate)) {
+                requestId = candidate;
+              }
+            } catch { /* Older bridge versions may omit a structured response. */ }
+            console.debug("[NelManTrans] bridge.sync.completed", {
+              trace_id: traceId, request_id: requestId,
+            });
             inFlightChapterId = null;
             retryCount = 0;
             lastSyncedChapterId = chapterId;
@@ -181,8 +196,10 @@
           scheduleRetry(chapterId);
         }
       );
-    } catch (e) {
-      console.debug("[NelManTrans] Sync failed:", e);
+    } catch {
+      console.debug("[NelManTrans] bridge.sync.failed", {
+        trace_id: traceId, reason: "upstream",
+      });
       if (inFlightChapterId === chapterId) {
         inFlightChapterId = null;
       }
