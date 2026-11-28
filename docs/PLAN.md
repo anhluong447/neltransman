@@ -8,7 +8,8 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
 > - `main` chỉ giữ bản release (hiện tại chỉ có `README.md` rỗng). `develop` hiện là nền tảng **M0** đã hoàn thiện.
 > - Từ **M1** trở đi, mỗi milestone bắt buộc phải tách nhánh riêng từ `develop` (đặt tên `m<n>-<slug>`, ví dụ `m1-agy-translator`).
 > - Trong nhánh milestone, **commit và push thường xuyên ngay sau mỗi feature/sub-task hoàn chỉnh** (kèm test tương ứng).
-> - Sau khi xong code + test của mỗi `M<n>`, **bắt buộc thực hiện bước Brainstorm & Kiểm chứng hậu-Milestone** (rà soát Clean Architecture/MVI, edge cases, test tương tác/smoke thật, cập nhật lại plan cho `M<n+1>` nếu cần) rồi **mới được merge vào `develop`** và đẩy lên `origin/develop`.
+> - Sau khi xong code + test của mỗi `M<n>`, **bắt buộc thực hiện bước Brainstorm & Kiểm chứng hậu-Milestone** (rà soát Clean Architecture/MVI, edge cases, test tương tác/smoke thật, cập nhật lại plan cho `M<n+1>` nếu cần).
+> - **Quy trình MR chuẩn (từ M3 trở đi):** Đẩy đầy đủ nhánh `m<n>-<slug>` lên `origin` → **tạo Pull Request (MR) vào `develop` với tiêu đề & mô tả đầy đủ** → chỉ merge PR vào `develop` khi toàn bộ `pytest` + `ruff` pass ổn định.
 
 ---
 
@@ -145,6 +146,10 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
 
 ### Tiêu chí hoàn thành
 - Render đọc mượt tiếng Việt cả bong bóng dọc lẫn chữ đè nền; test M0–M3 pass 100%.
+- **M3 Post-Milestone Brainstorm & Audit (Đã kiểm chứng):**
+  - Kiểm tra ảnh render thật phát hiện `comicbd.ttf` trên Windows thiếu 48 glyph tiếng Việt (`ơ, ư, ả, ạ...`) gây ô vuông tofu dù `getbbox()` vẫn khác `None`. Đã thêm bộ kiểm tra `.notdef` (`\uffff`) trong `load_comic_font` + unit test phủ toàn bộ bảng chữ cái có dấu (`segoeuib.ttf`, `tahomabd.ttf`, `arialbd.ttf` đều pass 0 tofu).
+  - Phát hiện thêm lỗi bẻ giữa từ (`Asam / i`) ở bong bóng hẹp và đã sửa `_wrap_words_to_width(..., allow_word_split=False)` để ưu tiên giảm cỡ chữ trước khi buộc cắt từ.
+  - **Lưu ý cho M4/M5:** SQLite cache đã lưu cả `page_detections` lẫn `page_translations`, giúp `EditBoxTranslationUseCase` và `RetranslatePageUseCase` ở M4/M5 không phải chạy lại ONNX detection.
 
 ---
 

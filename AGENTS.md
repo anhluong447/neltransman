@@ -50,7 +50,10 @@ Automated AST boundary enforcement lives in `tests/unit/test_architecture_bounda
   - Starting from `M1` onward, **EVERY milestone MUST be developed on its own dedicated branch cut from `develop`** using the naming convention `m<n>-<slug>` (e.g., `m1-agy-translator`, `m2-detector-som`).
   - **NEVER** commit milestone implementation work directly to `develop` or `main`.
   - **Frequent Feature Commits & Pushes:** Inside a milestone branch `m<n>-<slug>`, commit and push frequently after completing each discrete feature/sub-task (`feat(...)`, `test(...)`, `fix(...)`) so progress is incremental, reviewable, and safely backed up on `origin`.
-  - A milestone branch may **ONLY** be merged into `develop` after every checklist item and exit criterion for that milestone in `docs/PLAN.md` is complete, all tests/lint pass stably, and the Post-Milestone Brainstorm Checkpoint below is completed.
+  - **PR / Merge Request Workflow (M3+):** Once all checklist items, exit criteria, tests/lint, and the Post-Milestone Brainstorm Checkpoint are complete on `m<n>-<slug>`:
+    1. Push all commits to `origin/m<n>-<slug>`.
+    2. Open a Pull Request (MR) into `develop` with a full descriptive title (e.g., `feat(m3): Adaptive Vietnamese renderer and SQLite WAL storage`) and structured summary (changes, brainstorm findings, test results).
+    3. Merge into `develop` via the PR (`gh pr merge`) once checks pass — never silently merge locally without an MR unless `gh` is unavailable and the user approves a local `--no-ff` merge.
 - **Post-Milestone Brainstorm & Verification Checkpoint:**
   - After finishing each milestone `M<n>` and passing its test suite, pause to run an explicit **Brainstorm & Audit Checkpoint** before merging into `develop`:
     1. Re-verify Clean Architecture + MVI boundaries, edge cases, and real/interactive smoke behavior.
