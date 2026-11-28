@@ -246,10 +246,13 @@ def reduce_reader(
             return state, ()
 
         tr = intent.artifact.translation
+        det = intent.artifact.detection
         has_total_failure = not tr.boxes and bool(tr.warnings)
         updated = replace(
             page,
             translated_bytes=intent.artifact.rendered_image_bytes,
+            detected_boxes=det.boxes,
+            image_size=(det.image_width, det.image_height),
             boxes=tr.boxes,
             status=PageStatus.ERROR if has_total_failure else PageStatus.READY,
             from_cache=intent.artifact.from_cache,

@@ -12,6 +12,7 @@ from nelmantrans.application.catalog_use_cases import (
     SearchMangaUseCase,
 )
 from nelmantrans.application.use_cases import UpdateGlossaryUseCase
+from nelmantrans.domain.models import GlossaryEntry
 from nelmantrans.presentation.app.effects import (
     AppEffect,
     DispatchLoadChapterToReaderEffect,
@@ -37,7 +38,8 @@ from nelmantrans.presentation.app.intents import (
 from nelmantrans.presentation.app.reducer import reduce_app
 from nelmantrans.presentation.app.state import AppState
 from nelmantrans.presentation.mvi import Store
-from nelmantrans.presentation.reader.intents import LoadChapterIntent
+from nelmantrans.presentation.reader.intents import LoadChapterIntent, SwitchModeIntent
+from nelmantrans.presentation.reader.state import ReaderMode
 from nelmantrans.presentation.reader.store import ReaderStore
 
 
@@ -69,6 +71,16 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         self._ui_invoker = ui_invoker or (lambda fn: fn())
         self._executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="app_io")
         self.register_effect_handler(self._handle_effect)
+
+    def get_glossary(self, series_id: str) -> tuple[GlossaryEntry, ...]:
+        """Public accessor for series glossary entries."""
+        return self._glossary_uc.get_glossary(series_id)
+
+    def upsert_glossary(
+        self, series_id: str, entry: GlossaryEntry
+    ) -> tuple[GlossaryEntry, ...]:
+        """Insert or update a series glossary entry without exposing internal use cases."""
+        return self._glossary_uc.upsert_entries(series_id, (entry,))
 
     def _run_on_ui(self, fn: Callable[[], None]) -> None:
         self._ui_invoker(fn)
@@ -160,6 +172,11 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     glossary=glossary,
                 )
             )
+            try:
+                desired_mode = ReaderMode(self.state.settings.default_reader_mode)
+                self._reader_store.dispatch(SwitchModeIntent(desired_mode))
+            except ValueError:
+                pass
             return
 
         if isinstance(effect, ShowInfoBannerEffect):

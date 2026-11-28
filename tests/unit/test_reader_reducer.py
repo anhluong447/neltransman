@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from nelmantrans.application.dtos import JobPriority, TranslatedPageArtifact
 from nelmantrans.domain.models import (
+    BoundingBox,
+    DetectedBox,
     GlossaryCategory,
     GlossaryEntry,
     PageTranslationResult,
@@ -68,11 +70,12 @@ def test_navigation_peek_sidebar_edit_and_retranslate_transitions() -> None:
         LoadChapterIntent("s1", "Manga", "c1", "Ch.1", (b"p0", b"p1")),
     )
 
-    # Complete page 0
+    # Complete page 0 (including detected boxes & dimensions for bubble hit-testing)
+    det_box = DetectedBox(id=1, bbox=BoundingBox(20, 30, 80, 90))
     art0 = TranslatedPageArtifact(
         page_hash=s0.pages[0].page_hash,
         rendered_image_bytes=b"tr-p0",
-        detection=DetectionOutput(boxes=()),
+        detection=DetectionOutput(boxes=(det_box,), image_width=400, image_height=600),
         translation=PageTranslationResult(
             page_hash=s0.pages[0].page_hash,
             boxes=(TranslatedBox(id=1, box_type=TextBoxType.DIALOGUE, src="jp", vi="Xin chào"),),
@@ -81,6 +84,8 @@ def test_navigation_peek_sidebar_edit_and_retranslate_transitions() -> None:
     )
     s1, _ = reduce_reader(s0, PageTranslationCompletedIntent(0, art0))
     assert s1.pages[0].status == PageStatus.READY
+    assert s1.pages[0].detected_boxes == (det_box,)
+    assert s1.pages[0].image_size == (400, 600)
     assert s1.chapter_summary == "Mở đầu"
 
     # Peek original & sidebar

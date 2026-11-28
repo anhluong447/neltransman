@@ -5,7 +5,6 @@ from __future__ import annotations
 from io import BytesIO
 from pathlib import Path
 
-from nelmantrans.presentation.views.main_window import MainWindow
 from PIL import Image
 
 from nelmantrans.application.catalog_use_cases import (
@@ -39,6 +38,7 @@ from nelmantrans.domain.models import (
 from nelmantrans.domain.ports import DetectionOutput
 from nelmantrans.presentation.app import AppScreen, AppStore, SearchMangaIntent
 from nelmantrans.presentation.reader import ReaderStore
+from nelmantrans.presentation.views.main_window import MainWindow
 from nelmantrans.presentation.views.reader_window import QtUiInvoker
 
 

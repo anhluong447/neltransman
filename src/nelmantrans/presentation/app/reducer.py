@@ -27,8 +27,10 @@ from nelmantrans.presentation.app.intents import (
     FilterDetailLanguageIntent,
     LibraryLoadedIntent,
     NavigateScreenIntent,
+    NextChapterIntent,
     OpenMangaDetailIntent,
     OpenRemoteChapterIntent,
+    PrevChapterIntent,
     RefreshLibraryIntent,
     RemoteChapterFailedIntent,
     RemoteChapterLoadedIntent,
@@ -204,6 +206,29 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
         if target == AppScreen.DETAIL and state.selected_detail is None:
             target = AppScreen.EXPLORE
         return replace(state, screen=target), (LoadLibraryAndHistoryEffect(),)
+
+    if isinstance(intent, (NextChapterIntent, PrevChapterIntent)):
+        if state.active_chapter is None or not state.active_chapter_list:
+            return state, ()
+        readable = [c for c in state.active_chapter_list if c.is_readable]
+        cur_idx = next(
+            (i for i, c in enumerate(readable) if c.chapter_id == state.active_chapter.chapter_id),
+            -1,
+        )
+        if cur_idx == -1:
+            return state, ()
+        delta = 1 if isinstance(intent, NextChapterIntent) else -1
+        target_idx = cur_idx + delta
+        if not (0 <= target_idx < len(readable)):
+            edge = "cuối" if delta > 0 else "đầu"
+            return state, (
+                ShowInfoBannerEffect("info", "Chương truyện", f"Đã ở chương {edge} danh sách"),
+            )
+        next_ch = readable[target_idx]
+        return (
+            replace(state, chapter_loading=True, last_error=""),
+            (DownloadChapterEffect(chapter=next_ch, initial_index=0),),
+        )
 
     if isinstance(intent, ClearErrorIntent):
         return replace(state, last_error=""), ()
