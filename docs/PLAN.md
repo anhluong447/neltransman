@@ -267,6 +267,26 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
 
 ---
 
+## Giai đoạn 4 — Chẩn đoán vận hành M11
+
+- **M11 (`m11-diagnostics`)** thêm log có cấu trúc vào terminal và file JSONL xoay
+  vòng, bảng Chẩn đoán trong Reader, truy vết từ catalog hoặc bridge qua scheduler
+  đến xử lý trang và SQLite, cùng gói ZIP đã lọc dữ liệu.
+- Kế hoạch chi tiết nằm trong [plan M11](superpowers/plans/2026-11-28-m11-diagnostics.md).
+
+### Kiểm chứng hậu milestone M11
+
+- Windows, Qt offscreen và encoding mặc định. Pytest đạt **96 pass, 1 skip**.
+  Ruff đạt. Các bài E2E catalog và bridge dùng fixture HTTP, ONNX thực và adapter
+  dịch giả lập. Bảng Chẩn đoán phản hồi đến hết lượt thử 10.000 sự kiện.
+- Wheel build ngoại tuyến và nạp ngoài checkout. Entry point mở/đóng ứng dụng
+  thành công, ghi log khởi động, lưu trữ và shutdown đúng thư mục dữ liệu.
+- Review độc lập kiểm tra log riêng tư, giới hạn khi stderr nghẽn, chẩn đoán lỗi
+  riêng từng ảnh và từng lần sửa box. Các ca hồi quy này đã chạy qua.
+- Bài kiểm thử MangaDex live yêu cầu kết nối ngoài. Lần chạy bổ sung gặp
+  `WinError 10013` khi kết nối qua HTTPX. Chưa đánh giá lượt dịch qua dịch vụ
+  `agy` thực trong môi trường này.
+
 ## Phụ lục: Kết quả Phase 0 Benchmark (M0)
 
 Đã chạy thực tế trên `benchmarks/data/sample_page_01_som.jpg` (6 box) và `sample_page_02_som.jpg` (4 box) bằng `benchmarks/bench_agy_manga.py` với `gemini-3.8-flash-low` (`--effort low`, `--disable-slash-commands`, `--json-schema`, `--add-dir`).

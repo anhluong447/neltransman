@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from time import perf_counter
 
 from nelmantrans.application.catalog_use_cases import (
     GetMangaDetailUseCase,
@@ -11,6 +14,7 @@ from nelmantrans.application.catalog_use_cases import (
     ManageLibraryUseCase,
     SearchMangaUseCase,
 )
+from nelmantrans.application.diagnostic_context import bind_diagnostic_context, log_event
 from nelmantrans.application.use_cases import UpdateGlossaryUseCase
 from nelmantrans.domain.models import GlossaryEntry
 from nelmantrans.presentation.app.effects import (
@@ -47,6 +51,8 @@ from nelmantrans.presentation.reader.intents import (
 )
 from nelmantrans.presentation.reader.state import ReaderMode
 from nelmantrans.presentation.reader.store import ReaderStore
+
+_LOG = logging.getLogger(__name__)
 
 
 class AppStore(Store[AppState, AppIntent, AppEffect]):
@@ -98,7 +104,61 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
     def _run_on_ui(self, fn: Callable[[], None]) -> None:
         if self._closed:
             return
-        self._ui_invoker(fn)
+        context = copy_context()
+        self._ui_invoker(lambda: context.run(fn))
+
+    def dispatch(self, intent: AppIntent) -> AppState:
+        previous = self.state
+        result = super().dispatch(intent)
+        if previous.screen != result.screen:
+            log_event(_LOG, "app.navigation.changed", screen=result.screen.value)
+        if isinstance(intent, (ExploreLoadedIntent, ExploreFailedIntent)):
+            current = previous.search_request_id
+            operation = "search"
+        elif isinstance(intent, (DetailLoadedIntent, DetailFailedIntent)):
+            current = previous.detail_request_id
+            operation = "detail"
+        elif isinstance(intent, (RemoteChapterLoadedIntent, RemoteChapterFailedIntent)):
+            current = previous.chapter_request_id
+            operation = "chapter"
+        else:
+            return result
+        fields = {
+            "intent": type(intent).__name__, "request_id": f"{operation}-{intent.request_id}",
+        }
+        if current != intent.request_id:
+            log_event(_LOG, "app.request.ignored", reason="stale", **fields)
+        else:
+            log_event(_LOG, "app.request.applied", **fields)
+        return result
+
+    def _submit(
+        self, fn: Callable[[], None], operation: str, request_id: int | None = None
+    ) -> None:
+        context = copy_context()
+
+        def work() -> None:
+            fields = {"request_id": f"{operation}-{request_id}"} if request_id is not None else {}
+            if fields:
+                fields["trace_id"] = fields["request_id"]
+            with bind_diagnostic_context(**fields):
+                started = perf_counter()
+                log_event(_LOG, "app.request.started", operation=operation)
+                try:
+                    fn()
+                except Exception:
+                    log_event(
+                        _LOG, "app.request.failed", level=logging.ERROR, exc_info=True,
+                        operation=operation,
+                    )
+                    raise
+                finally:
+                    log_event(
+                        _LOG, "app.request.finished", operation=operation,
+                        duration_ms=round((perf_counter() - started) * 1000, 2),
+                    )
+
+        self._executor.submit(context.run, work)
 
     def _handle_effect(self, effect: AppEffect) -> None:
         if self._closed:
@@ -107,10 +167,12 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         if isinstance(effect, RunSearchEffect):
             def _work_search() -> None:
                 if self._closed or effect.request_id != self.state.search_request_id:
+                    log_event(_LOG, "app.request.ignored", reason="stale_search")
                     return
                 try:
                     items = self._search_uc.execute(effect.query)
                 except Exception as exc:
+                    log_event(_LOG, "app.request.failed", level=logging.ERROR, exc_info=True)
                     msg = str(exc)
                     self._run_on_ui(
                         lambda m=msg: self.dispatch(
@@ -124,12 +186,13 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     )
                 )
 
-            self._executor.submit(_work_search)
+            self._submit(_work_search, "search", effect.request_id)
             return
 
         if isinstance(effect, FetchDetailEffect):
             def _work_detail() -> None:
                 if self._closed or effect.request_id != self.state.detail_request_id:
+                    log_event(_LOG, "app.request.ignored", reason="stale_detail")
                     return
                 try:
                     detail = self._detail_uc.execute(
@@ -142,6 +205,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                         else ""
                     )
                 except Exception as exc:
+                    log_event(_LOG, "app.request.failed", level=logging.ERROR, exc_info=True)
                     msg = str(exc)
                     self._run_on_ui(
                         lambda m=msg: self.dispatch(
@@ -157,7 +221,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     )
                 )
 
-            self._executor.submit(_work_detail)
+            self._submit(_work_detail, "detail", effect.request_id)
             return
 
         if isinstance(effect, ToggleBookmarkEffect):
@@ -171,7 +235,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     )
                 )
 
-            self._executor.submit(_work_bookmark)
+            self._submit(_work_bookmark, "bookmark")
             return
 
         if isinstance(effect, LoadLibraryAndHistoryEffect):
@@ -186,16 +250,18 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     )
                 )
 
-            self._executor.submit(_work_library)
+            self._submit(_work_library, "library")
             return
 
         if isinstance(effect, DownloadChapterEffect):
             def _work_download() -> None:
                 if self._closed or effect.request_id != self.state.chapter_request_id:
+                    log_event(_LOG, "app.request.ignored", reason="stale_chapter")
                     return
                 try:
                     loaded = self._load_chapter_uc.execute(effect.chapter)
                 except Exception as exc:
+                    log_event(_LOG, "app.request.failed", level=logging.ERROR, exc_info=True)
                     msg = str(exc)
                     self._run_on_ui(
                         lambda m=msg: self.dispatch(
@@ -204,6 +270,10 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     )
                     return
                 page_errors = tuple(sorted(getattr(loaded, "page_errors", {}).items()))
+                log_event(
+                    _LOG, "app.chapter.downloaded", chapter_id=effect.chapter.chapter_id,
+                    page_count=len(loaded.page_images), missing_count=len(page_errors),
+                )
                 self._run_on_ui(
                     lambda res=loaded, pe=page_errors: self.dispatch(
                         RemoteChapterLoadedIntent(
@@ -217,16 +287,20 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     )
                 )
 
-            self._executor.submit(_work_download)
+            self._submit(_work_download, "chapter", effect.request_id)
             return
 
         if isinstance(effect, SaveReadingProgressEffect):
             def _work_progress() -> None:
                 if self._closed:
                     return
-                self._library_uc.save_progress(effect.progress)
+                with bind_diagnostic_context(
+                    chapter_id=effect.progress.chapter_id, page_index=effect.progress.page_index,
+                ):
+                    self._library_uc.save_progress(effect.progress)
+                    log_event(_LOG, "app.progress.saved")
 
-            self._executor.submit(_work_progress)
+            self._submit(_work_progress, "progress")
             return
 
         if isinstance(effect, SaveSettingsEffect):
@@ -241,7 +315,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                             assert self._settings_saver is not None
                             self._settings_saver(s)
 
-                    self._executor.submit(_work_settings)
+                    self._submit(_work_settings, "settings")
             return
 
         if isinstance(effect, SaveSeriesDirectionEffect):
@@ -251,7 +325,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                         assert self._direction_saver is not None
                         self._direction_saver(effect.series_id, effect.direction)
 
-                self._executor.submit(_work_dir)
+                self._submit(_work_dir, "reading_direction")
             return
 
         if isinstance(effect, DispatchLoadChapterToReaderEffect):
@@ -260,6 +334,12 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
             series_title = series.title if series else "MangaDex"
             direction = effect.reading_direction
             glossary = self._glossary_uc.get_glossary(series_id)
+            log_event(
+                _LOG, "app.chapter.handoff", level=logging.INFO,
+                chapter_id=effect.chapter.chapter_id,
+                page_count=len(effect.page_images), page_index=effect.initial_index,
+                reading_direction=direction,
+            )
             src_lang = effect.chapter.language.strip() or effect.fallback_source_language or "auto"
             self._reader_store.dispatch(
                 LoadChapterIntent(

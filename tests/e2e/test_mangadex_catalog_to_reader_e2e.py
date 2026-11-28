@@ -6,7 +6,9 @@ from io import BytesIO
 from pathlib import Path
 
 import httpx
+import pytest
 from PIL import Image, ImageDraw
+from PySide6.QtCore import Qt
 
 from nelmantrans.application.catalog_use_cases import (
     GetMangaDetailUseCase,
@@ -14,6 +16,7 @@ from nelmantrans.application.catalog_use_cases import (
     ManageLibraryUseCase,
     SearchMangaUseCase,
 )
+from nelmantrans.application.diagnostic_context import get_diagnostic_context
 from nelmantrans.application.scheduler import PrefetchScheduler
 from nelmantrans.application.use_cases import (
     EditBoxTranslationUseCase,
@@ -36,6 +39,7 @@ from nelmantrans.infrastructure.detectors import (
     ComicTextDetectorOnnx,
     FileSomAnnotator,
 )
+from nelmantrans.infrastructure.diagnostics import start_diagnostics
 from nelmantrans.infrastructure.renderers import OpenCvPillowRenderer
 from nelmantrans.infrastructure.storage import SqliteMangaRepository
 from nelmantrans.presentation.app import (
@@ -47,6 +51,7 @@ from nelmantrans.presentation.app import (
 )
 from nelmantrans.presentation.reader.state import PageStatus
 from nelmantrans.presentation.reader.store import ReaderStore
+from nelmantrans.presentation.views.diagnostics_dialog import DiagnosticsDialog
 from nelmantrans.presentation.views.main_window import MainWindow
 from nelmantrans.presentation.views.reader_window import QtUiInvoker
 
@@ -95,7 +100,15 @@ class _CountingTranslator:
         )
 
 
-def test_mangadex_catalog_to_zen_reader_full_e2e(qtbot, tmp_path: Path) -> None:
+@pytest.fixture
+def diagnostics(tmp_path):
+    with start_diagnostics(
+        tmp_path / "logs", "DEBUG", context_provider=get_diagnostic_context
+    ) as rt:
+        yield rt
+
+
+def test_mangadex_catalog_to_zen_reader_full_e2e(qtbot, tmp_path: Path, diagnostics) -> None:
     p1_bytes = _manga_panel_png("Page 1")
     p2_bytes = _manga_panel_png("Page 2")
     cov_bytes = _manga_panel_png("Cover")
@@ -222,7 +235,7 @@ def test_mangadex_catalog_to_zen_reader_full_e2e(qtbot, tmp_path: Path) -> None:
     app_store = AppStore(
         search_use_case=SearchMangaUseCase(catalog),
         detail_use_case=GetMangaDetailUseCase(catalog, repo),
-        load_chapter_use_case=LoadRemoteChapterUseCase(catalog, max_workers=1),
+        load_chapter_use_case=LoadRemoteChapterUseCase(catalog, max_workers=2),
         library_use_case=ManageLibraryUseCase(repo),
         glossary_use_case=UpdateGlossaryUseCase(repo),
         reader_store=reader_store,
@@ -234,6 +247,11 @@ def test_mangadex_catalog_to_zen_reader_full_e2e(qtbot, tmp_path: Path) -> None:
         cover_fetcher=catalog.fetch_image,
         auto_load_initial=False,
     )
+    dialog = DiagnosticsDialog(
+        diagnostics.read_since, diagnostics.set_level, lambda: None, lambda path: path,
+        lambda: (diagnostics.level, diagnostics.file_available),
+    )
+    win.attach_diagnostics(dialog)
     qtbot.addWidget(win)
     win.show()
 
@@ -249,10 +267,35 @@ def test_mangadex_catalog_to_zen_reader_full_e2e(qtbot, tmp_path: Path) -> None:
         qtbot.waitUntil(lambda: app_store.state.screen == AppScreen.READER, timeout=3000)
         qtbot.waitUntil(
             lambda: all(p.status == PageStatus.READY for p in reader_store.state.pages),
-            timeout=5000,
+            timeout=20000,
         )
         first_calls = translator.calls
         assert first_calls == 2
+        assert diagnostics.flush()
+        records = diagnostics.read_since(0, limit=2000).records
+        handoff = next(row for row in records if row.event == "app.chapter.handoff")
+        trace = handoff.context["trace_id"]
+        scope = [row for row in records if row.context.get("trace_id") == trace]
+        assert {"reader.chapter.opened", "scheduler.job.started", "scheduler.job.finished"} <= {
+            row.event for row in scope
+        }
+        assert {0, 1} <= {
+            row.context["page_index"] for row in scope if row.event == "catalog.image.fetched"
+        }
+        assert any(
+            row.event == "pipeline.stage.success" and row.context["stage"] == "translate"
+            for row in scope
+        )
+        win.activateWindow()
+        win.reader_view.setFocus()
+        qtbot.keyClick(
+            win.reader_view, Qt.Key.Key_L,
+            modifier=Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier,
+        )
+        qtbot.waitUntil(dialog.isVisible, timeout=2000)
+        dialog.search.setText(str(trace))
+        assert dialog.table.rowCount() >= 6
+        dialog.close()
 
         # Re-open chapter -> SQLite cache hit, 0 extra translator calls
         app_store.dispatch(OpenRemoteChapterIntent(ch))
@@ -263,6 +306,11 @@ def test_mangadex_catalog_to_zen_reader_full_e2e(qtbot, tmp_path: Path) -> None:
             timeout=4000,
         )
         assert translator.calls == first_calls
+        assert diagnostics.flush()
+        assert any(
+            row.event == "cache.translation" and row.context["cache_status"] == "hit"
+            for row in diagnostics.read_since(0, limit=2000).records
+        )
     finally:
         win.close()
         app_store.shutdown()

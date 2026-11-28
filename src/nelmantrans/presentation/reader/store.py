@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from uuid import uuid4
 
+from nelmantrans.application.diagnostic_context import (
+    bind_diagnostic_context,
+    get_diagnostic_context,
+    log_event,
+)
 from nelmantrans.application.dtos import PageInput
 from nelmantrans.application.scheduler import PrefetchScheduler
 from nelmantrans.application.use_cases import (
@@ -33,6 +41,8 @@ from nelmantrans.presentation.reader.intents import (
 from nelmantrans.presentation.reader.reducer import reduce_reader
 from nelmantrans.presentation.reader.state import ReaderState
 
+_LOG = logging.getLogger(__name__)
+
 
 class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
     """Concrete MVI Store wiring reader side-effects and off-state image store."""
@@ -58,6 +68,7 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
         self.image_store = image_store or PageImageStore()
         self._io_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="reader_io")
         self._closed = False
+        self._chapter_trace = ""
         self.register_effect_handler(self._handle_effect)
 
     def get_page_bytes(self, page_hash: str, *, translated: bool = False) -> bytes | None:
@@ -68,6 +79,13 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
 
     def dispatch(self, intent: ReaderIntent) -> ReaderState:
         if isinstance(intent, LoadChapterIntent):
+            trace = get_diagnostic_context().get("trace_id")
+            self._chapter_trace = str(trace or f"reader-{uuid4().hex}")
+            log_event(
+                _LOG, "reader.chapter.opened", level=logging.INFO, trace_id=self._chapter_trace,
+                chapter_id=intent.chapter_id, page_count=len(intent.page_images),
+                page_index=intent.initial_index, reading_direction=intent.reading_direction,
+            )
             for raw in intent.page_images:
                 if raw:
                     self.image_store.put_original(hashlib.sha256(raw).hexdigest(), raw)
@@ -76,12 +94,43 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
                 self.image_store.put_translated(
                     intent.artifact.page_hash, intent.artifact.rendered_image_bytes
                 )
-        return super().dispatch(intent)
+        previous = self.state
+        result = super().dispatch(intent)
+        if isinstance(intent, (PageTranslationCompletedIntent, PageTranslationFailedIntent)):
+            log_event(
+                _LOG, "reader.page.result", chapter_id=intent.chapter_id,
+                page_index=intent.page_index, generation=intent.generation,
+                outcome="ignored" if result is previous else (
+                    "failed" if isinstance(intent, PageTranslationFailedIntent) else "applied"
+                ),
+            )
+        elif previous.current_index != result.current_index:
+            log_event(
+                _LOG, "reader.page.navigated", trace_id=self._chapter_trace,
+                chapter_id=result.chapter_id, page_index=result.current_index,
+            )
+        return result
 
     def _run_on_ui(self, fn: Callable[[], None]) -> None:
         if self._closed:
             return
-        self._ui_invoker(fn)
+        context = copy_context()
+        self._ui_invoker(lambda: context.run(fn))
+
+    def _submit(self, fn: Callable[[], None], operation: str) -> None:
+        context = copy_context()
+
+        def work() -> None:
+            try:
+                fn()
+            except Exception:
+                log_event(
+                    _LOG, "reader.operation.failed", level=logging.ERROR, exc_info=True,
+                    operation=operation,
+                )
+                raise
+
+        self._io_executor.submit(context.run, work)
 
     def _handle_effect(self, effect: ReaderEffect) -> None:
         if self._closed:
@@ -94,6 +143,11 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
         if isinstance(effect, TranslatePageEffect):
             orig = self.image_store.get_original(effect.page_hash)
             if not orig:
+                log_event(
+                    _LOG, "reader.page.unavailable", level=logging.WARNING,
+                    trace_id=self._chapter_trace, chapter_id=effect.chapter_id,
+                    page_index=effect.page_index, reason="original_missing",
+                )
                 self._run_on_ui(
                     lambda: self.dispatch(
                         PageTranslationFailedIntent(
@@ -117,6 +171,8 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
                 source_language=effect.source_language,
                 reading_direction=effect.reading_direction,
                 recent_lines=effect.recent_lines,
+                trace_id=self._chapter_trace,
+                generation=effect.generation,
             )
             fut = self._scheduler.submit(
                 page_input,
@@ -133,21 +189,22 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
             ) -> None:
                 if self._closed or done_fut.cancelled():
                     return
-                try:
-                    artifact = done_fut.result()
-                except Exception as exc:
-                    err_msg = str(exc)
+                with bind_diagnostic_context(trace_id=page_input.trace_id):
+                    try:
+                        artifact = done_fut.result()
+                    except Exception as exc:
+                        err_msg = str(exc)
+                        self._run_on_ui(
+                            lambda m=err_msg: self.dispatch(
+                                PageTranslationFailedIntent(idx, m, chapter_id=cid, generation=gen)
+                            )
+                        )
+                        return
                     self._run_on_ui(
-                        lambda m=err_msg: self.dispatch(
-                            PageTranslationFailedIntent(idx, m, chapter_id=cid, generation=gen)
+                        lambda a=artifact: self.dispatch(
+                            PageTranslationCompletedIntent(idx, a, chapter_id=cid, generation=gen)
                         )
                     )
-                    return
-                self._run_on_ui(
-                    lambda a=artifact: self.dispatch(
-                        PageTranslationCompletedIntent(idx, a, chapter_id=cid, generation=gen)
-                    )
-                )
 
             fut.add_done_callback(_on_done)
             return
@@ -177,6 +234,12 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
                         reading_direction=effect.reading_direction,
                     )
                 except Exception as exc:
+                    log_event(
+                        _LOG, "reader.operation.failed", level=logging.ERROR,
+                        operation="edit_box", chapter_id=effect.chapter_id,
+                        page_index=effect.page_index, generation=effect.generation,
+                        exc_info=True,
+                    )
                     msg = str(exc)
                     self._run_on_ui(
                         lambda m=msg: self.dispatch(
@@ -200,7 +263,8 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
                     )
                 )
 
-            self._io_executor.submit(_work_edit)
+            with bind_diagnostic_context(trace_id=self._chapter_trace):
+                self._submit(_work_edit, "edit_box")
             return
 
         if isinstance(effect, UpsertGlossaryEffect):
@@ -213,7 +277,7 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
                 )
                 self._run_on_ui(lambda e=merged: self.dispatch(GlossaryLoadedIntent(e)))
 
-            self._io_executor.submit(_work_upsert)
+            self._submit(_work_upsert, "upsert_glossary")
             return
 
         if isinstance(effect, LoadGlossaryEffect):
@@ -224,7 +288,7 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
                 entries = self._glossary_use_case.get_glossary(effect.series_id)
                 self._run_on_ui(lambda e=entries: self.dispatch(GlossaryLoadedIntent(e)))
 
-            self._io_executor.submit(_work_load_gl)
+            self._submit(_work_load_gl, "load_glossary")
             return
 
         if isinstance(effect, ShowToastEffect):

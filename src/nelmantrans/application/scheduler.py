@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import itertools
+import logging
 import queue
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+from time import perf_counter
 
+from nelmantrans.application.diagnostic_context import bind_diagnostic_context, log_event
 from nelmantrans.application.dtos import JobPriority, PageInput, TranslatedPageArtifact
 from nelmantrans.application.use_cases import TranslatePageUseCase
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(order=True)
@@ -24,6 +29,17 @@ class _QueuedTask:
     future: Future[TranslatedPageArtifact] = field(compare=False, default_factory=Future)
     cancelled: threading.Event = field(compare=False, default_factory=threading.Event)
     is_stop: bool = field(compare=False, default=False)
+    queued_at: float = field(compare=False, default_factory=perf_counter)
+
+    def diagnostics(self) -> dict[str, str | int]:
+        assert self.page is not None
+        return {
+            "job_id": f"page-{self.seq}",
+            "trace_id": self.page.trace_id or f"page-{self.seq}",
+            "chapter_id": self.page.chapter_id,
+            "page_index": self.page.page_index,
+            "generation": self.page.generation,
+        }
 
 
 def _make_task_key(page: PageInput) -> tuple[str, str, str, str]:
@@ -55,7 +71,9 @@ class PrefetchScheduler:
         self._inflight_by_key: dict[tuple[str, str, str, str], _QueuedTask] = {}
         self._active_chapter_id: str | None = None
         self._stopped = False
-        self._worker = threading.Thread(target=self._run_loop, daemon=True)
+        self._worker = threading.Thread(
+            target=self._run_loop, name="translation_scheduler", daemon=True
+        )
         self._worker.start()
 
     def set_active_chapter(self, chapter_id: str) -> int:
@@ -70,6 +88,7 @@ class PrefetchScheduler:
                         task.future.cancel()
                     del self._pending_by_key[key]
                     cancelled_count += 1
+                    self._log_job("cancelled", task, reason="chapter_switch")
         return cancelled_count
 
     def submit(
@@ -84,6 +103,7 @@ class PrefetchScheduler:
         key = _make_task_key(page)
         with self._lock:
             if self._stopped:
+                log_event(_LOG, "scheduler.job.rejected", reason="shutdown")
                 fut: Future[TranslatedPageArtifact] = Future()
                 fut.set_exception(RuntimeError("PrefetchScheduler is shut down"))
                 return fut
@@ -93,6 +113,7 @@ class PrefetchScheduler:
                 if inflight is not None and not inflight.cancelled.is_set() and (
                     not high_quality or inflight.high_quality
                 ):
+                    self._log_job("deduplicated", inflight, related_trace_id=page.trace_id)
                     return inflight.future
 
                 existing = self._pending_by_key.get(key)
@@ -100,8 +121,10 @@ class PrefetchScheduler:
                     if existing.priority <= int(priority) and (
                         not high_quality or existing.high_quality
                     ):
+                        self._log_job("deduplicated", existing, related_trace_id=page.trace_id)
                         return existing.future
                     existing.cancelled.set()
+                    self._log_job("superseded", existing, reason="priority_or_quality")
 
             fut = Future()
             task = _QueuedTask(
@@ -115,7 +138,16 @@ class PrefetchScheduler:
             )
             self._pending_by_key[key] = task
             self._queue.put(task)
+            self._log_job("queued", task, pending_count=len(self._pending_by_key))
             return fut
+
+    @staticmethod
+    def _log_job(event: str, task: _QueuedTask, **fields: object) -> None:
+        log_event(
+            _LOG, f"scheduler.job.{event}", **task.diagnostics(), **fields,
+            priority=JobPriority(task.priority).name, high_quality=task.high_quality,
+            force=task.force_retranslate,
+        )
 
     def _run_loop(self) -> None:
         while True:
@@ -150,25 +182,38 @@ class PrefetchScheduler:
                 if not item.future.set_running_or_notify_cancel():
                     continue
 
-                try:
-                    artifact = self._use_case.execute(
-                        item.page,
-                        force_retranslate=item.force_retranslate,
-                        high_quality=item.high_quality,
+                started = perf_counter()
+                with bind_diagnostic_context(**item.diagnostics()):
+                    self._log_job(
+                        "started", item, queue_wait_ms=round((started - item.queued_at) * 1000, 2)
                     )
-                    if not item.future.done():
-                        item.future.set_result(artifact)
-                    if self._on_success is not None:
-                        self._on_success(artifact)
-                except Exception as exc:
-                    if not item.future.done():
-                        item.future.set_exception(exc)
-                    if self._on_error is not None:
-                        self._on_error(page_hash, JobPriority(item.priority), exc)
-                finally:
-                    with self._lock:
-                        if self._inflight_by_key.get(item.task_key) is item:
-                            del self._inflight_by_key[item.task_key]
+                    try:
+                        artifact = self._use_case.execute(
+                            item.page,
+                            force_retranslate=item.force_retranslate,
+                            high_quality=item.high_quality,
+                        )
+                        self._log_job(
+                            "finished", item, outcome="completed",
+                            duration_ms=round((perf_counter() - started) * 1000, 2),
+                        )
+                        if not item.future.done():
+                            item.future.set_result(artifact)
+                        if self._on_success is not None:
+                            self._on_success(artifact)
+                    except Exception as exc:
+                        log_event(
+                            _LOG, "scheduler.job.failed", level=logging.ERROR, exc_info=True,
+                            duration_ms=round((perf_counter() - started) * 1000, 2),
+                        )
+                        if not item.future.done():
+                            item.future.set_exception(exc)
+                        if self._on_error is not None:
+                            self._on_error(page_hash, JobPriority(item.priority), exc)
+                    finally:
+                        with self._lock:
+                            if self._inflight_by_key.get(item.task_key) is item:
+                                del self._inflight_by_key[item.task_key]
             finally:
                 self._queue.task_done()
 
@@ -177,13 +222,21 @@ class PrefetchScheduler:
         with self._lock:
             if not self._stopped:
                 self._stopped = True
+                log_event(
+                    _LOG, "scheduler.shutdown", level=logging.INFO,
+                    pending_count=len(self._pending_by_key),
+                    running_count=len(self._inflight_by_key),
+                )
                 for task in self._pending_by_key.values():
                     task.cancelled.set()
                     if not task.future.done():
                         task.future.cancel()
+                    self._log_job("cancelled", task, reason="shutdown")
                 self._pending_by_key.clear()
                 self._queue.put(
                     _QueuedTask(priority=-1, seq=-1, is_stop=True)
                 )
         if wait and self._worker.is_alive():
             self._worker.join(timeout=5.0)
+            if self._worker.is_alive():
+                log_event(_LOG, "scheduler.shutdown_timeout", level=logging.WARNING)

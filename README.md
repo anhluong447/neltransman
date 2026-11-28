@@ -53,6 +53,27 @@ Khởi chạy ứng dụng:
 
 ---
 
+## Xem log và xuất gói chẩn đoán
+
+Mở **Chẩn đoán** trong Cài đặt hoặc nhấn `Ctrl+Shift+L` ngay trong Reader. Chọn
+`DEBUG` ở mức thu để xem chi tiết của những thao tác tiếp theo. Lọc theo mã truy vết
+để nối quá trình mở chương, tải trang, chờ scheduler, dịch và lưu cache.
+
+Để thu cả lỗi lúc khởi động, chạy từ PowerShell.
+
+```powershell
+.\.venv\Scripts\nelmantrans.exe --log-level DEBUG
+```
+
+Log hiện trên stderr và được lưu dạng JSONL UTF-8 trong `logs` dưới thư mục dữ liệu
+NelManTrans. Dùng `--log-dir PATH` để đổi nơi lưu. Bảng Chẩn đoán có nút mở thư mục
+của phiên và nút xuất ZIP. Mỗi phiên giữ tối đa bốn file 5 MiB. Ứng dụng dọn các
+phiên đã đóng quá bảy ngày khi khởi động.
+
+File và ZIP dùng các trường chẩn đoán đã lọc như status HTTP, thời gian, mã truy vết
+và loại ngoại lệ. Ảnh, prompt, dữ liệu truyện, token và URL đầy đủ nằm ngoài tập
+trường được ghi. ZIP chỉ được tạo khi người dùng chọn lưu.
+
 ## Kiểm thử, Lint & Build Wheel
 
 ```powershell

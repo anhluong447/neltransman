@@ -12,18 +12,24 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from urllib.parse import urljoin, urlparse
+from uuid import uuid4
 
 import httpx
 import uvicorn
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
+
+from nelmantrans.infrastructure.diagnostics.records import log_event
 
 _LOG = logging.getLogger(__name__)
 
 ChapterSyncCallback = Callable[[str, str, str, str, tuple[bytes, ...], int], None]
 ChapterSyncFullCallback = Callable[
     [str, str, str, str, tuple[bytes, ...], int, str, str], None
+]
+ChapterSyncTracedCallback = Callable[
+    [str, str, str, str, tuple[bytes, ...], int, str, str, str], None
 ]
 PageFocusCallback = Callable[[str, int], None]
 ImageFetcher = Callable[[list[str]], Awaitable[tuple[bytes, ...]]]
@@ -249,8 +255,8 @@ async def _post_report_async(
             headers={"Content-Type": "application/json"},
             timeout=5.0,
         )
-    except Exception as exc:
-        _LOG.debug("Bridge @Home report failed for %s: %s", url, exc)
+    except Exception:
+        log_event(_LOG, "bridge.at_home.report_failed", exc_info=True)
 
 
 async def default_fetch_images(
@@ -259,14 +265,23 @@ async def default_fetch_images(
     config: BridgeConfig | None = None,
     http_client: httpx.AsyncClient | None = None,
     dns_resolver: DnsResolver | None = None,
+    request_id: str = "",
 ) -> tuple[bytes, ...]:
     """Download page images under allowlist/SSRF, redirect, size, and concurrency controls."""
     cfg = config or BridgeConfig()
     if len(urls) > cfg.max_pages:
         raise ValueError(f"Too many page URLs ({len(urls)} > {cfg.max_pages})")
 
-    for url in urls:
-        validate_image_url(url, cfg, dns_resolver)
+    context = {"request_id": request_id, "trace_id": request_id} if request_id else {}
+    for index, url in enumerate(urls):
+        try:
+            validate_image_url(url, cfg, dns_resolver)
+        except ValueError:
+            log_event(
+                _LOG, "bridge.page.rejected", level=logging.WARNING, **context,
+                page_index=index, reason="image_policy",
+            )
+            raise
 
     headers = {
         "User-Agent": "NelManTrans/0.2 (local desktop manga reader)",
@@ -275,16 +290,35 @@ async def default_fetch_images(
     sem = asyncio.Semaphore(max(1, cfg.max_concurrency))
 
     async def _run_with_client(client: httpx.AsyncClient) -> tuple[bytes, ...]:
-        async def _guarded(u: str) -> tuple[bytes, str | None]:
+        async def _guarded(index: int, url: str) -> tuple[bytes, str | None]:
             async with sem:
+                started = time.perf_counter()
                 try:
-                    return await _fetch_single_image(client, u, cfg, dns_resolver), None
+                    image = await _fetch_single_image(client, url, cfg, dns_resolver)
                 except ValueError:
+                    log_event(
+                        _LOG, "bridge.page.rejected", level=logging.WARNING, **context,
+                        page_index=index, reason="image_policy",
+                    )
                     raise
                 except Exception as exc:
+                    status = (
+                        exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                    )
+                    log_event(
+                        _LOG, "bridge.page.failed", level=logging.WARNING, **context,
+                        page_index=index, status_code=status, reason=type(exc).__name__,
+                        duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                    )
                     return b"", str(exc)
+                log_event(
+                    _LOG, "bridge.page.fetched", **context, page_index=index,
+                    bytes_count=len(image),
+                    duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                )
+                return image, None
 
-        outcomes = await asyncio.gather(*(_guarded(u) for u in urls))
+        outcomes = await asyncio.gather(*(_guarded(index, url) for index, url in enumerate(urls)))
         images = tuple(img for img, _ in outcomes)
         errors = [err for _, err in outcomes if err is not None]
         if errors and not any(images):
@@ -305,6 +339,7 @@ def create_bridge_app(
     on_chapter_sync: ChapterSyncCallback,
     on_page_focus: PageFocusCallback,
     on_chapter_sync_full: ChapterSyncFullCallback | None = None,
+    on_chapter_sync_traced: ChapterSyncTracedCallback | None = None,
     image_fetcher: ImageFetcher | None = None,
     config: BridgeConfig | None = None,
     auth_token: str | None = None,
@@ -313,10 +348,37 @@ def create_bridge_app(
     cfg = config or BridgeConfig()
     app = FastAPI(title="NelManTrans Local Bridge", version="0.2.0")
 
-    async def _default_fetcher(urls: list[str]) -> tuple[bytes, ...]:
-        return await default_fetch_images(urls, config=cfg)
+    @app.middleware("http")
+    async def trace_bridge(request: Request, call_next):
+        route = {
+            "/v1/chapter/sync": "chapter_sync",
+            "/v1/page/focus": "page_focus",
+        }.get(request.url.path)
+        if route is None or request.method != "POST":
+            return await call_next(request)
+        request_id = f"bridge-{uuid4().hex}"
+        request.state.diagnostics_id = request_id
+        fields = {"request_id": request_id, "trace_id": request_id, "route": route}
+        started = time.perf_counter()
+        log_event(_LOG, "bridge.request.started", **fields)
+        try:
+            response = await call_next(request)
+        except Exception:
+            log_event(_LOG, "bridge.request.failed", level=logging.ERROR, exc_info=True, **fields)
+            raise
+        status = response.status_code
+        rejected = status >= 400
+        reason = {401: "authentication", 403: "policy", 422: "validation", 502: "upstream"}.get(
+            status, "http_error" if rejected else "accepted"
+        )
+        log_event(
+            _LOG, "bridge.request.rejected" if rejected else "bridge.request.finished",
+            level=logging.WARNING if rejected else logging.DEBUG, **fields,
+            status_code=status, reason=reason,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
+        return response
 
-    fetcher = image_fetcher or _default_fetcher
 
     app.add_middleware(
         CORSMiddleware,
@@ -337,21 +399,45 @@ def create_bridge_app(
 
     @app.post("/v1/chapter/sync")
     async def sync_chapter(
+        request: Request,
         payload: ChapterSyncPayload,
         x_nelmantrans_token: str | None = Header(default=None),
     ) -> dict[str, object]:
         _require_token(x_nelmantrans_token)
+        request_id = request.state.diagnostics_id
+        fields = {
+            "request_id": request_id, "trace_id": request_id, "chapter_id": payload.chapter_id,
+        }
+        started = time.perf_counter()
         try:
-            images = await fetcher(payload.page_urls)
+            if image_fetcher is None:
+                images = await default_fetch_images(
+                    payload.page_urls, config=cfg, request_id=request_id,
+                )
+            else:
+                images = await image_fetcher(payload.page_urls)
         except ValueError as exc:
+            log_event(
+                _LOG, "bridge.sync.rejected", level=logging.WARNING, reason="image_policy",
+                exc_info=True, **fields,
+            )
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         except Exception as exc:
+            log_event(
+                _LOG, "bridge.sync.failed", level=logging.ERROR, reason="image_fetch",
+                exc_info=True, **fields,
+            )
             raise HTTPException(
                 status_code=502, detail=f"Failed fetching MangaDex page images: {exc}"
             ) from exc
 
         clamped_idx = max(0, min(len(images) - 1, payload.current_page))
-        if on_chapter_sync_full is not None:
+        if on_chapter_sync_traced is not None:
+            on_chapter_sync_traced(
+                payload.series_id, payload.series_title, payload.chapter_id, payload.chapter_label,
+                images, clamped_idx, payload.source_language, payload.original_language, request_id,
+            )
+        elif on_chapter_sync_full is not None:
             on_chapter_sync_full(
                 payload.series_id,
                 payload.series_title,
@@ -371,8 +457,15 @@ def create_bridge_app(
                 images,
                 clamped_idx,
             )
+        log_event(
+            _LOG, "bridge.sync.completed", level=logging.INFO, **fields,
+            page_count=len(images), missing_count=sum(not image for image in images),
+            bytes_count=sum(len(image) for image in images), page_index=clamped_idx,
+            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+        )
         return {
             "status": "synced",
+            "request_id": request_id,
             "chapter_id": payload.chapter_id,
             "pages": len(images),
             "current_page": clamped_idx,
@@ -403,6 +496,7 @@ class LocalBridgeServer:
         on_chapter_sync: ChapterSyncCallback,
         on_page_focus: PageFocusCallback,
         on_chapter_sync_full: ChapterSyncFullCallback | None = None,
+        on_chapter_sync_traced: ChapterSyncTracedCallback | None = None,
         host: str = "127.0.0.1",
         port: int = 18765,
         image_fetcher: ImageFetcher | None = None,
@@ -415,6 +509,7 @@ class LocalBridgeServer:
             on_chapter_sync=on_chapter_sync,
             on_page_focus=on_page_focus,
             on_chapter_sync_full=on_chapter_sync_full,
+            on_chapter_sync_traced=on_chapter_sync_traced,
             image_fetcher=image_fetcher,
             config=config,
             auth_token=auth_token,
@@ -443,7 +538,8 @@ class LocalBridgeServer:
             self._app,
             host=self._host,
             port=self._port,
-            log_level="warning",
+            log_config=None,
+            access_log=False,
         )
         self._server = uvicorn.Server(config)
         self._thread = threading.Thread(target=self._server.run, daemon=True)

@@ -61,7 +61,9 @@ def test_bridge_health_sync_focus_validation_and_cors() -> None:
         },
     )
     assert resp.status_code == 200
-    assert resp.json() == {
+    response = resp.json()
+    assert response.pop("request_id").startswith("bridge-")
+    assert response == {
         "status": "synced",
         "chapter_id": "ch1",
         "pages": 2,

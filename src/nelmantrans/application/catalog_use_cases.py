@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from dataclasses import dataclass, field
 
+from nelmantrans.application.diagnostic_context import bind_diagnostic_context, log_event
 from nelmantrans.domain.catalog_models import (
     CatalogQuery,
     ChapterInfo,
@@ -69,6 +72,9 @@ class GetMangaDetailUseCase:
         )
 
 
+_LOG = logging.getLogger(__name__)
+
+
 class LoadRemoteChapterUseCase:
     """Resolve MangaDex@Home page URLs and download page images concurrently."""
 
@@ -101,30 +107,42 @@ class LoadRemoteChapterUseCase:
                 return fallback_urls[idx]
             return None
 
-        def _fetch_one(args: tuple[int, str]) -> tuple[bytes, str | None]:
-            idx, url = args
+        def _fetch_one(idx: int, url: str) -> tuple[bytes, str | None]:
             last_exc: Exception | None = None
             for attempt in range(2):
                 try:
                     return self._catalog.fetch_image(url), None
                 except Exception as exc:
                     last_exc = exc
+                    log_event(
+                        _LOG, "catalog.page.fetch_failed", level=logging.WARNING,
+                        page_index=idx, attempt=attempt + 1, reason=type(exc).__name__,
+                    )
                     if attempt == 0:
                         continue
             fb = _get_fallback_url(idx)
             if fb and fb != url:
+                log_event(_LOG, "catalog.page.fallback", page_index=idx)
                 try:
                     return self._catalog.fetch_image(fb), None
                 except Exception as exc:
                     last_exc = exc
             return b"", str(last_exc or "Unknown page download error")
 
+        def _fetch_traced(idx: int, url: str) -> tuple[bytes, str | None]:
+            with bind_diagnostic_context(page_index=idx, chapter_id=chapter.chapter_id):
+                return _fetch_one(idx, url)
+
         indexed = list(enumerate(urls))
         if self._max_workers == 1 or len(urls) == 1:
-            outcomes = [_fetch_one(item) for item in indexed]
+            outcomes = [_fetch_traced(idx, url) for idx, url in indexed]
         else:
             with ThreadPoolExecutor(max_workers=min(self._max_workers, len(urls))) as pool:
-                outcomes = list(pool.map(_fetch_one, indexed))
+                futures = [
+                    pool.submit(copy_context().run, _fetch_traced, idx, url)
+                    for idx, url in indexed
+                ]
+                outcomes = [future.result() for future in futures]
 
         images = tuple(img for img, _ in outcomes)
         errors = {idx: err for idx, (_, err) in enumerate(outcomes) if err is not None}

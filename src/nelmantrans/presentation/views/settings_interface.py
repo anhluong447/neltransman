@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
@@ -71,6 +73,7 @@ class SettingsInterface(ScrollArea):
         self.save_btn.clicked.connect(self._on_save)
         form.addWidget(self.save_btn, alignment=Qt.AlignmentFlag.AlignRight)
 
+        self._settings_layout = root
         root.addWidget(card)
         root.addStretch(1)
         self.setWidget(container)
@@ -86,6 +89,11 @@ class SettingsInterface(ScrollArea):
                 )
             )
         )
+
+    def add_diagnostics_action(self, open_dialog: Callable[[], None]) -> None:
+        button = PrimaryPushButton("Chẩn đoán", self)
+        button.clicked.connect(open_dialog)
+        self._settings_layout.insertWidget(self._settings_layout.count() - 1, button)
 
     def render_state(self, state: AppState) -> None:
         lang_idx = self.lang_combo.findData(state.settings.default_source_language)

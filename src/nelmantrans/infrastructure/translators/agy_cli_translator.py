@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import shutil
@@ -21,9 +22,11 @@ from nelmantrans.domain.models import (
     TranslationContext,
 )
 from nelmantrans.domain.validation import parse_translation_payload
+from nelmantrans.infrastructure.diagnostics.records import log_event
 from nelmantrans.resources import get_translation_schema_path
 
 _DEFAULT_SCHEMA_PATH = get_translation_schema_path()
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -80,7 +83,8 @@ class _StreamWorker:
         self._prev_usage: dict[str, Any] = {}
         self._prev_cli_duration = 0.0
         self._line_queue: queue.Queue[str | None] = queue.Queue()
-        self._stderr_lines: list[str] = []
+        self._stderr_count = 0
+        self._stdout_count = 0
 
         cmd = [
             *command,
@@ -120,15 +124,22 @@ class _StreamWorker:
         assert self._proc.stdout is not None
         try:
             for line in self._proc.stdout:
+                self._stdout_count += 1
                 self._line_queue.put(line)
         finally:
             self._line_queue.put(None)
 
     def _pump_stderr(self) -> None:
         assert self._proc.stderr is not None
-        for line in self._proc.stderr:
-            if len(self._stderr_lines) < 50:
-                self._stderr_lines.append(line.rstrip())
+        for _line in self._proc.stderr:
+            self._stderr_count += 1
+
+    def diagnostics(self) -> dict[str, int | None]:
+        return {
+            "stdout_lines": self._stdout_count,
+            "stderr_lines": self._stderr_count,
+            "exit_code": self._proc.poll(),
+        }
 
     @property
     def is_alive(self) -> bool:
@@ -161,10 +172,9 @@ class _StreamWorker:
                 raise TimeoutError(f"agy turn timed out after {timeout_seconds:.1f}s") from exc
 
             if raw_line is None:
-                stderr_tail = "; ".join(self._stderr_lines[-5:])
                 raise RuntimeError(
                     f"agy stream ended before emitting result (rc={self._proc.poll()}, "
-                    f"stderr={stderr_tail})"
+                    f"stderr_lines={self._stderr_count})"
                 )
 
             stripped = raw_line.strip()
@@ -384,7 +394,19 @@ class AgyCliTranslator:
             with self._lock:
                 last_exc: Exception | None = None
                 for attempt in range(2):
-                    worker, reset_triggered = self._get_or_reset_worker(model, effort)
+                    started = time.perf_counter()
+                    try:
+                        worker, reset_triggered = self._get_or_reset_worker(model, effort)
+                    except Exception:
+                        log_event(
+                            _LOG, "agy.worker.start_failed", level=logging.ERROR,
+                            model=model, effort=effort, attempt=attempt + 1, exc_info=True,
+                        )
+                        raise
+                    log_event(
+                        _LOG, "agy.turn.started", attempt=attempt + 1, model=model,
+                        effort=effort, session_reused=not reset_triggered,
+                    )
                     try:
                         result_obj, delta_usage, wall_s, cli_s = worker.send_turn(
                             prompt, timeout_seconds=self._config.turn_timeout_seconds
@@ -404,13 +426,43 @@ class AgyCliTranslator:
                         raw_payload = result_obj.get("structured_output")
                         if raw_payload is None:
                             raw_payload = result_obj.get("response", "")
-                        return parse_translation_payload(
+                        result = parse_translation_payload(
                             raw_payload,
                             expected_box_ids=expected_ids,
                             page_hash=page_hash,
                             model_used=model,
                         )
+                        usage = self.last_metrics
+                        status = (
+                            ("partial" if result.warnings else "completed")
+                            if result.boxes else "invalid_output"
+                        )
+                        warning = bool(result.warnings or not result.boxes)
+                        structured = result_obj.get("structured_output") is not None
+                        log_event(
+                            _LOG, "agy.turn.finished",
+                            level=logging.WARNING if warning else logging.DEBUG,
+                            attempt=attempt + 1, model=model, effort=effort,
+                            duration_ms=round(wall_s * 1000, 2),
+                            cli_duration_ms=round(cli_s * 1000, 2), outcome=status,
+                            box_count=len(result.boxes),
+                            missing_count=max(0, len(boxes) - len(result.boxes)),
+                            input_tokens=usage.input_tokens, cached_tokens=usage.cached_tokens,
+                            output_tokens=usage.output_tokens,
+                            thinking_tokens=usage.thinking_tokens,
+                            selection="structured" if structured else "text",
+                            **worker.diagnostics(),
+                        )
+                        return result
                     except (RuntimeError, TimeoutError) as exc:
+                        log_event(
+                            _LOG, "agy.turn.failed", level=logging.WARNING, exc_info=True,
+                            model=model, attempt=attempt + 1,
+                            outcome="retry" if not attempt else "fallback",
+                            reason="timeout" if isinstance(exc, TimeoutError) else "stream_error",
+                            duration_ms=round((time.perf_counter() - started) * 1000, 2),
+                            **worker.diagnostics(),
+                        )
                         last_exc = exc
                         self._drop_worker(model, effort)
                         if attempt == 1:

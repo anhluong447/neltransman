@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from time import perf_counter
 
 from nelmantrans.domain.catalog_models import MangaSeries, ReadingProgress
 from nelmantrans.domain.glossary import merge_glossary
@@ -19,6 +23,9 @@ from nelmantrans.domain.models import (
     TranslatedBox,
 )
 from nelmantrans.domain.ports import DetectionOutput
+from nelmantrans.infrastructure.diagnostics.records import log_event
+
+_LOG = logging.getLogger(__name__)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS page_translations (
@@ -110,6 +117,25 @@ class SqliteMangaRepository:
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._run_migrations()
 
+    @contextmanager
+    def _transaction(self, operation: str) -> Iterator[None]:
+        started = perf_counter()
+        try:
+            with self._conn:
+                yield
+        except Exception:
+            log_event(
+                _LOG, "storage.transaction.failed", level=logging.ERROR,
+                operation=operation, exc_info=True,
+                duration_ms=round((perf_counter() - started) * 1000, 2),
+            )
+            raise
+        else:
+            log_event(
+                _LOG, "storage.transaction.committed", operation=operation,
+                duration_ms=round((perf_counter() - started) * 1000, 2),
+            )
+
     def _column_names(self, table: str) -> set[str]:
         rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
         return {str(r["name"]) for r in rows}
@@ -117,9 +143,13 @@ class SqliteMangaRepository:
     def _run_migrations(self) -> None:
         self._conn.executescript(_SCHEMA_SQL)
         version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+        log_event(
+            _LOG, "storage.schema.checked", level=logging.INFO,
+            schema_from=version, schema_to=CURRENT_SCHEMA_VERSION,
+        )
 
         if version < 2:
-            with self._conn:
+            with self._transaction("migration_v2"):
                 tr_cols = self._column_names("page_translations")
                 alter_defs = (
                     ("pipeline_version", "INTEGER NOT NULL DEFAULT 1"),
@@ -138,7 +168,7 @@ class SqliteMangaRepository:
             version = 2
 
         if version < 3:
-            with self._conn:
+            with self._transaction("migration_v3"):
                 gl_cols = self._column_names("series_glossary")
                 if "origin" not in gl_cols:
                     self._conn.execute(
@@ -225,7 +255,7 @@ class SqliteMangaRepository:
         warnings_json = json.dumps(list(result.warnings), ensure_ascii=False)
 
         with self._lock:
-            with self._conn:
+            with self._transaction("save_translation"):
                 self._conn.execute(
                     """
                     INSERT INTO page_translations (
@@ -313,7 +343,7 @@ class SqliteMangaRepository:
             ensure_ascii=False,
         )
         with self._lock:
-            with self._conn:
+            with self._transaction("save_detection"):
                 self._conn.execute(
                     """
                     INSERT INTO page_detections (
@@ -397,7 +427,7 @@ class SqliteMangaRepository:
                 for idx, entry in enumerate(merged)
             ]
 
-            with self._conn:
+            with self._transaction("merge_glossary"):
                 self._conn.execute(
                     "DELETE FROM series_glossary WHERE series_id = ?", (series_id,)
                 )
@@ -422,7 +452,7 @@ class SqliteMangaRepository:
 
     def save_chapter_summary(self, chapter_id: str, summary: str) -> None:
         with self._lock:
-            with self._conn:
+            with self._transaction("save_chapter_summary"):
                 self._conn.execute(
                     """
                     INSERT INTO chapter_summaries (chapter_id, summary)
@@ -436,7 +466,7 @@ class SqliteMangaRepository:
 
     def save_bookmark(self, series: MangaSeries) -> None:
         with self._lock:
-            with self._conn:
+            with self._transaction("save_bookmark"):
                 self._conn.execute(
                     """
                     INSERT INTO library_series (
@@ -472,7 +502,7 @@ class SqliteMangaRepository:
 
     def remove_bookmark(self, series_id: str) -> None:
         with self._lock:
-            with self._conn:
+            with self._transaction("remove_bookmark"):
                 self._conn.execute(
                     "DELETE FROM library_series WHERE series_id = ?", (series_id,)
                 )
@@ -508,7 +538,7 @@ class SqliteMangaRepository:
 
     def save_reading_progress(self, progress: ReadingProgress) -> None:
         with self._lock:
-            with self._conn:
+            with self._transaction("save_progress"):
                 self._conn.execute(
                     """
                     INSERT INTO reading_progress (
@@ -539,7 +569,7 @@ class SqliteMangaRepository:
     def prune_detections(self, max_rows: int = 500) -> int:
         keep = max(0, int(max_rows))
         with self._lock:
-            with self._conn:
+            with self._transaction("prune_detections"):
                 cur = self._conn.execute(
                     """
                     DELETE FROM page_detections
@@ -561,7 +591,7 @@ class SqliteMangaRepository:
     def save_app_settings(self, values: dict[str, str]) -> None:
         items = [(str(k), str(v)) for k, v in values.items()]
         with self._lock:
-            with self._conn:
+            with self._transaction("save_settings"):
                 self._conn.executemany(
                     """
                     INSERT INTO app_settings (key, value)
@@ -582,7 +612,7 @@ class SqliteMangaRepository:
     def save_series_reading_direction(self, series_id: str, direction: str) -> None:
         norm = direction.strip().lower()
         with self._lock:
-            with self._conn:
+            with self._transaction("save_reading_direction"):
                 if not norm:
                     self._conn.execute(
                         "DELETE FROM series_preferences WHERE series_id = ?",

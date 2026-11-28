@@ -1,0 +1,36 @@
+"""Qt-free contracts consumed by the diagnostics view."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Protocol
+
+
+class LogRow(Protocol):
+    @property
+    def ts(self) -> str: ...
+    @property
+    def level(self) -> str: ...
+    @property
+    def component(self) -> str: ...
+    @property
+    def event(self) -> str: ...
+    @property
+    def message(self) -> str: ...
+    @property
+    def context(self) -> Mapping[str, object]: ...
+    @property
+    def errors(self) -> tuple[Mapping[str, object], ...]: ...
+
+
+class LogBatch(Protocol):
+    @property
+    def records(self) -> tuple[LogRow, ...]: ...
+    @property
+    def next_seq(self) -> int: ...
+    @property
+    def dropped(self) -> int: ...
+
+
+class DiagnosticsSource(Protocol):
+    def __call__(self, after_seq: int, *, limit: int = 200) -> LogBatch: ...

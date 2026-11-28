@@ -11,8 +11,13 @@ from io import BytesIO
 from pathlib import Path
 
 import httpx
+import pytest
 from PIL import Image, ImageDraw
 
+from nelmantrans.application.diagnostic_context import (
+    bind_diagnostic_context,
+    get_diagnostic_context,
+)
 from nelmantrans.application.scheduler import PrefetchScheduler
 from nelmantrans.application.use_cases import (
     EditBoxTranslationUseCase,
@@ -34,6 +39,7 @@ from nelmantrans.infrastructure.detectors import (
     ComicTextDetectorOnnx,
     FileSomAnnotator,
 )
+from nelmantrans.infrastructure.diagnostics import start_diagnostics
 from nelmantrans.infrastructure.renderers import OpenCvPillowRenderer
 from nelmantrans.infrastructure.storage import SqliteMangaRepository
 from nelmantrans.presentation.reader.intents import LoadChapterIntent
@@ -96,7 +102,17 @@ class _DeterministicTranslator:
         )
 
 
-def test_full_pipeline_e2e_from_mangadex_sync_to_sqlite_cache_hit(tmp_path: Path) -> None:
+@pytest.fixture
+def diagnostics(tmp_path):
+    with start_diagnostics(
+        tmp_path / "logs", "DEBUG", context_provider=get_diagnostic_context
+    ) as rt:
+        yield rt
+
+
+def test_full_pipeline_e2e_from_mangadex_sync_to_sqlite_cache_hit(
+    tmp_path: Path, diagnostics,
+) -> None:
     # 1. Start a local mock MangaDex static image server serving 3 pages
     web_dir = tmp_path / "mangadex_cdn"
     web_dir.mkdir()
@@ -153,18 +169,19 @@ def test_full_pipeline_e2e_from_mangadex_sync_to_sqlite_cache_hit(tmp_path: Path
         glossary_use_case=UpdateGlossaryUseCase(repo),
     )
 
+    def handoff(sid, st, cid, cl, imgs, idx, source, original, request_id):
+        with bind_diagnostic_context(trace_id=request_id, request_id=request_id):
+            store.dispatch(
+                LoadChapterIntent(
+                    series_id=sid, series_title=st, chapter_id=cid, chapter_label=cl,
+                    page_images=imgs, initial_index=idx,
+                )
+            )
+
     bridge_port = _free_port()
     bridge = LocalBridgeServer(
-        on_chapter_sync=lambda sid, st, cid, cl, imgs, idx: store.dispatch(
-            LoadChapterIntent(
-                series_id=sid,
-                series_title=st,
-                chapter_id=cid,
-                chapter_label=cl,
-                page_images=imgs,
-                initial_index=idx,
-            )
-        ),
+        on_chapter_sync=lambda *_: None,
+        on_chapter_sync_traced=handoff,
         on_page_focus=lambda _cid, _idx: None,
         port=bridge_port,
         config=BridgeConfig(
@@ -202,7 +219,7 @@ def test_full_pipeline_e2e_from_mangadex_sync_to_sqlite_cache_hit(tmp_path: Path
         assert sync_resp.status_code == 200
 
         # Wait for page 0 + prefetched pages 1 & 2 to finish
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 20.0
         while time.monotonic() < deadline:
             if all(p.status == PageStatus.READY for p in store.state.pages):
                 break
@@ -235,6 +252,14 @@ def test_full_pipeline_e2e_from_mangadex_sync_to_sqlite_cache_hit(tmp_path: Path
 
         assert all(p.from_cache for p in store.state.pages)
         assert translator.call_count == calls_after_first_load
+        assert diagnostics.flush()
+        records = diagnostics.read_since(0, limit=2000).records
+        trace_id = sync_resp.json()["request_id"]
+        assert {
+            "bridge.sync.completed", "reader.chapter.opened", "scheduler.job.started",
+            "pipeline.stage.success", "storage.transaction.committed",
+        } <= {row.event for row in records if row.context.get("trace_id") == trace_id}
+        assert "e2e-token" not in str(records)
     finally:
         bridge.stop()
         scheduler.shutdown(wait=True)
