@@ -31,6 +31,8 @@ class PageInput:
     source_language: str = "auto"
     reading_direction: str = "rtl"
     recent_lines: tuple[str, ...] = ()
+    trace_id: str = ""
+    generation: int = 0
 
     def resolved_hash(self) -> str:
         return self.page_hash or hashlib.sha256(self.image_bytes).hexdigest()

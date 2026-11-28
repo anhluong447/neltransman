@@ -9,6 +9,7 @@ import traceback
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from hashlib import sha256
 from math import isfinite
 from types import MappingProxyType
 
@@ -19,6 +20,7 @@ _TEXT_FIELDS = frozenset({
     "reason", "priority", "model", "model_tier", "effort", "provider", "platform",
     "python_version", "app_version", "route", "target", "cache_status", "source_language",
     "reading_direction", "stage", "intent", "screen", "related_job_id", "level_name", "selection",
+    "related_trace_id",
 })
 _NUMBER_FIELDS = frozenset({
     "page_index", "generation", "duration_ms", "queue_wait_ms", "attempt", "status_code",
@@ -26,6 +28,7 @@ _NUMBER_FIELDS = frozenset({
     "slice_count", "width", "height", "input_tokens", "cached_tokens", "output_tokens",
     "thinking_tokens", "stdout_lines", "stderr_lines", "exit_code", "schema_from", "schema_to",
     "changed_count", "pending_count", "running_count", "dropped_debug", "dropped_info",
+    "cli_duration_ms", "inpaint_count",
     "dropped_warning", "dropped_error", "ring_gap", "missing_count", "rendered_count",
 })
 _BOOL_FIELDS = frozenset({
@@ -81,6 +84,13 @@ class LogBatch:
     dropped: int = 0
 
 
+def log_event(
+    logger: logging.Logger, event: str, *, level: int = logging.DEBUG,
+    exc_info: bool = False, **fields: object,
+) -> None:
+    logger.log(level, event, extra={"event": event, "context": fields}, exc_info=exc_info)
+
+
 def _atom(value: object) -> str | None:
     return value if isinstance(value, str) and _ATOM.fullmatch(value) else None
 
@@ -88,7 +98,12 @@ def _atom(value: object) -> str | None:
 def _safe_context(fields: Mapping[str, object]) -> Mapping[str, object]:
     safe: dict[str, object] = {}
     for name, value in fields.items():
-        if name in _TEXT_FIELDS and (atom := _atom(value)) is not None:
+        if name == "chapter_id" and isinstance(value, str):
+            if re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", value):
+                safe[name] = value.lower()
+            elif value:
+                safe[name] = sha256(value[:512].encode("utf-8", "replace")).hexdigest()[:16]
+        elif name in _TEXT_FIELDS and (atom := _atom(value)) is not None:
             safe[name] = atom
         elif name in _BOOL_FIELDS and isinstance(value, bool):
             safe[name] = value

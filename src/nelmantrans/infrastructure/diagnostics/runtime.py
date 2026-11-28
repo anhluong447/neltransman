@@ -9,6 +9,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime
+from itertools import islice
 from pathlib import Path
 from threading import Condition, Lock, Thread
 from time import time
@@ -23,6 +24,7 @@ from nelmantrans.infrastructure.diagnostics.records import (
 )
 
 _LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR"}
+_RECORD_LEVELS = logging.getLevelNamesMapping()
 _LOGGERS = ("nelmantrans", "uvicorn", "httpx")
 _LEVEL_LOCK = Lock()
 _SAVED_LEVELS: dict[str, int] = {}
@@ -36,7 +38,8 @@ class _DiagnosticsHandler(logging.Handler):
         self.runtime = runtime
 
     def emit(self, record: logging.LogRecord) -> None:
-        self.runtime.enqueue(record)
+        if hasattr(record, "event") or record.levelno >= logging.WARNING:
+            self.runtime.enqueue(record)
 
 
 def _refresh_logger_level(logger: logging.Logger) -> None:
@@ -166,7 +169,7 @@ class DiagnosticsRuntime:
 
     def _evict_lower_priority(self, level: str) -> bool:
         for index, queued in enumerate(self._pending):
-            if queued.level in _LEVELS and self._get_level(queued.level) < self._get_level(level):
+            if _RECORD_LEVELS.get(queued.level, 40) < _RECORD_LEVELS.get(level, 40):
                 del self._pending[index]
                 self._count_drop(queued.level)
                 return True
@@ -268,7 +271,7 @@ class DiagnosticsRuntime:
                 encoding = stream.encoding or "ascii"
                 stream.write(line.encode(encoding, "backslashreplace").decode(encoding))
             stream.flush()
-        except OSError:
+        except (OSError, ValueError):
             pass
 
     def _rotate(self) -> None:
@@ -288,7 +291,7 @@ class DiagnosticsRuntime:
             if not self._ring:
                 return LogBatch((), after_seq)
             missing = max(0, self._ring[0].seq - after_seq - 1)
-            rows = tuple(row for row in self._ring if row.seq > after_seq)[:limit]
+            rows = tuple(islice((row for row in self._ring if row.seq > after_seq), limit))
             return LogBatch(rows, rows[-1].seq if rows else after_seq, missing)
 
     def snapshot_segments(self, destination_dir: Path) -> tuple[Path, ...]:
