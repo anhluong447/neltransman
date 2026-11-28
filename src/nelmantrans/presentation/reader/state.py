@@ -57,6 +57,8 @@ class ReaderState:
     series_title: str = "NelManTrans"
     chapter_id: str = ""
     chapter_label: str = ""
+    source_language: str = "auto"
+    reading_direction: str = "rtl"
     pages: tuple[PageViewModel, ...] = ()
     current_index: int = 0
     mode: ReaderMode = ReaderMode.SINGLE

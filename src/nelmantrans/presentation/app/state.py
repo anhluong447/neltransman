@@ -1,0 +1,56 @@
+"""Immutable MVI state definitions for the MangaDex desktop application shell."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+from nelmantrans.application.catalog_use_cases import MangaDetailResult
+from nelmantrans.domain.catalog_models import (
+    CatalogQuery,
+    ChapterInfo,
+    MangaSeries,
+    ReadingProgress,
+)
+
+
+class AppScreen(StrEnum):
+    """Top-level navigation routes inside the FluentWindow shell."""
+
+    EXPLORE = "explore"
+    LIBRARY = "library"
+    HISTORY = "history"
+    DETAIL = "detail"
+    READER = "reader"
+    SETTINGS = "settings"
+
+
+@dataclass(frozen=True)
+class AppSettings:
+    """User-configurable runtime preferences."""
+
+    default_source_language: str = "all"
+    prefer_high_quality: bool = False
+    default_reader_mode: str = "single"
+
+
+@dataclass(frozen=True)
+class AppState:
+    """Single immutable state tree driving navigation, catalog, detail, and library views."""
+
+    screen: AppScreen = AppScreen.EXPLORE
+    previous_screen: AppScreen = AppScreen.EXPLORE
+    query: CatalogQuery = CatalogQuery()
+    explore_items: tuple[MangaSeries, ...] = ()
+    explore_loading: bool = False
+    selected_detail: MangaDetailResult | None = None
+    detail_loading: bool = False
+    detail_language_filter: str = ""
+    chapter_loading: bool = False
+    active_series: MangaSeries | None = None
+    active_chapter: ChapterInfo | None = None
+    active_chapter_list: tuple[ChapterInfo, ...] = ()
+    bookmarks: tuple[MangaSeries, ...] = ()
+    history: tuple[ReadingProgress, ...] = ()
+    settings: AppSettings = AppSettings()
+    last_error: str = ""

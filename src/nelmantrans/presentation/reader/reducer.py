@@ -61,6 +61,8 @@ def _build_page_input(state: ReaderState, page: PageViewModel) -> PageInput:
         page_index=page.page_index,
         image_bytes=page.original_bytes,
         page_hash=page.page_hash,
+        source_language=state.source_language,
+        reading_direction=state.reading_direction,
         recent_lines=tuple(recent_lines),
     )
 
@@ -136,6 +138,8 @@ def reduce_reader(
             series_title=intent.series_title,
             chapter_id=intent.chapter_id,
             chapter_label=intent.chapter_label,
+            source_language=intent.source_language,
+            reading_direction=intent.reading_direction,
             pages=pages,
             current_index=idx,
             peek_original=False,

@@ -17,6 +17,8 @@ class LoadChapterIntent:
     chapter_label: str
     page_images: tuple[bytes, ...]
     initial_index: int = 0
+    source_language: str = "auto"
+    reading_direction: str = "rtl"
     glossary: tuple[GlossaryEntry, ...] = ()
     chapter_summary: str = ""
 
