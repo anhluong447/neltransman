@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QHBoxLayout, QPushButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QWidget
 from qfluentwidgets import (
     FluentIcon,
     FluentWindow,
@@ -23,6 +23,8 @@ from nelmantrans.presentation.app.effects import AppEffect, ShowInfoBannerEffect
 from nelmantrans.presentation.app.intents import (
     BackFromReaderIntent,
     NavigateScreenIntent,
+    NextChapterIntent,
+    PrevChapterIntent,
     RefreshLibraryIntent,
     SaveReadingProgressIntent,
     SearchMangaIntent,
@@ -34,9 +36,9 @@ from nelmantrans.presentation.theme import PALETTE, build_global_qss
 from nelmantrans.presentation.views.detail_interface import MangaDetailInterface
 from nelmantrans.presentation.views.explore_interface import ExploreInterface
 from nelmantrans.presentation.views.library_interface import HistoryInterface, LibraryInterface
-from nelmantrans.presentation.views.reader_window import ReaderWindow
 from nelmantrans.presentation.views.settings_interface import SettingsInterface
 from nelmantrans.presentation.views.widgets.cover_loader import AsyncCoverLoader
+from nelmantrans.presentation.views.zen_reader_interface import ZenReaderInterface
 
 
 class MainWindow(FluentWindow):
@@ -68,37 +70,21 @@ class MainWindow(FluentWindow):
         self.detail_interface = MangaDetailInterface(
             app_store,
             self._cover_loader,
-            on_add_glossary=lambda sid, entry: app_store._glossary_uc.upsert_entries(
-                sid, (entry,)
-            ),
-            get_glossary=lambda sid: app_store._glossary_uc.get_glossary(sid),
+            on_add_glossary=app_store.upsert_glossary,
+            get_glossary=app_store.get_glossary,
             parent=self,
         )
         self.settings_interface = SettingsInterface(app_store, self)
 
-        # Embedded reader wrapper (upgraded to ZenReaderInterface in M9)
-        self.reader_host = QWidget(self)
-        self.reader_host.setObjectName("readerHostInterface")
-        reader_vbox = QVBoxLayout(self.reader_host)
-        reader_vbox.setContentsMargins(0, 0, 0, 0)
-        reader_vbox.setSpacing(0)
-
-        back_strip = QHBoxLayout()
-        back_strip.setContentsMargins(10, 6, 10, 4)
-        self.reader_back_btn = QPushButton("◀ Quay lại chi tiết truyện", self.reader_host)
-        self.reader_back_btn.setStyleSheet(
-            f"background: {PALETTE.elevated_bg}; padding: 5px 12px; border-radius: 5px;"
+        self.reader_view = ZenReaderInterface(
+            reader_store,
+            on_back=lambda: self._app_store.dispatch(BackFromReaderIntent()),
+            on_next_chapter=lambda: self._app_store.dispatch(NextChapterIntent()),
+            on_prev_chapter=lambda: self._app_store.dispatch(PrevChapterIntent()),
+            parent=self,
         )
-        self.reader_back_btn.clicked.connect(
-            lambda: self._app_store.dispatch(BackFromReaderIntent())
-        )
-        back_strip.addWidget(self.reader_back_btn)
-        back_strip.addStretch(1)
-        reader_vbox.addLayout(back_strip)
-
-        self.reader_view = ReaderWindow(reader_store, self.reader_host)
-        self.reader_view.setWindowFlags(Qt.WindowType.Widget)
-        reader_vbox.addWidget(self.reader_view, 1)
+        self.reader_host = self.reader_view
+        self.reader_back_btn = self.reader_view.back_btn
 
         self._screen_widgets: dict[AppScreen, QWidget] = {
             AppScreen.EXPLORE: self.explore_interface,
@@ -191,7 +177,7 @@ class MainWindow(FluentWindow):
         self.settings_interface.render_state(state)
 
     def upsert_glossary_entry(self, series_id: str, entry: GlossaryEntry) -> None:
-        self._app_store._glossary_uc.upsert_entries(series_id, (entry,))
+        self._app_store.upsert_glossary(series_id, entry)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._unsub_app()
