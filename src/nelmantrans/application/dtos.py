@@ -28,6 +28,8 @@ class PageInput:
     page_index: int
     image_bytes: bytes
     page_hash: str = ""
+    source_language: str = "auto"
+    reading_direction: str = "rtl"
     recent_lines: tuple[str, ...] = ()
 
     def resolved_hash(self) -> str:
