@@ -25,8 +25,10 @@ from nelmantrans.presentation.app.intents import (
     ExploreLoadedIntent,
     FilterDetailLanguageIntent,
     NavigateScreenIntent,
+    NextChapterIntent,
     OpenMangaDetailIntent,
     OpenRemoteChapterIntent,
+    PrevChapterIntent,
     RemoteChapterLoadedIntent,
     SearchMangaIntent,
     ToggleBookmarkIntent,
@@ -94,6 +96,13 @@ def test_search_detail_bookmark_and_chapter_open_transitions() -> None:
     assert s7.screen == AppScreen.READER
     assert s7.previous_screen == AppScreen.DETAIL
     assert any(isinstance(e, DispatchLoadChapterToReaderEffect) for e in fx7)
+
+    # Cross-chapter navigation in active_chapter_list
+    _, fx_next_ch = reduce_app(s7, NextChapterIntent())
+    assert any(isinstance(e, DownloadChapterEffect) and e.chapter == ch2 for e in fx_next_ch)
+    s7_ch2, _ = reduce_app(s7, RemoteChapterLoadedIntent(ch2, (b"c2_p0",)))
+    _, fx_prev_ch = reduce_app(s7_ch2, PrevChapterIntent())
+    assert any(isinstance(e, DownloadChapterEffect) and e.chapter == ch1 for e in fx_prev_ch)
 
     # Back from reader returns cleanly to DETAIL
     s8, _ = reduce_app(s7, BackFromReaderIntent())

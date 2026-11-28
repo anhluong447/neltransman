@@ -110,6 +110,16 @@ class BackFromReaderIntent:
 
 
 @dataclass(frozen=True)
+class NextChapterIntent:
+    pass
+
+
+@dataclass(frozen=True)
+class PrevChapterIntent:
+    pass
+
+
+@dataclass(frozen=True)
 class ClearErrorIntent:
     pass
 
@@ -133,5 +143,7 @@ type AppIntent = (
     | SaveReadingProgressIntent
     | UpdateSettingsIntent
     | BackFromReaderIntent
+    | NextChapterIntent
+    | PrevChapterIntent
     | ClearErrorIntent
 )

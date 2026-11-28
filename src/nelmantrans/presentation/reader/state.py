@@ -6,7 +6,7 @@ import hashlib
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
-from nelmantrans.domain.models import GlossaryEntry, TranslatedBox
+from nelmantrans.domain.models import DetectedBox, GlossaryEntry, TranslatedBox
 
 
 class ReaderMode(StrEnum):
@@ -34,6 +34,8 @@ class PageViewModel:
     page_hash: str
     original_bytes: bytes
     translated_bytes: bytes | None = None
+    detected_boxes: tuple[DetectedBox, ...] = ()
+    image_size: tuple[int, int] = (0, 0)
     boxes: tuple[TranslatedBox, ...] = ()
     status: PageStatus = PageStatus.IDLE
     from_cache: bool = False
