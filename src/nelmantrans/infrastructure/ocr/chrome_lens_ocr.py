@@ -63,7 +63,7 @@ class ChromeLensOcrConfig:
     max_retries: int = 2
     base_backoff_seconds: float = 0.8
     max_backoff_seconds: float = 6.0
-    region_margin_px: float = 8.0
+    region_margin_px: float = 4.0
 
 
 def _proto_box_to_pixel_bbox(

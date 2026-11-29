@@ -227,7 +227,7 @@ def _assign_segment_to_region(
     seg: OcrSegment,
     regions: tuple[DetectedRegion, ...],
     *,
-    margin_px: float = 8.0,
+    margin_px: float = 4.0,
 ) -> str | None:
     """Return the best owning region_id for a segment, or None if outside all regions."""
     seg_area = max(1, seg.bbox.width * seg.bbox.height)
@@ -241,29 +241,29 @@ def _assign_segment_to_region(
         pbox = reg.primary_bbox
         # Tier 3: segment overlaps region's text_boxes (highest precision)
         inter_text = sum(_intersection_area(seg.bbox, tb) for tb in reg.text_boxes)
+        ratio_text = min(1.0, inter_text / float(seg_area))
         center_in_text = any(
             tb.x <= cx <= tb.x2 and tb.y <= cy <= tb.y2 for tb in reg.text_boxes
         )
-        if inter_text > 0 or center_in_text:
-            ratio = min(1.0, inter_text / float(seg_area))
+        if center_in_text or ratio_text >= 0.25:
             dist_penalty = _center_dist_sq(seg.bbox, pbox) * 1e-6
-            score = ratio * 2.0 + (1.0 if center_in_text else 0.0) - dist_penalty
+            score = ratio_text * 2.0 + (1.0 if center_in_text else 0.0) - dist_penalty
             tier = 3
         elif reg.bubble_bbox is not None and (
-            _intersection_area(seg.bbox, reg.bubble_bbox) > 0
-            or (
-                reg.bubble_bbox.x <= cx <= reg.bubble_bbox.x2
-                and reg.bubble_bbox.y <= cy <= reg.bubble_bbox.y2
-            )
+            reg.bubble_bbox.x <= cx <= reg.bubble_bbox.x2
+            and reg.bubble_bbox.y <= cy <= reg.bubble_bbox.y2
         ):
-            # Tier 2: inside bubble_bbox, tie-broken strictly by proximity to text_boxes
+            # Tier 2: center strictly inside bubble_bbox AND close to text_boxes
+            dist_sq = _point_to_box_dist_sq(cx, cy, pbox)
+            if dist_sq > (margin_px * 3.0) ** 2 and ratio_text < 0.15:
+                continue
             inter_bub = _intersection_area(seg.bbox, reg.bubble_bbox)
             ratio = min(1.0, inter_bub / float(seg_area))
-            dist_sq = _point_to_box_dist_sq(cx, cy, pbox)
             score = ratio - dist_sq * 1e-4
             tier = 2
         else:
-            # Tier 1: small proximity margin around text_boxes (handles tight CTD boxes)
+            # Tier 1: tight proximity margin around text_boxes (handles slightly clipped CTD boxes
+            # without sucking in external SFX like Japanese sound effects next to bubble edges)
             dist_sq = _point_to_box_dist_sq(cx, cy, pbox)
             if dist_sq > margin_px * margin_px:
                 continue
@@ -283,7 +283,7 @@ def map_segments_to_regions(
     regions: tuple[DetectedRegion, ...],
     *,
     detected_language: str = "",
-    margin_px: float = 8.0,
+    margin_px: float = 4.0,
 ) -> tuple[RegionOcrResult, ...]:
     """Assign each page OCR segment to at most one DetectedRegion and assemble text."""
     if not regions:

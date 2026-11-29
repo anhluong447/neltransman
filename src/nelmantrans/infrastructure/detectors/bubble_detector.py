@@ -21,6 +21,8 @@ class BubbleOwnership:
     is_dark: bool
     bbox: BoundingBox
     mask: np.ndarray  # uint8 binary mask (0/1) cropped to `bbox`
+    is_closed: bool = True
+    interior_art_ratio: float = 0.0
 
 
 def estimate_bubble_background(
@@ -192,7 +194,15 @@ def compute_disjoint_bubble_ownership(
 
     # Pass 1: build each bubble's local candidate interior mask independently
     candidates: list[
-        tuple[DetectedBox, tuple[int, int, int], bool, tuple[int, int, int, int], np.ndarray]
+        tuple[
+            DetectedBox,
+            tuple[int, int, int],
+            bool,
+            tuple[int, int, int, int],
+            np.ndarray,
+            bool,
+            float,
+        ]
     ] = []
     for det in text_boxes:
         is_bubble, bg_color = estimate_bubble_background(
@@ -212,10 +222,21 @@ def compute_disjoint_bubble_ownership(
         target = np.array(bg_color, dtype=np.float32)
         bg_bin = (np.linalg.norm(roi - target, axis=2) <= color_tolerance).astype(np.uint8)
 
-        bx1 = max(0, det.bbox.x - rx1)
-        by1 = max(0, det.bbox.y - ry1)
-        bx2 = min(rx2 - rx1, det.bbox.x2 - rx1)
-        by2 = min(ry2 - ry1, det.bbox.y2 - ry1)
+        bx1 = max(0, det.bbox.x - rx1 - 4)
+        by1 = max(0, det.bbox.y - ry1 - 2)
+        bx2 = min(rx2 - rx1, det.bbox.x2 - rx1 + 4)
+        by2 = min(ry2 - ry1, det.bbox.y2 - ry1 + 2)
+
+        # Measure how much non-text dark artwork (e.g. clothing stripes) intrudes inside det.bbox
+        in_det_bg = bg_bin[by1:by2, bx1:bx2]
+        if text_dil is not None and in_det_bg.size > 0:
+            in_det_txt = text_dil[ry1:ry2, rx1:rx2][by1:by2, bx1:bx2]
+            non_txt = in_det_txt == 0
+            interior_art_ratio = (
+                float(np.mean(in_det_bg[non_txt] == 0)) if np.any(non_txt) else 0.0
+            )
+        else:
+            interior_art_ratio = 0.0
 
         # Allow flood-fill to traverse text strokes inside det.bbox (never outside!)
         traversable = bg_bin.copy()
@@ -242,10 +263,12 @@ def compute_disjoint_bubble_ownership(
             best_lbl = max(touching, key=lambda lbl: int(np.sum(seed_region == lbl)))
             comp_mask = (labels == best_lbl).astype(np.uint8)
 
-        # Fill ONLY small internal holes (unmasked glyphs/punctuation), never large artwork
+        # Fill ONLY small internal holes (unmasked glyphs/punctuation), never large artwork.
+        # When significant artwork/stripes already intrude inside det.bbox, skip blind hole-fill
+        # so thin jacket stripes are never erased into solid white blobs.
         comp_area = int(comp_mask.sum())
         filled_interior = comp_mask.copy()
-        if comp_area > 0:
+        if comp_area > 0 and interior_art_ratio < 0.12:
             contours, _ = cv2.findContours(
                 comp_mask * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE
             )
@@ -261,20 +284,68 @@ def compute_disjoint_bubble_ownership(
                 if int(hstats[hl, cv2.CC_STAT_AREA]) <= max_hole:
                     filled_interior[hlabels == hl] = 1
 
-        border_hits = (
-            int(np.sum(filled_interior[0, :] > 0))
-            + int(np.sum(filled_interior[-1, :] > 0))
-            + int(np.sum(filled_interior[:, 0] > 0))
-            + int(np.sum(filled_interior[:, -1] > 0))
-        )
+        top_hit = int(np.sum(filled_interior[0, :] > 0))
+        bot_hit = int(np.sum(filled_interior[-1, :] > 0))
+        left_hit = int(np.sum(filled_interior[:, 0] > 0))
+        right_hit = int(np.sum(filled_interior[:, -1] > 0))
+        border_hits = top_hit + bot_hit + left_hit + right_hit
         perim = 2 * (filled_interior.shape[0] + filled_interior.shape[1])
         leaked = perim > 0 and border_hits > int(0.50 * perim)
 
+        used_fallback = False
         if leaked or int(filled_interior.sum()) < max(16, (bx2 - bx1) * (by2 - by1) // 3):
             filled_interior = _expand_open_bubble_fallback(traversable, bx1, by1, bx2, by2)
+            used_fallback = True
+        else:
+            # Guard against flooding through a narrow neck into a second undetected lobe
+            det_area = max(1, (bx2 - bx1) * (by2 - by1))
+            if int(filled_interior.sum()) > det_area * 3.5:
+                k_sz = max(9, min(21, min(bx2 - bx1, by2 - by1) // 3))
+                if k_sz % 2 == 0:
+                    k_sz += 1
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz))
+                opened = cv2.morphologyEx(filled_interior, cv2.MORPH_OPEN, kernel)
+                n_op, op_lbls = cv2.connectedComponents(opened, connectivity=8)
+                if n_op > 2:
+                    hit = set(np.unique(op_lbls[by1:by2, bx1:bx2]).tolist()) - {0}
+                    if hit:
+                        kept = np.isin(op_lbls, list(hit)).astype(np.uint8)
+                        restored = cv2.dilate(kept, kernel, iterations=1) & filled_interior
+                        if int(restored.sum()) >= det_area:
+                            filled_interior = restored
 
+        # Verify closure: if flood-fill hit the local ROI boundary (e.g. a large speech bubble),
+        # cast 4 cardinal rays on base_rgb from det.bbox edges up to 160px to confirm a real
+        # enclosing bubble wall exists in at least 3 directions (not an open white background).
+        is_closed_cand = interior_art_ratio < 0.08
+        if is_closed_cand and (leaked or used_fallback):
+            cx = (det.bbox.x + det.bbox.x2) // 2
+            cy = (det.bbox.y + det.bbox.y2) // 2
+            ray_lim = 160
+            rays = (
+                base_rgb[cy, max(0, det.bbox.x - ray_lim) : det.bbox.x],
+                base_rgb[cy, det.bbox.x2 : min(im_w, det.bbox.x2 + ray_lim)],
+                base_rgb[max(0, det.bbox.y - ray_lim) : det.bbox.y, cx],
+                base_rgb[det.bbox.y2 : min(im_h, det.bbox.y2 + ray_lim), cx],
+            )
+            enclosed_dirs = 0
+            for ray in rays:
+                if len(ray) == 0:
+                    continue
+                ray_d = np.linalg.norm(ray.astype(np.float32) - target, axis=1)
+                if np.any(ray_d > color_tolerance + 10.0):
+                    enclosed_dirs += 1
+            is_closed_cand = enclosed_dirs >= 3
         candidates.append(
-            (det, bg_color, _luminance(bg_color) < 128.0, (rx1, ry1, rx2, ry2), filled_interior)
+            (
+                det,
+                bg_color,
+                _luminance(bg_color) < 128.0,
+                (rx1, ry1, rx2, ry2),
+                filled_interior,
+                is_closed_cand,
+                interior_art_ratio,
+            )
         )
 
     if not candidates:
@@ -285,7 +356,9 @@ def compute_disjoint_bubble_ownership(
     best_dist = np.full((im_h, im_w), np.inf, dtype=np.float32)
     second_dist = np.full((im_h, im_w), np.inf, dtype=np.float32)
 
-    for idx, (det, _bg, _dark, (rx1, ry1, rx2, ry2), mask_local) in enumerate(candidates, start=1):
+    for idx, (det, _bg, _dark, (rx1, ry1, rx2, ry2), mask_local, _cl, _art) in enumerate(
+        candidates, start=1
+    ):
         claimed = mask_local > 0
         if not np.any(claimed):
             continue
@@ -314,17 +387,23 @@ def compute_disjoint_bubble_ownership(
 
     # Pass 3: extract each bubble's connected owned component around its own text box
     ownerships: dict[int, BubbleOwnership] = {}
-    for idx, (det, bg_color, is_dark, (rx1, ry1, rx2, ry2), _mask_local) in enumerate(
-        candidates, start=1
-    ):
+    for idx, (
+        det,
+        bg_color,
+        is_dark,
+        (rx1, ry1, rx2, ry2),
+        _mask_local,
+        is_closed_cand,
+        interior_art_ratio,
+    ) in enumerate(candidates, start=1):
         owned_roi = (owner_id[ry1:ry2, rx1:rx2] == idx).astype(np.uint8)
         if not np.any(owned_roi):
             continue
 
-        bx1 = max(0, det.bbox.x - rx1)
-        by1 = max(0, det.bbox.y - ry1)
-        bx2 = min(rx2 - rx1, det.bbox.x2 - rx1)
-        by2 = min(ry2 - ry1, det.bbox.y2 - ry1)
+        bx1 = max(0, det.bbox.x - rx1 - 4)
+        by1 = max(0, det.bbox.y - ry1 - 2)
+        bx2 = min(rx2 - rx1, det.bbox.x2 - rx1 + 4)
+        by2 = min(ry2 - ry1, det.bbox.y2 - ry1 + 2)
 
         # Keep only the component overlapping det.bbox so stray disconnected fragments drop
         nc, clabels = cv2.connectedComponents(owned_roi, connectivity=8)
@@ -343,12 +422,15 @@ def compute_disjoint_bubble_ownership(
         ox2 = rx1 + int(xs.max()) + 1
         oy2 = ry1 + int(ys.max()) + 1
         cropped = owned_roi[oy1 - ry1 : oy2 - ry1, ox1 - rx1 : ox2 - rx1].copy()
+        touches_img_edge = ox1 <= 2 or oy1 <= 2 or ox2 >= im_w - 2 or oy2 >= im_h - 2
         ownerships[det.id] = BubbleOwnership(
             box_id=det.id,
             bg_color=bg_color,
             is_dark=is_dark,
             bbox=BoundingBox(x=ox1, y=oy1, width=ox2 - ox1, height=oy2 - oy1),
             mask=cropped,
+            is_closed=is_closed_cand and (not touches_img_edge),
+            interior_art_ratio=interior_art_ratio,
         )
 
     return ownerships
