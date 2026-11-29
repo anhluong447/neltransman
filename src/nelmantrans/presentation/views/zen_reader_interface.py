@@ -25,6 +25,7 @@ from PySide6.QtGui import (
     QMouseEvent,
     QPainter,
     QShortcut,
+    QWheelEvent,
 )
 from PySide6.QtWidgets import (
     QFrame,
@@ -200,6 +201,23 @@ class ZenReaderInterface(QWidget):
     """Distraction-free Zen Manga Reader with responsive HUD, arrow nav, and corner loader."""
 
     focus_mode_changed = Signal(bool)
+    zoom_changed = Signal(float)
+
+    _ZOOM_LEVELS: tuple[float, ...] = (
+        0.50,
+        0.65,
+        0.80,
+        1.00,
+        1.15,
+        1.30,
+        1.50,
+        1.75,
+        2.00,
+        2.50,
+        3.00,
+    )
+    _ZOOM_MIN: float = 0.50
+    _ZOOM_MAX: float = 3.00
 
     def __init__(
         self,
@@ -235,18 +253,19 @@ class ZenReaderInterface(QWidget):
         self._compact_hud: tuple[bool, bool] | None = None
         self._last_chapter_generation = -1
         self._strip_anchor: tuple[int, float] | None = None
+        self._zoom_factor: float = 1.0
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         style_with_palette(self, _reader_style)
 
         self._outer_layout = QHBoxLayout(self)
-        self._outer_layout.setContentsMargins(22, 69, 22, 34)
+        self._outer_layout.setContentsMargins(12, 58, 12, 26)
         self._outer_layout.setSpacing(12)
         self.canvas_panel = _ReaderBackdrop(self)
         self._outer_layout.addWidget(self.canvas_panel, 1)
         self._canvas_layout = QVBoxLayout(self.canvas_panel)
-        self._canvas_layout.setContentsMargins(13, 52, 13, 57)
+        self._canvas_layout.setContentsMargins(8, 44, 8, 46)
         self._canvas_layout.setSpacing(0)
         self._background_anim = QPropertyAnimation(self.canvas_panel, b"backgroundColor", self)
         self._background_anim.setDuration(170)
@@ -411,6 +430,18 @@ class ZenReaderInterface(QWidget):
         self.original_btn.setAccessibleName("Hiện ảnh gốc")
         self.original_btn.setToolTip("Bật hoặc tắt ảnh gốc · giữ Space để xem tạm")
         self.original_btn.setCheckable(True)
+        self.zoom_out_btn = PushButton("−", self.canvas_hud)
+        self.zoom_out_btn.setFixedWidth(32)
+        self.zoom_out_btn.setAccessibleName("Thu nhỏ")
+        self.zoom_out_btn.setToolTip("Thu nhỏ (Ctrl+-)")
+        self.zoom_reset_btn = PushButton("100%", self.canvas_hud)
+        self.zoom_reset_btn.setMinimumWidth(56)
+        self.zoom_reset_btn.setAccessibleName("Vừa cửa sổ")
+        self.zoom_reset_btn.setToolTip("Đặt lại vừa khít cửa sổ (Ctrl+0)")
+        self.zoom_in_btn = PushButton("+", self.canvas_hud)
+        self.zoom_in_btn.setFixedWidth(32)
+        self.zoom_in_btn.setAccessibleName("Phóng to")
+        self.zoom_in_btn.setToolTip("Phóng to (Ctrl++)")
         self.drawer_btn = PushButton("Từ điển", self.canvas_hud)
         self.drawer_btn.setAccessibleName("Từ điển truyện")
         self.drawer_btn.setToolTip("Từ điển truyện (G)")
@@ -422,6 +453,9 @@ class ZenReaderInterface(QWidget):
         tools.addWidget(self.direction_btn)
         tools.addWidget(self.original_btn)
         tools.addStretch(1)
+        tools.addWidget(self.zoom_out_btn)
+        tools.addWidget(self.zoom_reset_btn)
+        tools.addWidget(self.zoom_in_btn)
         tools.addWidget(self.drawer_btn)
         tools.addWidget(self.retranslate_btn)
 
@@ -461,7 +495,10 @@ class ZenReaderInterface(QWidget):
         bot_l.addWidget(self.next_page_btn)
         bot_l.addWidget(self.next_chapter_btn)
 
-        hint = "Giữ Space để xem ảnh gốc  ·  ← → Lật trang  ·  R Dịch lại  ·  G Từ điển"
+        hint = (
+            "Giữ Space để xem ảnh gốc  ·  ← → Lật trang  ·  "
+            "Ctrl+± / Ctrl+Lăn chuột Thu phóng  ·  R Dịch lại  ·  G Từ điển"
+        )
         if on_open_diagnostics is not None:
             hint += "  ·  Ctrl+Shift+L Chẩn đoán"
         self.hint_label = QLabel(hint, self)
@@ -514,6 +551,9 @@ class ZenReaderInterface(QWidget):
         self.focus_btn.clicked.connect(lambda: self._store.dispatch(ToggleFocusModeIntent()))
         self.direction_btn.clicked.connect(self._toggle_direction)
         self.original_btn.clicked.connect(lambda: self._store.dispatch(ToggleOriginalIntent()))
+        self.zoom_out_btn.clicked.connect(self.zoom_out)
+        self.zoom_reset_btn.clicked.connect(self.reset_zoom)
+        self.zoom_in_btn.clicked.connect(self.zoom_in)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         self.page_slider.valueChanged.connect(self._on_slider_changed)
         self.scroll_area.verticalScrollBar().valueChanged.connect(self._on_long_strip_scrolled)
@@ -556,6 +596,71 @@ class ZenReaderInterface(QWidget):
     @property
     def focus_mode(self) -> bool:
         return self._focus_mode
+
+    @property
+    def zoom_factor(self) -> float:
+        return self._zoom_factor
+
+    def set_zoom(self, factor: float) -> None:
+        clamped = round(max(self._ZOOM_MIN, min(self._ZOOM_MAX, float(factor))), 2)
+        if abs(clamped - self._zoom_factor) < 0.005:
+            return
+        hbar = self.scroll_area.horizontalScrollBar()
+        vbar = self.scroll_area.verticalScrollBar()
+        h_ratio = (
+            (hbar.value() + hbar.pageStep() / 2.0) / max(1.0, hbar.maximum() + hbar.pageStep())
+            if hbar.maximum() > 0
+            else 0.5
+        )
+        v_ratio = (
+            (vbar.value() + vbar.pageStep() / 2.0) / max(1.0, vbar.maximum() + vbar.pageStep())
+            if vbar.maximum() > 0
+            else 0.5
+        )
+        self._zoom_factor = clamped
+        self._update_zoom_controls()
+        self._fit_canvases()
+        if self._zoom_factor > 1.001 and self._store.state.mode != ReaderMode.LONG_STRIP:
+            QTimer.singleShot(
+                0,
+                lambda hr=h_ratio, vr=v_ratio: self._restore_zoom_scroll(hr, vr),
+            )
+        self.zoom_changed.emit(self._zoom_factor)
+        self.focus_reader()
+
+    def _restore_zoom_scroll(self, h_ratio: float, v_ratio: float) -> None:
+        hbar = self.scroll_area.horizontalScrollBar()
+        vbar = self.scroll_area.verticalScrollBar()
+        if hbar.maximum() > 0:
+            hbar.setValue(round(h_ratio * (hbar.maximum() + hbar.pageStep()) - hbar.pageStep() / 2))
+        if vbar.maximum() > 0:
+            vbar.setValue(round(v_ratio * (vbar.maximum() + vbar.pageStep()) - vbar.pageStep() / 2))
+
+    def zoom_in(self) -> None:
+        for level in self._ZOOM_LEVELS:
+            if level > self._zoom_factor + 0.01:
+                self.set_zoom(level)
+                return
+        self.set_zoom(self._ZOOM_MAX)
+
+    def zoom_out(self) -> None:
+        for level in reversed(self._ZOOM_LEVELS):
+            if level < self._zoom_factor - 0.01:
+                self.set_zoom(level)
+                return
+        self.set_zoom(self._ZOOM_MIN)
+
+    def reset_zoom(self) -> None:
+        self.set_zoom(1.0)
+
+    def _update_zoom_controls(self) -> None:
+        pct = int(round(self._zoom_factor * 100))
+        self.zoom_reset_btn.setText(f"{pct}%")
+        self.zoom_out_btn.setEnabled(self._zoom_factor > self._ZOOM_MIN + 0.01)
+        self.zoom_in_btn.setEnabled(self._zoom_factor < self._ZOOM_MAX - 0.01)
+        self.zoom_reset_btn.setToolTip(
+            f"Tỉ lệ hiện tại: {pct}% (100% = vừa khít cửa sổ · Ctrl+0 để đặt lại)"
+        )
 
     def set_chapter_navigation(self, can_previous: bool, can_next: bool) -> None:
         self._chapter_navigation = (can_previous, can_next)
@@ -836,16 +941,30 @@ class ZenReaderInterface(QWidget):
             return
         state = self._store.state
         viewport = self.scroll_area.viewport()
-        width = max(1, viewport.width() - 12)
+        avail_w = max(1, viewport.width() - 12)
+        avail_h = max(1, viewport.height() - 10)
         vertical = state.mode == ReaderMode.LONG_STRIP
+        zoom = self._zoom_factor
+        zoomed_in = zoom > 1.001
+
+        self.scroll_area.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAsNeeded
+            if zoomed_in
+            else Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+
         anchor = self._pending_scroll or (self._current_scroll_anchor() if vertical else None)
         if vertical:
-            width = min(width, 680 if self._focus_mode else 570)
+            # Default 100% fills the reader viewport width cleanly; zoom scales proportionally.
+            width = max(120, round(avail_w * zoom))
             height = None
         else:
             count = len(self._canvases)
-            width = (width - (count - 1) * 11) // count
-            height = min(viewport.height() - 10, 860 if self._focus_mode else 620)
+            base_w = max(1, (avail_w - (count - 1) * 11) // count)
+            base_h = avail_h
+            # Default 100% scales to full window viewport (no artificial 620px/860px cap).
+            width = max(80, round(base_w * zoom))
+            height = max(80, round(base_h * zoom))
 
         self._syncing_scroll = True
         changed = False
@@ -1024,15 +1143,15 @@ class ZenReaderInterface(QWidget):
         self.focus_btn.setChecked(focused)
         self.focus_btn.setText("Thoát tập trung" if focused else "Tập trung")
         if focused:
-            self._canvas_layout.setContentsMargins(9, 47, 9, 49)
+            self._canvas_layout.setContentsMargins(4, 4, 4, 4)
         else:
-            self._canvas_layout.setContentsMargins(13, 52, 13, 57)
+            self._canvas_layout.setContentsMargins(8, 44, 8, 46)
         self._update_reader_margins()
         self.show_hud()
         self.focus_mode_changed.emit(focused)
 
     def _update_reader_margins(self) -> None:
-        margin, top, bottom = (11, 55, 10) if self._focus_mode else (22, 69, 34)
+        margin, top, bottom = (4, 6, 4) if self._focus_mode else (12, 58, 26)
         drawer_space = 328 if self._drawer_open and self.width() >= 760 else 0
         self._outer_layout.setContentsMargins(margin, top, margin + drawer_space, bottom)
 
@@ -1041,6 +1160,15 @@ class ZenReaderInterface(QWidget):
         if etype == QEvent.Type.Resize and obj is self.scroll_area.viewport():
             self._canvas_fit_timer.start(0)
             self._position_huds()
+        if etype == QEvent.Type.Wheel and isinstance(event, QWheelEvent):
+            if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+                delta = event.angleDelta().y()
+                if delta > 0:
+                    self.zoom_in()
+                elif delta < 0:
+                    self.zoom_out()
+                event.accept()
+                return True
         if etype in (QEvent.Type.MouseMove, QEvent.Type.HoverMove):
             self.show_hud()
             return False
@@ -1063,6 +1191,20 @@ class ZenReaderInterface(QWidget):
 
     def _handle_reader_key_press(self, event: QKeyEvent) -> bool:
         key = event.key()
+        mods = event.modifiers()
+        if mods & Qt.KeyboardModifier.ControlModifier:
+            if key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+                self.zoom_in()
+                event.accept()
+                return True
+            if key in (Qt.Key.Key_Minus, Qt.Key.Key_Underscore):
+                self.zoom_out()
+                event.accept()
+                return True
+            if key == Qt.Key.Key_0:
+                self.reset_zoom()
+                event.accept()
+                return True
         if key == Qt.Key.Key_Space and not event.isAutoRepeat():
             self._store.dispatch(SetPeekOriginalIntent(True))
             event.accept()

@@ -171,3 +171,52 @@ def test_retry_targets_the_failed_page_in_the_visible_spread(qtbot, ready_state)
     assert retry_indices == [1]
     assert not reader.retry_btn.isVisible()
     assert reader.corner_loading_pill.isVisible()
+
+
+def test_reader_full_scales_to_window_and_supports_zoom_in_out_reset(qtbot, ready_state) -> None:
+    store = _ReaderModel(ready_state, page_size=(800, 1200))
+    reader = _show(qtbot, store)
+    reader.resize(1440, 1080)
+    canvas = reader._canvases[0]
+
+    # Default 100% scales to full window viewport (no legacy 620px cap!)
+    qtbot.waitUntil(lambda: canvas.height() > 820, timeout=1500)
+    full_fit_h = canvas.height()
+    assert reader.zoom_factor == 1.0
+    assert reader.zoom_reset_btn.text() == "100%"
+    assert (
+        reader.scroll_area.horizontalScrollBarPolicy()
+        == Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+    )
+
+    # Zoom in via button increases canvas size proportionally and enables horizontal scrolling
+    reader.zoom_in_btn.click()
+    assert reader.zoom_factor == 1.15
+    assert reader.zoom_reset_btn.text() == "115%"
+    qtbot.waitUntil(lambda: canvas.height() > full_fit_h + 80, timeout=1500)
+    assert (
+        reader.scroll_area.horizontalScrollBarPolicy()
+        == Qt.ScrollBarPolicy.ScrollBarAsNeeded
+    )
+
+    # Ctrl+0 resets cleanly back to full-window fit (100%)
+    reader.focus_reader()
+    qtbot.keyClick(reader, Qt.Key.Key_0, modifier=Qt.KeyboardModifier.ControlModifier)
+    assert reader.zoom_factor == 1.0
+    assert reader.zoom_reset_btn.text() == "100%"
+    qtbot.waitUntil(lambda: abs(canvas.height() - full_fit_h) <= 4, timeout=1500)
+
+    # Zoom out via button shrinks canvas proportionally
+    reader.zoom_out_btn.click()
+    assert reader.zoom_factor == 0.80
+    assert reader.zoom_reset_btn.text() == "80%"
+    qtbot.waitUntil(lambda: canvas.height() < full_fit_h - 100, timeout=1500)
+
+    # Ctrl++ zooms back in via keyboard shortcut
+    reader.focus_reader()
+    qtbot.keyClick(reader, Qt.Key.Key_Plus, modifier=Qt.KeyboardModifier.ControlModifier)
+    assert reader.zoom_factor == 1.0
+
+    # Long strip mode also scales to full viewport width without legacy 570px cap
+    store.dispatch(SwitchModeIntent(ReaderMode.LONG_STRIP))
+    qtbot.waitUntil(lambda: reader._canvases[0].width() > 900, timeout=1500)
