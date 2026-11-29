@@ -17,6 +17,7 @@ from nelmantrans.domain.models import (
     DetectedBox,
     DetectedRegion,
     GlossaryEntry,
+    OcrTranslationInput,
     PageOcrResult,
     PageTranslationResult,
     TranslatedBox,
@@ -201,3 +202,16 @@ class OcrCachePort(Protocol):
         detector_fingerprint: str,
         source_language: str,
     ) -> None: ...
+
+
+class TextTranslatorPort(Protocol):
+    """Translates OCR-extracted text regions into structured Vietnamese output."""
+
+    def translate_regions(
+        self,
+        items: tuple[OcrTranslationInput, ...],
+        context: TranslationContext,
+        page_hash: str,
+        *,
+        high_quality: bool = False,
+    ) -> PageTranslationResult: ...

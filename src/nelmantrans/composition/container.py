@@ -25,6 +25,7 @@ from nelmantrans.application.use_cases import (
     TranslatePageUseCase,
     UpdateGlossaryUseCase,
 )
+from nelmantrans.composition.env_loader import load_gemini_env
 from nelmantrans.composition.paths import resolve_default_data_dir as resolve_default_data_dir
 from nelmantrans.infrastructure.catalog import MangaDexApiClient, MangaDexClientConfig
 from nelmantrans.infrastructure.detectors import (
@@ -32,9 +33,15 @@ from nelmantrans.infrastructure.detectors import (
     ComicTextDetectorOnnx,
     FileSomAnnotator,
 )
+from nelmantrans.infrastructure.ocr import ChromeLensOcrAdapter
 from nelmantrans.infrastructure.renderers import OpenCvPillowRenderer
 from nelmantrans.infrastructure.storage import SqliteMangaRepository
-from nelmantrans.infrastructure.translators import AgyCliTranslator, AgyTranslatorConfig
+from nelmantrans.infrastructure.translators import (
+    AgyCliTranslator,
+    AgyTranslatorConfig,
+    GeminiApiConfig,
+    GeminiApiTranslator,
+)
 from nelmantrans.presentation.app import AppSettings, AppState, AppStore, ThemeMode
 from nelmantrans.presentation.reader.state import ReaderState
 from nelmantrans.presentation.reader.store import ReaderStore
@@ -102,7 +109,26 @@ class AppContainer:
         )
         self.som_annotator = FileSomAnnotator(self.config.work_dir)
         self.translator = AgyCliTranslator(AgyTranslatorConfig(work_dir=self.config.work_dir))
+        self.ocr = ChromeLensOcrAdapter()
+        self.gemini_env = load_gemini_env(
+            repo_root=_REPO_ROOT, data_dir=self.config.db_path.parent
+        )
+        self.gemini_translator = GeminiApiTranslator(
+            GeminiApiConfig(
+                base_url=self.gemini_env.base_url,
+                api_keys=self.gemini_env.api_keys,
+                models_priority=self.gemini_env.models_priority,
+                active_key_index=self.gemini_env.active_key_index,
+            )
+        )
         self.renderer = OpenCvPillowRenderer()
+
+        saved_raw = self.repository.get_app_settings()
+        reading_direction = saved_raw.get("default_reading_direction", "auto")
+        saved_backend = saved_raw.get("translation_backend", "agy_cli")
+        if saved_backend not in ("agy_cli", "ocr_gemini_api"):
+            saved_backend = "agy_cli"
+        self._active_backend = saved_backend
 
         self.translate_use_case = TranslatePageUseCase(
             detector=self.detector,
@@ -112,6 +138,10 @@ class AppContainer:
             translation_cache=self.repository,
             glossary_repo=self.repository,
             detection_cache=self.repository,
+            ocr_port=self.ocr,
+            ocr_cache=self.repository,
+            text_translator=self.gemini_translator,
+            backend_provider=self.get_active_backend,
         )
         self.translate_batch_use_case = TranslateBatchUseCase(
             detector=self.detector,
@@ -121,6 +151,10 @@ class AppContainer:
             translation_cache=self.repository,
             glossary_repo=self.repository,
             detection_cache=self.repository,
+            ocr_port=self.ocr,
+            ocr_cache=self.repository,
+            text_translator=self.gemini_translator,
+            backend_provider=self.get_active_backend,
         )
         self.retranslate_use_case = RetranslatePageUseCase(self.translate_use_case)
         self.edit_box_use_case = EditBoxTranslationUseCase(
@@ -128,6 +162,7 @@ class AppContainer:
             renderer=self.renderer,
             translation_cache=self.repository,
             detection_cache=self.repository,
+            backend_provider=self.get_active_backend,
         )
         self.glossary_use_case = UpdateGlossaryUseCase(self.repository)
         self.search_use_case = SearchMangaUseCase(self.catalog)
@@ -135,8 +170,6 @@ class AppContainer:
         self.load_chapter_use_case = LoadRemoteChapterUseCase(self.catalog)
         self.library_use_case = ManageLibraryUseCase(self.repository)
 
-        saved_raw = self.repository.get_app_settings()
-        reading_direction = saved_raw.get("default_reading_direction", "auto")
         initial_settings = AppSettings(
             default_source_language=saved_raw.get("default_source_language", "all"),
             prefer_high_quality=saved_raw.get("prefer_high_quality", "0") == "1",
@@ -146,6 +179,7 @@ class AppContainer:
                 reading_direction if reading_direction in ("rtl", "ltr") else "auto"
             ),
             reduce_motion=saved_raw.get("reduce_motion", "0") == "1",
+            translation_backend=saved_backend,
         )
 
         self.scheduler = PrefetchScheduler(
@@ -159,6 +193,11 @@ class AppContainer:
             ui_invoker=ui_invoker,
             initial_state=ReaderState(prefer_high_quality=initial_settings.prefer_high_quality),
         )
+
+        def _on_backend_changed(new_backend: str) -> None:
+            self.set_active_backend(new_backend)
+            self.scheduler.cancel_all()
+
         self.app_store = AppStore(
             search_use_case=self.search_use_case,
             detail_use_case=self.detail_use_case,
@@ -176,12 +215,22 @@ class AppContainer:
                     "theme_mode": s.theme_mode.value,
                     "default_reading_direction": s.default_reading_direction,
                     "reduce_motion": "1" if s.reduce_motion else "0",
+                    "translation_backend": s.translation_backend,
                 }
             ),
             direction_getter=self.repository.get_series_reading_direction,
             direction_saver=self.repository.save_series_reading_direction,
+            on_backend_changed=_on_backend_changed,
         )
         self._closed = False
+
+    def get_active_backend(self) -> str:
+        return self._active_backend
+
+    def set_active_backend(self, backend: str) -> None:
+        self._active_backend = (
+            "ocr_gemini_api" if backend == "ocr_gemini_api" else "agy_cli"
+        )
 
     def close(self) -> None:
         if self._closed:
@@ -193,6 +242,8 @@ class AppContainer:
             ("reader_store", self.reader_store.shutdown),
             ("scheduler", self.scheduler.shutdown),
             ("translator", self.translator.close),
+            ("gemini_translator", self.gemini_translator.close),
+            ("ocr", self.ocr.close),
             ("catalog", self.catalog.close),
             ("sqlite", self.repository.close),
         ):

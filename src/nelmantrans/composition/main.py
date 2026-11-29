@@ -358,6 +358,65 @@ def _run_desktop(
             window.settings_interface.set_bridge_toggle(toggle_bridge)
         window.set_bridge_status(bridge.url if bridge is not None else None)
 
+        masked_keys = container.gemini_translator.rotator.masked_keys
+        if masked_keys:
+            preview = ", ".join(masked_keys[:2])
+            if len(masked_keys) > 2:
+                preview += f" (+{len(masked_keys) - 2})"
+            window.settings_interface.set_gemini_status(
+                f"{len(masked_keys)} key ({container.gemini_env.source}) · {preview}"
+            )
+        else:
+            window.settings_interface.set_gemini_status("Chưa có GEMINI_API_KEYS trong .env")
+
+        def test_gemini_connection() -> None:
+            assert window is not None
+            window.settings_interface.set_gemini_test_busy(True)
+
+            def _probe() -> None:
+                try:
+                    probes = container.gemini_translator.test_connection()
+                except Exception as exc:
+                    probes = ()
+                    err_msg = str(exc)
+                else:
+                    err_msg = ""
+
+                def _show() -> None:
+                    assert window is not None
+                    window.settings_interface.set_gemini_test_busy(False)
+                    if err_msg:
+                        window.show_banner("warning", "Gemini API", err_msg)
+                        return
+                    if not probes:
+                        window.show_banner(
+                            "warning", "Gemini API", "Chưa cấu hình GEMINI_API_KEYS trong .env."
+                        )
+                        return
+                    ok_probes = [p for p in probes if p.ok]
+                    if ok_probes:
+                        first = ok_probes[0]
+                        window.settings_interface.set_gemini_status(
+                            f"{len(ok_probes)}/{len(probes)} key sẵn sàng · "
+                            f"{first.model_used} ({first.latency_ms:.0f} ms)"
+                        )
+                        window.show_banner(
+                            "info",
+                            "Gemini API",
+                            f"Kết nối thành công {len(ok_probes)}/{len(probes)} key "
+                            f"({first.masked_key} · {first.model_used}).",
+                        )
+                    else:
+                        summary = "; ".join(f"{p.masked_key}: {p.error}" for p in probes[:2])
+                        window.show_banner("warning", "Gemini API", f"Thất bại: {summary}")
+
+                invoker.invoke(_show)
+
+            local_tasks.submit(_probe)
+
+        if masked_keys:
+            window.settings_interface.set_gemini_test_action(test_gemini_connection)
+
         if not model_present:
             log_event(_LOG, "startup.model_missing", level=logging.WARNING)
             window.show_banner(

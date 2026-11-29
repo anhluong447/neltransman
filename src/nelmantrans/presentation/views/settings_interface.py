@@ -80,7 +80,7 @@ class SettingsInterface(ScrollArea):
         self.setObjectName("settingsInterface")
         self.viewport().setObjectName("settingsViewport")
         self._store = app_store
-        self._form_settings: tuple[str, str, bool, str, bool] | None = None
+        self._form_settings: tuple[str, str, bool, str, bool, str] | None = None
 
         container = QWidget(self)
         container.setObjectName("settingsCanvas")
@@ -131,6 +131,34 @@ class SettingsInterface(ScrollArea):
         )
 
         translation, translation_layout = _settings_panel(container, "Dịch")
+        self.backend_combo = ComboBox(translation)
+        self.backend_combo.addItem("Antigravity CLI (Mặc định)", userData="agy_cli")
+        self.backend_combo.addItem("Google Lens OCR + Gemini API", userData="ocr_gemini_api")
+        _setting_row(
+            translation_layout,
+            "Phương thức dịch",
+            "Chọn AGY CLI mặc định hoặc Chrome Lens OCR kết hợp Gemini API xoay key.",
+            self.backend_combo,
+        )
+
+        self._gemini_test_action: Callable[[], None] | None = None
+        self.gemini_status_label = CaptionLabel("Chưa nạp .env Gemini API", translation)
+        self.gemini_status_label.setWordWrap(True)
+        self.test_gemini_btn = PushButton("Kiểm tra kết nối", translation)
+        self.test_gemini_btn.setEnabled(False)
+        self.test_gemini_btn.clicked.connect(self._on_test_gemini)
+        gemini_row = QWidget(translation)
+        gemini_layout = QHBoxLayout(gemini_row)
+        gemini_layout.setContentsMargins(0, 0, 0, 0)
+        gemini_layout.addWidget(self.gemini_status_label)
+        gemini_layout.addWidget(self.test_gemini_btn)
+        _setting_row(
+            translation_layout,
+            "Khóa Gemini (.env)",
+            "Đọc từ file .env cục bộ, không lưu vào cơ sở dữ liệu.",
+            gemini_row,
+        )
+
         self.lang_combo = ComboBox(translation)
         self.lang_combo.addItem("Tự động", userData="all")
         self.lang_combo.addItem("Nhật (ja)", userData="ja")
@@ -239,9 +267,25 @@ class SettingsInterface(ScrollArea):
                     default_reader_mode=str(self.mode_combo.currentData() or "single"),
                     default_reading_direction=str(self.direction_combo.currentData() or "auto"),
                     reduce_motion=self.reduce_motion_switch.isChecked(),
+                    translation_backend=str(self.backend_combo.currentData() or "agy_cli"),
                 )
             )
         )
+
+    def set_gemini_status(self, text: str) -> None:
+        self.gemini_status_label.setText(text)
+
+    def set_gemini_test_action(self, action: Callable[[], None] | None) -> None:
+        self._gemini_test_action = action
+        self.test_gemini_btn.setEnabled(action is not None)
+
+    def set_gemini_test_busy(self, busy: bool) -> None:
+        self.test_gemini_btn.setEnabled(not busy and self._gemini_test_action is not None)
+        self.test_gemini_btn.setText("Đang kiểm tra..." if busy else "Kiểm tra kết nối")
+
+    def _on_test_gemini(self) -> None:
+        if self._gemini_test_action is not None:
+            self._gemini_test_action()
 
     def set_bridge_status(self, address: str | None) -> None:
         self.bridge_status_label.setText(f"Đang lắng nghe · {address}" if address else "Đã dừng")
@@ -306,6 +350,7 @@ class SettingsInterface(ScrollArea):
             settings.prefer_high_quality,
             settings.default_reading_direction,
             settings.reduce_motion,
+            settings.translation_backend,
         )
         if form_settings == self._form_settings:
             return
@@ -314,6 +359,7 @@ class SettingsInterface(ScrollArea):
             (self.lang_combo, settings.default_source_language),
             (self.mode_combo, settings.default_reader_mode),
             (self.direction_combo, settings.default_reading_direction),
+            (self.backend_combo, settings.translation_backend),
         ):
             index = combo.findData(value)
             with QSignalBlocker(combo):
