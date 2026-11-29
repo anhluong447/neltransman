@@ -12,7 +12,9 @@ from nelmantrans.domain.catalog_models import (
     ReadingProgress,
 )
 from nelmantrans.domain.models import (
+    BubbleInstance,
     DetectedBox,
+    DetectedRegion,
     GlossaryEntry,
     PageTranslationResult,
     TranslatedBox,
@@ -28,12 +30,25 @@ class DetectionOutput:
     mask_png_bytes: bytes | None = None
     image_width: int = 0
     image_height: int = 0
+    detector_fingerprint: str = ""
+    regions: tuple[DetectedRegion, ...] = ()
 
 
 class TextDetectorPort(Protocol):
     """Detects manga text boxes and produces an optional pixel mask."""
 
     def detect(self, image_bytes: bytes) -> DetectionOutput: ...
+
+
+class BubbleDetectorPort(Protocol):
+    """Segments non-overlapping speech-bubble ownership masks for detected text units."""
+
+    def detect_bubbles(
+        self,
+        image_bytes: bytes,
+        text_boxes: tuple[DetectedBox, ...],
+        text_mask_png_bytes: bytes | None = None,
+    ) -> tuple[BubbleInstance, ...]: ...
 
 
 class PageTranslatorPort(Protocol):
