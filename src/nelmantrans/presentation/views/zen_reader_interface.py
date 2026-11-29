@@ -156,6 +156,19 @@ class ZenFadeCanvas(FadePageCanvas):
         if self._orig_pixmap.isNull():
             self.base_label.setText(f"Không có ảnh cho trang {page.page_index + 1}")
 
+    def refresh_translated(self, *, peek_original: bool) -> None:
+        """Reload translated pixmap in-place (e.g. after switching typesetting font)."""
+        if self._page_vm is None or not self._page_vm.has_translated:
+            return
+        self._translated_page = None
+        self._last_pixmap_target = None
+        prev_reduced = self._reduce_motion
+        self._reduce_motion = True
+        try:
+            super().set_page(self._page_vm, peek_original=peek_original)
+        finally:
+            self._reduce_motion = prev_reduced
+
     def fit_page(self, width: int, height: int | None) -> bool:
         natural = self._orig_pixmap.size()
         if natural.isEmpty():
@@ -254,6 +267,7 @@ class ZenReaderInterface(QWidget):
         self._last_chapter_generation = -1
         self._strip_anchor: tuple[int, float] | None = None
         self._zoom_factor: float = 1.0
+        self._on_font_changed: Callable[[str], None] | None = None
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
@@ -430,6 +444,11 @@ class ZenReaderInterface(QWidget):
         self.original_btn.setAccessibleName("Hiện ảnh gốc")
         self.original_btn.setToolTip("Bật hoặc tắt ảnh gốc · giữ Space để xem tạm")
         self.original_btn.setCheckable(True)
+        self.font_combo = ComboBox(self.canvas_hud)
+        self.font_combo.setAccessibleName("Font chữ dịch")
+        self.font_combo.setToolTip("Chọn phông chữ dịch truyện (áp dụng ngay lập tức)")
+        self.font_combo.setMaximumWidth(175)
+        self.font_combo.hide()
         self.zoom_out_btn = PushButton("−", self.canvas_hud)
         self.zoom_out_btn.setFixedWidth(32)
         self.zoom_out_btn.setAccessibleName("Thu nhỏ")
@@ -452,6 +471,7 @@ class ZenReaderInterface(QWidget):
         tools.addWidget(self.mode_combo)
         tools.addWidget(self.direction_btn)
         tools.addWidget(self.original_btn)
+        tools.addWidget(self.font_combo)
         tools.addStretch(1)
         tools.addWidget(self.zoom_out_btn)
         tools.addWidget(self.zoom_reset_btn)
@@ -554,6 +574,7 @@ class ZenReaderInterface(QWidget):
         self.zoom_out_btn.clicked.connect(self.zoom_out)
         self.zoom_reset_btn.clicked.connect(self.reset_zoom)
         self.zoom_in_btn.clicked.connect(self.zoom_in)
+        self.font_combo.currentIndexChanged.connect(self._on_font_combo_changed)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         self.page_slider.valueChanged.connect(self._on_slider_changed)
         self.scroll_area.verticalScrollBar().valueChanged.connect(self._on_long_strip_scrolled)
@@ -661,6 +682,41 @@ class ZenReaderInterface(QWidget):
         self.zoom_reset_btn.setToolTip(
             f"Tỉ lệ hiện tại: {pct}% (100% = vừa khít cửa sổ · Ctrl+0 để đặt lại)"
         )
+
+    def set_font_selector(
+        self,
+        options: tuple[tuple[str, str], ...],
+        active_font_id: str,
+        on_changed: Callable[[str], None] | None = None,
+    ) -> None:
+        """Populate the in-reader typesetting font selector dropdown."""
+        self._on_font_changed = on_changed
+        self.font_combo.blockSignals(True)
+        try:
+            self.font_combo.clear()
+            for font_id, label in options:
+                self.font_combo.addItem(label, userData=font_id)
+            idx = self.font_combo.findData(active_font_id)
+            if idx >= 0:
+                self.font_combo.setCurrentIndex(idx)
+            elif self.font_combo.count() > 0:
+                self.font_combo.setCurrentIndex(0)
+        finally:
+            self.font_combo.blockSignals(False)
+        self.font_combo.setVisible(self.font_combo.count() > 0)
+
+    def _on_font_combo_changed(self, idx: int) -> None:
+        font_id = self.font_combo.itemData(idx)
+        if isinstance(font_id, str) and self._on_font_changed is not None:
+            self._on_font_changed(font_id)
+        self.focus_reader()
+
+    def refresh_rendered_pages(self) -> None:
+        """Reload rendered pixmaps on currently mounted canvases (e.g. after a font change)."""
+        peek = self._store.state.viewing_original
+        for canvas in self._canvases:
+            canvas.refresh_translated(peek_original=peek)
+        self._fit_canvases()
 
     def set_chapter_navigation(self, can_previous: bool, can_next: bool) -> None:
         self._chapter_navigation = (can_previous, can_next)

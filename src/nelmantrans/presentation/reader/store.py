@@ -72,6 +72,7 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
         self._io_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="reader_io")
         self._closed = False
         self._chapter_trace = ""
+        self._page_artifacts: dict[str, TranslatedPageArtifact] = {}
         self.register_effect_handler(self._handle_effect)
 
     def cancel_pending(self, active_chapter_id: str = "") -> int:
@@ -108,6 +109,7 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
             return self.state
         if isinstance(intent, UnloadChapterIntent):
             self.image_store.clear()
+            self._page_artifacts.clear()
             if self.state.chapter_id:
                 log_event(
                     _LOG, "reader.chapter.closed", level=logging.INFO,
@@ -117,6 +119,7 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
             self._chapter_trace = ""
         elif isinstance(intent, LoadChapterIntent):
             self.image_store.clear()
+            self._page_artifacts.clear()
             trace = get_diagnostic_context().get("trace_id")
             self._chapter_trace = str(trace or f"reader-{uuid4().hex}")
             log_event(
@@ -179,6 +182,59 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
     def _store_render(self, artifact: TranslatedPageArtifact) -> None:
         if artifact.translation.boxes or not artifact.translation.warnings:
             self.image_store.put_translated(artifact.page_hash, artifact.rendered_image_bytes)
+            self._page_artifacts[artifact.page_hash] = artifact
+
+    def rerender_loaded_pages(
+        self,
+        render_page_fn: Callable[[bytes, tuple, tuple, bytes | None], bytes],
+        *,
+        on_updated: Callable[[], None] | None = None,
+    ) -> int:
+        """Re-render cached pages with the active renderer font without re-running OCR/LLM."""
+        if self._closed or not self._page_artifacts:
+            return 0
+        chapter_gen = self.state.chapter_generation
+        visible_hashes = {p.page_hash for p in self.state.visible_pages if p.page_hash}
+
+        def _rerender_one(page_hash: str) -> bool:
+            art = self._page_artifacts.get(page_hash)
+            if art is None or not art.detection.boxes or not art.translation.boxes:
+                return False
+            orig = self.image_store.get_original(page_hash)
+            if not orig:
+                return False
+            new_bytes = render_page_fn(
+                orig,
+                art.detection.boxes,
+                art.translation.boxes,
+                art.detection.mask_png_bytes,
+            )
+            if self.state.chapter_generation != chapter_gen or self._closed:
+                return False
+            self.image_store.put_translated(page_hash, new_bytes)
+            return True
+
+        updated_now = 0
+        for h in list(visible_hashes):
+            if _rerender_one(h):
+                updated_now += 1
+        if updated_now > 0 and on_updated is not None:
+            on_updated()
+
+        remaining = [h for h in list(self._page_artifacts.keys()) if h not in visible_hashes]
+        if remaining:
+            def _bg_rerender() -> None:
+                changed = False
+                for h in remaining:
+                    if self._closed or self.state.chapter_generation != chapter_gen:
+                        return
+                    if _rerender_one(h):
+                        changed = True
+                if changed and on_updated is not None and not self._closed:
+                    self._run_on_ui(on_updated)
+
+            self._submit(_bg_rerender, "rerender_font")
+        return updated_now + len(remaining)
 
     def _page_input(
         self, effect: TranslatePageEffect | TranslateBatchEffect,

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
@@ -21,16 +21,14 @@ from nelmantrans.infrastructure.detectors.bubble_detector import (
     estimate_bubble_background,
 )
 from nelmantrans.infrastructure.diagnostics.records import log_event
+from nelmantrans.infrastructure.renderers.font_registry import (
+    DEFAULT_FONT_ID,
+    resolve_font_spec,
+)
 
 _LOG = logging.getLogger(__name__)
 
-_DEFAULT_FONT_CANDIDATES = (
-    "segoeuib.ttf",
-    "tahomabd.ttf",
-    "calibrib.ttf",
-    "arialbd.ttf",
-    "DejaVuSans-Bold.ttf",
-)
+_, _DEFAULT_FONT_CANDIDATES, _DEFAULT_FONT_VARIATION = resolve_font_spec(DEFAULT_FONT_ID)
 _VI_GLYPH_PROBE = "ăâđêôơưĂÂĐÊÔƠƯệộữả"
 
 LayoutStatus = Literal["fits", "overflow", "unsafe_geometry"]
@@ -41,6 +39,7 @@ class AdaptiveRendererConfig:
     """Configuration for adaptive bubble fill, inpainting, and Vietnamese typesetting."""
 
     font_candidates: tuple[str, ...] = _DEFAULT_FONT_CANDIDATES
+    font_variation: str | None = _DEFAULT_FONT_VARIATION
     min_font_size: int = 11
     max_font_size: int = 28
     line_spacing_ratio: float = 1.24
@@ -87,13 +86,14 @@ def _supports_vietnamese(font: ImageFont.FreeTypeFont) -> bool:
     return all(bytes(font.getmask(ch)) != notdef for ch in _VI_GLYPH_PROBE)
 
 
-@lru_cache(maxsize=64)
+@lru_cache(maxsize=256)
 def load_comic_font(
     size: int,
     candidates: tuple[str, ...] = _DEFAULT_FONT_CANDIDATES,
+    variation: str | None = _DEFAULT_FONT_VARIATION,
 ) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
     """Load the first available Unicode-capable font covering Vietnamese diacritics."""
-    for candidate in candidates:
+    for idx, candidate in enumerate(candidates):
         p = Path(candidate)
         paths_to_try = [candidate]
         if not p.is_absolute():
@@ -105,6 +105,23 @@ def load_comic_font(
                 font = ImageFont.truetype(font_ref, size=size)
             except OSError:
                 continue
+            # Apply requested variable-font weight (e.g. 'SemiBold' / 'Bold') on primary candidate
+            if idx == 0 and variation:
+                try:
+                    raw_names = font.get_variation_names()
+                    names = [
+                        n.decode("utf-8", "ignore") if isinstance(n, bytes) else str(n)
+                        for n in raw_names
+                    ]
+                    match = (
+                        variation
+                        if variation in names
+                        else next((n for n in names if variation.lower() in n.lower()), None)
+                    )
+                    if match:
+                        font.set_variation_by_name(match)
+                except (OSError, AttributeError, ValueError):
+                    pass
             if _supports_vietnamese(font):
                 return font
     return ImageFont.load_default()
@@ -177,6 +194,7 @@ def fit_vietnamese_text(
     line_spacing_ratio: float = 1.24,
     stroke_ratio: float = 0.0,
     font_candidates: tuple[str, ...] = _DEFAULT_FONT_CANDIDATES,
+    font_variation: str | None = _DEFAULT_FONT_VARIATION,
 ) -> FittedTextLayout:
     """Find the largest readable font size so wrapped Vietnamese text fits inside a box."""
     clean = " ".join(text.strip().split())
@@ -198,7 +216,7 @@ def fit_vietnamese_text(
     fallback: FittedTextLayout | None = None
     for allow_split in (False, True):
         for size in range(max_font_size, min_font_size - 1, -1):
-            font = load_comic_font(size, font_candidates)
+            font = load_comic_font(size, font_candidates, font_variation)
             stroke_w = max(2, int(round(size * stroke_ratio))) if stroke_ratio > 0 else 0
 
             def _measure(
@@ -471,6 +489,7 @@ def fit_text_in_mask(
     line_spacing_ratio: float = 1.20,
     border_margins: tuple[int, ...] = (4, 2),
     font_candidates: tuple[str, ...] = _DEFAULT_FONT_CANDIDATES,
+    font_variation: str | None = _DEFAULT_FONT_VARIATION,
 ) -> MaskAwareLayout:
     """Contour-aware Vietnamese typesetting centered optically on a single shared axis.
 
@@ -514,7 +533,7 @@ def fit_text_in_mask(
 
         for allow_split in (False, True):
             for size in range(max_font_size, min_font_size - 1, -1):
-                font = load_comic_font(size, font_candidates)
+                font = load_comic_font(size, font_candidates, font_variation)
                 clean = _sanitize_render_text(raw_clean, font)
                 words = clean.split()
                 if not words:
@@ -736,8 +755,35 @@ _estimate_bubble_background = estimate_bubble_background
 class OpenCvPillowRenderer:
     """PageRendererPort adapter combining disjoint bubble ownership, inpainting & Unicode layout."""
 
-    def __init__(self, config: AdaptiveRendererConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: AdaptiveRendererConfig | None = None,
+        *,
+        font_id: str | None = None,
+        custom_fonts_dir: Path | None = None,
+    ) -> None:
         self._config = config or AdaptiveRendererConfig()
+        self._custom_fonts_dir = custom_fonts_dir
+        self._active_font_id = DEFAULT_FONT_ID
+        if font_id is not None:
+            self.set_font(font_id, custom_fonts_dir=custom_fonts_dir)
+
+    @property
+    def active_font_id(self) -> str:
+        return self._active_font_id
+
+    def set_font(self, font_id: str, *, custom_fonts_dir: Path | None = None) -> str:
+        """Switch active typesetting font preset thread-safely via immutable config swap."""
+        fdir = custom_fonts_dir if custom_fonts_dir is not None else self._custom_fonts_dir
+        resolved_id, candidates, variation = resolve_font_spec(font_id, custom_fonts_dir=fdir)
+        self._custom_fonts_dir = fdir
+        self._active_font_id = resolved_id
+        self._config = replace(
+            self._config,
+            font_candidates=candidates,
+            font_variation=variation,
+        )
+        return resolved_id
 
     def render_page_with_report(
         self,
@@ -747,6 +793,7 @@ class OpenCvPillowRenderer:
         mask_png_bytes: bytes | None = None,
     ) -> tuple[bytes, dict[int, str], dict[int, BubbleOwnership]]:
         """Render translated boxes transactionally and return (bytes, statuses, ownerships)."""
+        cfg = self._config
         with Image.open(BytesIO(original_image_bytes)) as raw_im:
             oriented = ImageOps.exif_transpose(raw_im) or raw_im
             base_rgb = np.array(oriented.convert("RGB"), dtype=np.uint8)
@@ -767,8 +814,8 @@ class OpenCvPillowRenderer:
             base_rgb,
             detected_boxes,
             mask_arr,
-            color_tolerance=self._config.color_match_tolerance,
-            max_expand_px=self._config.max_horizontal_expand_px,
+            color_tolerance=cfg.color_match_tolerance,
+            max_expand_px=cfg.max_horizontal_expand_px,
         )
 
         # Pass 1 (Layout BEFORE erasing!): plan every box transactionally
@@ -796,21 +843,22 @@ class OpenCvPillowRenderer:
                 )
             )
             if use_bubble and own is not None:
-                effective_min = min(self._config.min_font_size, 8)
+                effective_min = min(cfg.min_font_size, 8)
                 clean_len = len(" ".join(tr.vi.strip().split()))
                 effective_max = (
-                    max(self._config.max_font_size, 38)
+                    max(cfg.max_font_size, 38)
                     if clean_len <= 4
-                    else self._config.max_font_size
+                    else cfg.max_font_size
                 )
                 layout = fit_text_in_mask(
                     tr.vi,
                     own.mask,
                     min_font_size=effective_min,
                     max_font_size=effective_max,
-                    line_spacing_ratio=min(self._config.line_spacing_ratio, 1.20),
-                    border_margins=(self._config.bubble_padding_px, 2),
-                    font_candidates=self._config.font_candidates,
+                    line_spacing_ratio=min(cfg.line_spacing_ratio, 1.20),
+                    border_margins=(cfg.bubble_padding_px, 2),
+                    font_candidates=cfg.font_candidates,
+                    font_variation=cfg.font_variation,
                 )
                 if layout.status == "fits" and layout.placements:
                     bubble_plans.append((det, tr, own, layout))
@@ -830,25 +878,26 @@ class OpenCvPillowRenderer:
                     base_rgb,
                     det.bbox,
                     mask_arr,
-                    tolerance=self._config.color_match_tolerance,
+                    tolerance=cfg.color_match_tolerance,
                 )
-                pad = self._config.bubble_padding_px
+                pad = cfg.bubble_padding_px
                 inner_w = max(16, det.bbox.width - 2 * pad)
                 inner_h = max(16, det.bbox.height - 2 * pad)
                 effective_min = (
-                    min(self._config.min_font_size, 8)
+                    min(cfg.min_font_size, 8)
                     if inner_w < 64
-                    else self._config.min_font_size
+                    else cfg.min_font_size
                 )
                 free_layout = fit_vietnamese_text(
                     tr.vi,
                     inner_w,
                     inner_h,
                     min_font_size=effective_min,
-                    max_font_size=self._config.max_font_size,
-                    line_spacing_ratio=self._config.line_spacing_ratio,
+                    max_font_size=cfg.max_font_size,
+                    line_spacing_ratio=cfg.line_spacing_ratio,
                     stroke_ratio=0.16,
-                    font_candidates=self._config.font_candidates,
+                    font_candidates=cfg.font_candidates,
+                    font_variation=cfg.font_variation,
                 )
                 if free_layout.lines:
                     free_plans.append((det, tr, bg_color, free_layout))
@@ -865,7 +914,7 @@ class OpenCvPillowRenderer:
                 det.bbox,
                 own,
                 mask_arr,
-                color_tolerance=self._config.color_match_tolerance,
+                color_tolerance=cfg.color_match_tolerance,
             )
         for det, _tr, _bg, _layout in free_plans:
             self._inpaint_region(canvas, det.bbox, mask_arr)
@@ -875,7 +924,7 @@ class OpenCvPillowRenderer:
         draw = ImageDraw.Draw(pil_canvas)
 
         for _det, _tr, own, layout in bubble_plans:
-            font = load_comic_font(layout.font_size, self._config.font_candidates)
+            font = load_comic_font(layout.font_size, cfg.font_candidates, cfg.font_variation)
             text_fill = (245, 245, 245) if own.is_dark else (18, 18, 18)
             for item in layout.placements:
                 draw.text(
@@ -886,7 +935,7 @@ class OpenCvPillowRenderer:
                 )
 
         for det, _tr, bg_color, layout in free_plans:
-            font = load_comic_font(layout.font_size, self._config.font_candidates)
+            font = load_comic_font(layout.font_size, cfg.font_candidates, cfg.font_variation)
             is_light_bg = _luminance(bg_color) >= 128.0
             text_fill = (255, 255, 255) if not is_light_bg else (20, 20, 20)
             stroke_fill = (15, 15, 15) if not is_light_bg else (255, 255, 255)
@@ -907,7 +956,7 @@ class OpenCvPillowRenderer:
                 )
 
         out = BytesIO()
-        pil_canvas.save(out, format=self._config.output_format)
+        pil_canvas.save(out, format=cfg.output_format)
         log_event(
             _LOG,
             "renderer.page.completed",

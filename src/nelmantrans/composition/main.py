@@ -247,6 +247,13 @@ def _run_desktop(
             local_tasks.submit(update_in_background)
 
         window.settings_interface.set_cover_cache_action(update_cover_cache)
+        window.reader_view.set_font_selector(
+            container.get_font_options(),
+            container.active_font_id,
+            lambda fid: container.set_active_font(
+                fid, on_updated=window.reader_view.refresh_rendered_pages
+            ),
+        )
 
         def _on_chapter_sync(
             series_id: str,
