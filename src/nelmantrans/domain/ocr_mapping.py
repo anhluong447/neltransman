@@ -322,3 +322,108 @@ def map_segments_to_regions(
             )
         )
     return tuple(results)
+
+
+def _is_meaningful_rescue_text(text: str) -> bool:
+    """Reject isolated page numbers or single stray punctuation when rescuing unmapped OCR."""
+    clean = " ".join(text.strip().split())
+    if not clean:
+        return False
+    # Ignore pure page numbers (e.g. "1", "12", "288")
+    if clean.isdigit():
+        return False
+    letters = sum(1 for ch in clean if unicodedata.category(ch).startswith("L"))
+    if letters >= 2:
+        return True
+    # Allow short expressive exclamations like "!" / "!!" / "!?" / "…" only if >= 2 chars
+    return len(clean) >= 2 and any(ch in "!?！？" for ch in clean)
+
+
+def find_unmapped_ocr_clusters(
+    segments: tuple[OcrSegment, ...],
+    regions: tuple[DetectedRegion, ...],
+    *,
+    page_size: tuple[int, int] | None = None,
+    margin_px: float = 6.0,
+) -> tuple[tuple[BoundingBox, str], ...]:
+    """Group OCR segments unassigned to any DetectedRegion into candidate rescue boxes.
+
+    Pure domain geometry (no OpenCV dependency); caller validates closed-bubble ownership
+    before promoting candidates so open artwork/SFX/margin credits are never touched.
+    """
+    unmapped: list[OcrSegment] = []
+    im_w, im_h = page_size if page_size is not None else (0, 0)
+    for seg in segments:
+        txt = seg.text.strip()
+        if not txt:
+            continue
+        if regions and _assign_segment_to_region(seg, regions, margin_px=margin_px) is not None:
+            continue
+        bb = seg.bbox
+        if bb.width < 8 and bb.height < 8:
+            continue
+        if im_h > 0 and (bb.y < int(im_h * 0.04) or bb.y2 > int(im_h * 0.95)):
+            continue
+        # Skip fragments hugging an already-detected text box closely so we never spawn
+        # single-word micro-boxes inside the same narration block.
+        if regions and any(
+            _point_to_box_dist_sq(bb.center_x, bb.center_y, reg.primary_bbox) <= 14.0 * 14.0
+            for reg in regions
+        ):
+            continue
+        unmapped.append(seg)
+
+    if not unmapped:
+        return ()
+
+    parent = list(range(len(unmapped)))
+
+    def _find(a: int, _p: list[int] = parent) -> int:
+        while _p[a] != a:
+            _p[a] = _p[_p[a]]
+            a = _p[a]
+        return a
+
+    for i in range(len(unmapped)):
+        bi = unmapped[i].bbox
+        for j in range(i + 1, len(unmapped)):
+            bj = unmapped[j].bbox
+            gx = max(0, max(bi.x - bj.x2, bj.x - bi.x2))
+            gy = max(0, max(bi.y - bj.y2, bj.y - bi.y2))
+            if gx <= 18 and gy <= 20:
+                ra, rb = _find(i), _find(j)
+                if ra != rb:
+                    parent[ra] = rb
+
+    groups: dict[int, list[OcrSegment]] = {}
+    for idx, seg in enumerate(unmapped):
+        groups.setdefault(_find(idx), []).append(seg)
+
+    clusters: list[tuple[BoundingBox, str]] = []
+    for segs in groups.values():
+        x1 = min(s.bbox.x for s in segs)
+        y1 = min(s.bbox.y for s in segs)
+        x2 = max(s.bbox.x2 for s in segs)
+        y2 = max(s.bbox.y2 for s in segs)
+        if im_w > 0 and im_h > 0:
+            x1 = max(0, x1 - 3)
+            y1 = max(0, y1 - 3)
+            x2 = min(im_w, x2 + 3)
+            y2 = min(im_h, y2 + 3)
+        bw, bh = x2 - x1, y2 - y1
+        if bw < 14 or bh < 12:
+            continue
+        bb = BoundingBox(x=x1, y=y1, width=bw, height=bh)
+        dummy_reg = DetectedRegion(
+            region_id="rescue",
+            reading_order=0,
+            text_boxes=(bb,),
+            is_vertical=bh >= bw * 1.1,
+        )
+        text, _ = order_region_segments(segs, dummy_reg)
+        if not _is_meaningful_rescue_text(text):
+            continue
+        clusters.append((bb, text))
+
+    clusters.sort(key=lambda item: (item[0].y, item[0].x))
+    return tuple(clusters)

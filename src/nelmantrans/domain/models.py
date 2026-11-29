@@ -168,6 +168,8 @@ class BubbleInstance:
     mask: MaskArtifact | None = None
     is_dark: bool = False
     confidence: float = 1.0
+    is_closed: bool = True
+    interior_art_ratio: float = 0.0
 
 
 @dataclass(frozen=True)

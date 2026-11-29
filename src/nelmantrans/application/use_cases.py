@@ -14,13 +14,17 @@ from nelmantrans.application.diagnostic_context import bind_diagnostic_context, 
 from nelmantrans.application.dtos import PageInput, TranslatedPageArtifact
 from nelmantrans.domain.models import (
     BatchTranslationItem,
+    DetectedBox,
     GlossaryEntry,
     OcrTranslationInput,
     PageTranslationResult,
+    TextBoxType,
     TranslationBackend,
     TranslationContext,
 )
+from nelmantrans.domain.ocr_mapping import find_unmapped_ocr_clusters, map_segments_to_regions
 from nelmantrans.domain.ports import (
+    BubbleDetectorPort,
     DetectionCachePort,
     DetectionOutput,
     GlossaryRepositoryPort,
@@ -133,6 +137,7 @@ class TranslatePageUseCase:
         ocr_cache: OcrCachePort | None = None,
         text_translator: TextTranslatorPort | None = None,
         backend_provider: Callable[[], str] | None = None,
+        bubble_detector: BubbleDetectorPort | None = None,
     ) -> None:
         self._detector = detector
         self._som_annotator = som_annotator
@@ -145,6 +150,7 @@ class TranslatePageUseCase:
         self._ocr_cache = ocr_cache
         self._text_translator = text_translator
         self._backend_provider = backend_provider
+        self._bubble_detector = bubble_detector
 
     def _active_backend(self) -> str:
         if self._backend_provider is None:
@@ -288,6 +294,80 @@ class TranslatePageUseCase:
             self._glossary_repo.save_chapter_summary(page.chapter_id, translation.summary)
         return TranslatedPageArtifact(page_hash, rendered, detection, translation)
 
+    def _rescue_unmapped_ocr_bubbles(
+        self,
+        page: PageInput,
+        detection: DetectionOutput,
+        regions,
+        raw_segments,
+    ) -> DetectionOutput:
+        """Promote unmapped OCR clusters sitting strictly inside clean closed speech bubbles."""
+        if self._bubble_detector is None or not raw_segments:
+            return detection
+
+        page_size = (
+            (detection.image_width, detection.image_height)
+            if detection.image_width > 0 and detection.image_height > 0
+            else None
+        )
+        clusters = find_unmapped_ocr_clusters(raw_segments, regions, page_size=page_size)
+        if not clusters:
+            return detection
+
+        next_id = max((b.id for b in detection.boxes), default=0) + 1
+        cand_boxes: list[DetectedBox] = []
+        for bb, _txt in clusters:
+            cand_boxes.append(
+                DetectedBox(
+                    id=next_id,
+                    bbox=bb,
+                    box_type=TextBoxType.DIALOGUE,
+                    is_vertical=bb.height >= bb.width * 1.1,
+                    confidence=0.45,
+                )
+            )
+            next_id += 1
+
+        all_boxes = detection.boxes + tuple(cand_boxes)
+        bubbles = self._bubble_detector.detect_bubbles(
+            page.image_bytes, all_boxes, detection.mask_png_bytes
+        )
+        by_bid = {b.bubble_id: b for b in bubbles}
+        page_area = max(1, detection.image_width * detection.image_height)
+
+        rescued: list[DetectedBox] = []
+        for cb in cand_boxes:
+            inst = by_bid.get(f"b{cb.id}")
+            if inst is None or not inst.is_closed or inst.interior_art_ratio >= 0.10:
+                continue
+            inst_area = inst.bbox.width * inst.bbox.height
+            if inst_area > int(page_area * 0.25):
+                continue
+            if (
+                inst.bbox.width < cb.bbox.width + 10
+                and inst.bbox.height < cb.bbox.height + 10
+            ):
+                continue
+            rescued.append(cb)
+
+        if not rescued:
+            return detection
+
+        ordered = resolve_reading_order(
+            detection.boxes + tuple(rescued), page.reading_direction
+        )
+        updated = replace(detection, boxes=ordered)
+        if self._detection_cache is not None:
+            self._detection_cache.save_detection(page.resolved_hash(), updated)
+        log_event(
+            _LOG,
+            "pipeline.ocr_bubble_rescue",
+            level=logging.INFO,
+            rescued_count=len(rescued),
+            total_boxes=len(updated.boxes),
+        )
+        return updated
+
     def _translate_via_ocr_gemini(
         self,
         page: PageInput,
@@ -295,7 +375,7 @@ class TranslatePageUseCase:
         context: TranslationContext,
         *,
         high_quality: bool,
-    ) -> PageTranslationResult:
+    ) -> tuple[DetectionOutput, PageTranslationResult]:
         if self._ocr_port is None or self._text_translator is None:
             raise RuntimeError(
                 "Phương thức Google Lens OCR + Gemini API chưa được cấu hình sẵn sàng."
@@ -343,7 +423,23 @@ class TranslatePageUseCase:
                         source_language=page.source_language,
                     )
 
-        by_region_id = {r.region_id: r for r in page_ocr.regions}
+        # Layer 2 Rescue: if Lens OCR found clean text inside an undetected closed bubble,
+        # promote it into detection.boxes and remap segments across the updated regions.
+        rescued_detection = self._rescue_unmapped_ocr_bubbles(
+            page, detection, regions, page_ocr.raw_segments
+        )
+        if len(rescued_detection.boxes) > len(detection.boxes):
+            detection = rescued_detection
+            regions = fuse_regions(detection.boxes, reading_direction=page.reading_direction)
+            remapped = map_segments_to_regions(
+                page_ocr.raw_segments,
+                regions,
+                detected_language=page_ocr.detected_language,
+            )
+            by_region_id = {r.region_id: r for r in remapped}
+        else:
+            by_region_id = {r.region_id: r for r in page_ocr.regions}
+
         items: list[OcrTranslationInput] = []
         for det_box, reg in zip(detection.boxes, regions, strict=False):
             ocr_reg = by_region_id.get(reg.region_id)
@@ -359,12 +455,13 @@ class TranslatePageUseCase:
 
         _check_cancelled(page)
         with _stage("translate_gemini"):
-            return self._text_translator.translate_regions(
+            translated = self._text_translator.translate_regions(
                 tuple(items),
                 context,
                 page_hash,
                 high_quality=high_quality,
             )
+        return detection, translated
 
     def execute(
         self,
@@ -397,7 +494,7 @@ class TranslatePageUseCase:
         context = self._context(page)
 
         if backend == TranslationBackend.OCR_GEMINI_API.value:
-            raw = self._translate_via_ocr_gemini(
+            detection, raw = self._translate_via_ocr_gemini(
                 page, detection, context, high_quality=high_quality
             )
             return self._finish(page, detection, raw, tier)
@@ -444,6 +541,7 @@ class TranslateBatchUseCase:
         ocr_cache: OcrCachePort | None = None,
         text_translator: TextTranslatorPort | None = None,
         backend_provider: Callable[[], str] | None = None,
+        bubble_detector: BubbleDetectorPort | None = None,
     ) -> None:
         self._single = TranslatePageUseCase(
             detector=detector,
@@ -457,6 +555,7 @@ class TranslateBatchUseCase:
             ocr_cache=ocr_cache,
             text_translator=text_translator,
             backend_provider=backend_provider,
+            bubble_detector=bubble_detector,
         )
 
     @classmethod
@@ -475,6 +574,7 @@ class TranslateBatchUseCase:
             ocr_cache=single._ocr_cache,
             text_translator=single._text_translator,
             backend_provider=single._backend_provider,
+            bubble_detector=single._bubble_detector,
         )
 
     def _prepare_page(

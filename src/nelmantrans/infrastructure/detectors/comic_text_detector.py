@@ -17,10 +17,11 @@ import onnxruntime as ort
 from nelmantrans.domain.models import BoundingBox, DetectedBox, TextBoxType
 from nelmantrans.domain.ports import DetectionOutput
 from nelmantrans.domain.slicing import ImageSlice, merge_slice_boxes, plan_slices
+from nelmantrans.infrastructure.detectors.bubble_detector import compute_disjoint_bubble_ownership
 from nelmantrans.infrastructure.diagnostics.records import log_event
 
 _LOG = logging.getLogger(__name__)
-_DETECTOR_LOGIC_VERSION = "ctd-m20v2"
+_DETECTOR_LOGIC_VERSION = "ctd-m21v2"
 
 
 def _resolve_model_path() -> Path:
@@ -47,6 +48,7 @@ class ComicTextDetectorConfig:
     model_path: Path = field(default_factory=_resolve_model_path)
     input_size: int = 1024
     conf_thresh: float = 0.40
+    weak_conf_thresh: float = 0.12
     nms_thresh: float = 0.35
     mask_thresh: float = 0.30
     det_line_thresh: float = 0.35
@@ -54,6 +56,7 @@ class ComicTextDetectorConfig:
     max_aspect_ratio: float = 3.0
     slice_overlap_px: int = 128
     enable_box_refinement: bool = True
+    enable_dbnet_rescue: bool = True
     providers: tuple[str, ...] = (
         "DmlExecutionProvider",
         "CUDAExecutionProvider",
@@ -476,6 +479,247 @@ def _refine_text_boxes(
     )
 
 
+def _box_overlap_ratio(a: BoundingBox, b: BoundingBox) -> float:
+    ix1 = max(a.x, b.x)
+    iy1 = max(a.y, b.y)
+    ix2 = min(a.x2, b.x2)
+    iy2 = min(a.y2, b.y2)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    return inter / float(max(1, min(a.width * a.height, b.width * b.height)))
+
+
+def _rescue_missed_text_boxes(
+    img_bgr: np.ndarray,
+    strong_boxes: tuple[DetectedBox, ...],
+    weak_boxes: tuple[DetectedBox, ...],
+    seg_u8: np.ndarray,
+    det_u8: np.ndarray | None,
+    *,
+    min_box_size: int = 6,
+) -> tuple[DetectedBox, ...]:
+    """Rescue dialogue/caption boxes missed by YOLO >= 0.40 using DBNet + closed-bubble gating.
+
+    Zero extra ONNX inference cost: reuses ``det_u8`` (DBNet text lines) and ``seg_u8`` (text
+    pixel mask) already produced alongside ``blk_raw``. Strict geometric gating rejects page
+    numbers, outer-margin series titles/author credits, inter-panel gutters, and open-art SFX.
+    """
+    if det_u8 is None:
+        return strong_boxes
+
+    im_h, im_w = img_bgr.shape[:2]
+    covered = np.zeros((im_h, im_w), dtype=np.uint8)
+    for box in strong_boxes:
+        cv2.rectangle(
+            covered,
+            (max(0, box.bbox.x - 4), max(0, box.bbox.y - 4)),
+            (min(im_w, box.bbox.x2 + 4), min(im_h, box.bbox.y2 + 4)),
+            1,
+            thickness=-1,
+        )
+
+    uncov_det = ((det_u8 > 0) & (covered == 0)).astype(np.uint8)
+    if int(uncov_det.sum()) < 60:
+        return strong_boxes
+
+    base_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
+    wall = _build_structural_wall(base_rgb, seg_u8)
+
+    nl, labels, stats, _ = cv2.connectedComponentsWithStats(uncov_det, connectivity=8)
+    lines: list[tuple[int, int, int, int]] = []
+    for lbl in range(1, nl):
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < 14:
+            continue
+        x = int(stats[lbl, cv2.CC_STAT_LEFT])
+        y = int(stats[lbl, cv2.CC_STAT_TOP])
+        w = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        h = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        lines.append((x, y, x + w, y + h))
+
+    if not lines:
+        return strong_boxes
+
+    # Group uncovered DBNet lines without ever crossing a structural bubble border wall
+    parent = list(range(len(lines)))
+
+    def _find(a: int, _p: list[int] = parent) -> int:
+        while _p[a] != a:
+            _p[a] = _p[_p[a]]
+            a = _p[a]
+        return a
+
+    for i in range(len(lines)):
+        for j in range(i + 1, len(lines)):
+            gx, gy = _rect_gap(lines[i], lines[j])
+            if gx > 26 or gy > 28:
+                continue
+            if _dark_wall_between(wall, lines[i], lines[j]):
+                continue
+            ra, rb = _find(i), _find(j)
+            if ra != rb:
+                parent[ra] = rb
+
+    clusters: dict[int, list[tuple[int, int, int, int]]] = {}
+    for i, rect in enumerate(lines):
+        clusters.setdefault(_find(i), []).append(rect)
+
+    cand_meta: list[tuple[DetectedBox, int, int, float]] = []
+    next_id = max((b.id for b in strong_boxes), default=0) + 1
+    for cl in clusters.values():
+        rx1 = max(0, min(r[0] for r in cl) - 4)
+        ry1 = max(0, min(r[1] for r in cl) - 4)
+        rx2 = min(im_w, max(r[2] for r in cl) + 4)
+        ry2 = min(im_h, max(r[3] for r in cl) + 4)
+
+        det_sub = uncov_det[ry1:ry2, rx1:rx2] > 0
+        seg_sub = (seg_u8[ry1:ry2, rx1:rx2] > 0) & (covered[ry1:ry2, rx1:rx2] == 0)
+        det_px = int(det_sub.sum())
+        seg_px = int(seg_sub.sum())
+        if det_px < 90 or seg_px < 220:
+            continue
+
+        # Tighten bounds to union of uncovered det + seg pixels inside the cluster ROI
+        combined = det_sub | seg_sub
+        ys, xs = np.where(combined)
+        if xs.size == 0:
+            continue
+        bx1 = max(0, rx1 + int(xs.min()) - 3)
+        by1 = max(0, ry1 + int(ys.min()) - 3)
+        bx2 = min(im_w, rx1 + int(xs.max()) + 4)
+        by2 = min(im_h, ry1 + int(ys.max()) + 4)
+        bw, bh = bx2 - bx1, by2 - by1
+        if bw < max(14, min_box_size) or bh < max(12, min_box_size):
+            continue
+
+        cand_bb = BoundingBox(x=bx1, y=by1, width=bw, height=bh)
+        if any(_box_overlap_ratio(cand_bb, sb.bbox) >= 0.35 for sb in strong_boxes):
+            continue
+
+        best_weak = 0.0
+        for wb in weak_boxes:
+            if _box_overlap_ratio(cand_bb, wb.bbox) >= 0.30:
+                best_weak = max(best_weak, wb.confidence)
+
+        cand_box = DetectedBox(
+            id=next_id,
+            bbox=cand_bb,
+            box_type=TextBoxType.UNKNOWN,
+            is_vertical=bh >= bw * 0.9,
+            confidence=max(best_weak, 0.35),
+        )
+        next_id += 1
+        cand_meta.append((cand_box, det_px, seg_px, best_weak))
+
+    if not cand_meta:
+        return strong_boxes
+
+    all_for_own = strong_boxes + tuple(c[0] for c in cand_meta)
+    ownerships = compute_disjoint_bubble_ownership(base_rgb, all_for_own, seg_u8)
+    page_area = max(1, im_w * im_h)
+
+    rescued: list[DetectedBox] = []
+    for cand_box, det_px, seg_px, best_weak in cand_meta:
+        bb = cand_box.bbox
+        det_area = max(1, bb.width * bb.height)
+        own = ownerships.get(cand_box.id)
+        in_page_body = bb.y >= int(im_h * 0.04) and bb.y2 <= int(im_h * 0.95)
+
+        # Gate A: Strictly inside a clean closed speech bubble inside the page body
+        # (rescues even when YOLO == 0, while rejecting outer-margin author/title credits!).
+        closed_bubble_ok = False
+        if own is not None and own.is_closed and own.interior_art_ratio < 0.12:
+            own_area = int((own.mask > 0).sum())
+            has_bubble_margin = (
+                own.bbox.width >= bb.width + 10 or own.bbox.height >= bb.height + 10
+            )
+            big_bubble_margin = (
+                own.bbox.width >= bb.width + 20 and own.bbox.height >= bb.height + 20
+            )
+            if (
+                (in_page_body or big_bubble_margin)
+                and has_bubble_margin
+                and own_area >= int(det_area * 1.15)
+                and own_area <= int(page_area * 0.25)
+                and own.bbox.width >= 24
+                and own.bbox.height >= 24
+                and (seg_px / float(max(1, det_px))) >= 0.60
+            ):
+                closed_bubble_ok = True
+
+        # Gate B: Weak-YOLO confirmed narration/caption inside the page body (NEVER open-art SFX!)
+        weak_confirmed_ok = (
+            best_weak >= 0.16
+            and in_page_body
+            and det_px >= 320
+            and seg_px >= 900
+            and bb.width < int(im_w * 0.65)
+            and own is not None
+            and own.interior_art_ratio < 0.16
+        )
+
+        if closed_bubble_ok or weak_confirmed_ok:
+            # Expand rescued box to capture clipped tail lines/punctuation (e.g. 'TADANO!' / '!')
+            # belonging to seg_u8 strictly inside the SAME clean closed ownership mask.
+            final_bb = bb
+            if own is not None and own.is_closed and own.interior_art_ratio < 0.10:
+                ox1, oy1, ox2, oy2 = own.bbox.x, own.bbox.y, own.bbox.x2, own.bbox.y2
+                er = cv2.erode((own.mask > 0).astype(np.uint8), np.ones((5, 5), dtype=np.uint8))
+                local_seg = (seg_u8[oy1:oy2, ox1:ox2] > 0) & (er > 0)
+                if np.any(local_seg):
+                    # Keep only seg components within 38px of cand_box inside this bubble
+                    n_sc, sc_lbls, sc_stats, _ = cv2.connectedComponentsWithStats(
+                        local_seg.astype(np.uint8), connectivity=8
+                    )
+                    nx1, ny1, nx2, ny2 = bb.x, bb.y, bb.x2, bb.y2
+                    for sl in range(1, n_sc):
+                        if int(sc_stats[sl, cv2.CC_STAT_AREA]) < 8:
+                            continue
+                        sx1 = ox1 + int(sc_stats[sl, cv2.CC_STAT_LEFT])
+                        sy1 = oy1 + int(sc_stats[sl, cv2.CC_STAT_TOP])
+                        sx2 = sx1 + int(sc_stats[sl, cv2.CC_STAT_WIDTH])
+                        sy2 = sy1 + int(sc_stats[sl, cv2.CC_STAT_HEIGHT])
+                        gx_s, gy_s = _rect_gap((nx1, ny1, nx2, ny2), (sx1, sy1, sx2, sy2))
+                        if gx_s <= 28 and gy_s <= 38:
+                            nx1 = min(nx1, max(ox1, sx1 - 3))
+                            ny1 = min(ny1, max(oy1, sy1 - 3))
+                            nx2 = max(nx2, min(ox2, sx2 + 3))
+                            ny2 = max(ny2, min(oy2, sy2 + 3))
+                    cand_exp = BoundingBox(x=nx1, y=ny1, width=nx2 - nx1, height=ny2 - ny1)
+                    overlaps_strong = any(
+                        _box_overlap_ratio(cand_exp, sb.bbox) >= 0.35 for sb in strong_boxes
+                    )
+                    if not overlaps_strong:
+                        final_bb = cand_exp
+
+            rescued.append(
+                DetectedBox(
+                    id=cand_box.id,
+                    bbox=final_bb,
+                    box_type=cand_box.box_type,
+                    is_vertical=final_bb.height >= final_bb.width * 0.9,
+                    confidence=cand_box.confidence,
+                )
+            )
+
+    if not rescued:
+        return strong_boxes
+
+    merged = list(strong_boxes) + rescued
+    merged.sort(key=lambda b: (b.bbox.y, b.bbox.x))
+    return tuple(
+        DetectedBox(
+            id=idx + 1,
+            bbox=b.bbox,
+            box_type=b.box_type,
+            is_vertical=b.is_vertical,
+            confidence=b.confidence,
+        )
+        for idx, b in enumerate(merged)
+    )
+
+
 class ComicTextDetectorOnnx:
     """TextDetectorPort adapter powered by comictextdetector.pt.onnx via ONNX Runtime."""
 
@@ -492,8 +736,10 @@ class ComicTextDetectorOnnx:
         spec = (
             f"{_DETECTOR_LOGIC_VERSION}:{p.name}:{size_token}:"
             f"sz={self._config.input_size}:cf={self._config.conf_thresh:.2f}:"
+            f"wc={self._config.weak_conf_thresh:.2f}:"
             f"nms={self._config.nms_thresh:.2f}:mk={self._config.mask_thresh:.2f}:"
-            f"dl={self._config.det_line_thresh:.2f}:ref={int(self._config.enable_box_refinement)}"
+            f"dl={self._config.det_line_thresh:.2f}:ref={int(self._config.enable_box_refinement)}:"
+            f"rsc={int(self._config.enable_dbnet_rescue)}"
         )
         return hashlib.sha256(spec.encode("utf-8")).hexdigest()[:16]
 
@@ -524,7 +770,12 @@ class ComicTextDetectorOnnx:
 
     def _detect_crop(
         self, img_bgr: np.ndarray
-    ) -> tuple[tuple[DetectedBox, ...], np.ndarray, np.ndarray | None]:
+    ) -> tuple[
+        tuple[DetectedBox, ...],
+        tuple[DetectedBox, ...],
+        np.ndarray,
+        np.ndarray | None,
+    ]:
         im_h, im_w = img_bgr.shape[:2]
         size = self._config.input_size
         ratio = min(size / im_h, size / im_w)
@@ -545,15 +796,21 @@ class ComicTextDetectorOnnx:
 
         preds = blk_raw[0]
         obj_conf = preds[:, 4]
-        valid = obj_conf > self._config.conf_thresh
+        min_thresh = (
+            min(self._config.conf_thresh, self._config.weak_conf_thresh)
+            if self._config.enable_dbnet_rescue
+            else self._config.conf_thresh
+        )
+        valid = obj_conf > min_thresh
         detected_boxes: list[DetectedBox] = []
+        weak_boxes: list[DetectedBox] = []
 
         if np.any(valid):
             cand = preds[valid]
             cls_scores = cand[:, 5:]
             best_cls = np.argmax(cls_scores, axis=1)
             scores = cand[:, 4] * cls_scores[np.arange(len(cand)), best_cls]
-            keep_mask = scores > self._config.conf_thresh
+            keep_mask = scores > min_thresh
             cand = cand[keep_mask]
             scores = scores[keep_mask]
 
@@ -571,13 +828,19 @@ class ComicTextDetectorOnnx:
                     bh = iy2 - iy1
                     if bw < self._config.min_box_size or bh < self._config.min_box_size:
                         continue
-                    detected_boxes.append(
+                    score_val = float(np.clip(scores[idx], 0.0, 1.0))
+                    target_list = (
+                        detected_boxes
+                        if score_val > self._config.conf_thresh
+                        else weak_boxes
+                    )
+                    target_list.append(
                         DetectedBox(
-                            id=len(detected_boxes) + 1,
+                            id=len(target_list) + 1,
                             bbox=BoundingBox(x=ix1, y=iy1, width=bw, height=bh),
                             box_type=TextBoxType.UNKNOWN,
                             is_vertical=bh >= bw * 0.9,
-                            confidence=float(np.clip(scores[idx], 0.0, 1.0)),
+                            confidence=score_val,
                         )
                     )
 
@@ -591,6 +854,17 @@ class ComicTextDetectorOnnx:
                 confidence=b.confidence,
             )
             for i, b in enumerate(detected_boxes)
+        )
+        weak_boxes.sort(key=lambda b: (b.bbox.y, b.bbox.x))
+        raw_weak = tuple(
+            DetectedBox(
+                id=i + 1,
+                bbox=b.bbox,
+                box_type=b.box_type,
+                is_vertical=b.is_vertical,
+                confidence=b.confidence,
+            )
+            for i, b in enumerate(weak_boxes)
         )
 
         seg = np.squeeze(seg_raw)
@@ -607,7 +881,7 @@ class ComicTextDetectorOnnx:
                 det_u8 = np.where(det_crop >= self._config.det_line_thresh, 255, 0).astype(np.uint8)
                 det_resized = cv2.resize(det_u8, (im_w, im_h), interpolation=cv2.INTER_NEAREST)
 
-        return raw_boxes, seg_resized, det_resized
+        return raw_boxes, raw_weak, seg_resized, det_resized
 
     def detect_debug(
         self, image_bytes: bytes
@@ -630,15 +904,17 @@ class ComicTextDetectorOnnx:
         )
 
         if len(slices) <= 1:
-            raw_boxes, seg_resized, det_resized = self._detect_crop(img_bgr)
+            raw_boxes, weak_boxes, seg_resized, det_resized = self._detect_crop(img_bgr)
         else:
             slice_results: list[tuple[ImageSlice, tuple[DetectedBox, ...]]] = []
+            weak_slice_results: list[tuple[ImageSlice, tuple[DetectedBox, ...]]] = []
             full_mask = np.zeros((im_h, im_w), dtype=np.uint8)
             full_det: np.ndarray | None = None
             for sl in slices:
                 crop = img_bgr[sl.y_start : sl.y_end, :]
-                crop_boxes, crop_mask, crop_det = self._detect_crop(crop)
+                crop_boxes, crop_weak, crop_mask, crop_det = self._detect_crop(crop)
                 slice_results.append((sl, crop_boxes))
+                weak_slice_results.append((sl, crop_weak))
                 full_mask[sl.y_start : sl.y_end, :] = np.maximum(
                     full_mask[sl.y_start : sl.y_end, :], crop_mask
                 )
@@ -649,19 +925,33 @@ class ComicTextDetectorOnnx:
                         full_det[sl.y_start : sl.y_end, :], crop_det
                     )
             raw_boxes = merge_slice_boxes(slice_results)
+            weak_boxes = merge_slice_boxes(weak_slice_results)
             seg_resized = full_mask
             det_resized = full_det
 
-        final_boxes = (
-            _refine_text_boxes(
+        rescued_raw = (
+            _rescue_missed_text_boxes(
                 img_bgr,
                 raw_boxes,
+                weak_boxes,
                 seg_resized,
                 det_resized,
                 min_box_size=self._config.min_box_size,
             )
-            if self._config.enable_box_refinement and raw_boxes
+            if self._config.enable_dbnet_rescue and det_resized is not None
             else raw_boxes
+        )
+
+        final_boxes = (
+            _refine_text_boxes(
+                img_bgr,
+                rescued_raw,
+                seg_resized,
+                det_resized,
+                min_box_size=self._config.min_box_size,
+            )
+            if self._config.enable_box_refinement and rescued_raw
+            else rescued_raw
         )
 
         ok, mask_buf = cv2.imencode(".png", seg_resized)

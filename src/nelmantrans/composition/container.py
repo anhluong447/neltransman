@@ -33,6 +33,7 @@ from nelmantrans.infrastructure.detectors import (
     ComicTextDetectorOnnx,
     FileSomAnnotator,
 )
+from nelmantrans.infrastructure.detectors.bubble_detector import LocalBubbleDetector
 from nelmantrans.infrastructure.ocr import ChromeLensOcrAdapter
 from nelmantrans.infrastructure.renderers import OpenCvPillowRenderer
 from nelmantrans.infrastructure.storage import SqliteMangaRepository
@@ -107,6 +108,7 @@ class AppContainer:
         self.detector = ComicTextDetectorOnnx(
             ComicTextDetectorConfig(model_path=self.config.detector_model_path)
         )
+        self.bubble_detector = LocalBubbleDetector()
         self.som_annotator = FileSomAnnotator(self.config.work_dir)
         self.translator = AgyCliTranslator(AgyTranslatorConfig(work_dir=self.config.work_dir))
         self.ocr = ChromeLensOcrAdapter()
@@ -142,6 +144,7 @@ class AppContainer:
             ocr_cache=self.repository,
             text_translator=self.gemini_translator,
             backend_provider=self.get_active_backend,
+            bubble_detector=self.bubble_detector,
         )
         self.translate_batch_use_case = TranslateBatchUseCase(
             detector=self.detector,
@@ -155,6 +158,7 @@ class AppContainer:
             ocr_cache=self.repository,
             text_translator=self.gemini_translator,
             backend_provider=self.get_active_backend,
+            bubble_detector=self.bubble_detector,
         )
         self.retranslate_use_case = RetranslatePageUseCase(self.translate_use_case)
         self.edit_box_use_case = EditBoxTranslationUseCase(
