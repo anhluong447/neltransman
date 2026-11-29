@@ -405,7 +405,14 @@ chọn riêng. Bộ lọc thể loại áp dụng trên kết quả hiện tại
   lỗi native khi thu hẹp cửa sổ.
 - Smoke test khởi động đường dẫn desktop với ảnh manga cục bộ. Detector ONNX tìm 15
   vùng chữ. Tiến trình AGY nhận lượt và được hủy khi app đóng. Kiểm thử kết quả dịch
-  từ model thật còn chờ đăng nhập AGY. Test live MangaDex đã thử và gặp `WinError 10013`.
+  từ model thật còn chờ đăng nhập AGY.
+- Kiểm chứng bổ sung trên máy Windows chính (ngoài sandbox) trước khi mở PR:
+  `ruff check src tests benchmarks` đạt, `pytest -v` đạt **145 passed, 1 skipped**,
+  đã sửa lỗi `MangaDexApiClient.get_chapter_feed(..., include_external=True)`
+  gửi `includeExternalUrl=1` (làm MangaDex trả 0 chương thường) bằng cách bỏ tham số
+  này khi muốn lấy đủ cả chương thường và chương ngoài, giúp test MangaDex live
+  (`NELMANTRANS_LIVE_TEST=1`) đạt **1 passed** (cùng `test_mangadex_client.py`: **5 passed
+  in 10.03s**), và đã chụp kiểm tra giao diện thật ở cả **Vườn Mơ** và **Đêm Sao**.
 
 ## Phụ lục: Kết quả Phase 0 Benchmark (M0)
 

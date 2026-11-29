@@ -175,7 +175,7 @@ def test_mangadex_search_detail_feed_at_home_and_title_fallback(tmp_path: Path) 
         assert feed_params[0].get("includeEmptyPages") == "0"
 
         client.get_chapter_feed("m-1", include_external=True)
-        assert feed_params[1].get("includeExternalUrl") == "1"
+        assert "includeExternalUrl" not in feed_params[1]
         assert "includeEmptyPages" not in feed_params[1]
 
         exact = client.get_chapter_info("m-1", "ch-1")

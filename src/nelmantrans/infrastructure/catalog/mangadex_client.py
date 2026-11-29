@@ -291,10 +291,11 @@ class MangaDexApiClient:
                 ("order[volume]", "asc"),
                 ("order[chapter]", "asc"),
                 ("includes[]", "scanlation_group"),
-                ("includeExternalUrl", "1" if include_external else "0"),
             ]
             if not include_external:
-                params.append(("includeEmptyPages", "0"))
+                # MangaDex treats includeExternalUrl=1 as external-only;
+                # omit both flags when fetching all chapters.
+                params.extend([("includeExternalUrl", "0"), ("includeEmptyPages", "0")])
             for lang in languages:
                 params.append(("translatedLanguage[]", lang))
 
