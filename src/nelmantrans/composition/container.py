@@ -170,6 +170,13 @@ class AppContainer:
         self.load_chapter_use_case = LoadRemoteChapterUseCase(self.catalog)
         self.library_use_case = ManageLibraryUseCase(self.repository)
 
+        try:
+            saved_gate = int(saved_raw.get("reader_gate_size", "1"))
+        except ValueError:
+            saved_gate = 1
+        if saved_gate not in (0, 1, 5):
+            saved_gate = 1
+
         initial_settings = AppSettings(
             default_source_language=saved_raw.get("default_source_language", "all"),
             prefer_high_quality=saved_raw.get("prefer_high_quality", "0") == "1",
@@ -180,6 +187,7 @@ class AppContainer:
             ),
             reduce_motion=saved_raw.get("reduce_motion", "0") == "1",
             translation_backend=saved_backend,
+            reader_gate_size=saved_gate,
         )
 
         self.scheduler = PrefetchScheduler(
@@ -216,6 +224,7 @@ class AppContainer:
                     "default_reading_direction": s.default_reading_direction,
                     "reduce_motion": "1" if s.reduce_motion else "0",
                     "translation_backend": s.translation_backend,
+                    "reader_gate_size": str(s.reader_gate_size),
                 }
             ),
             direction_getter=self.repository.get_series_reading_direction,

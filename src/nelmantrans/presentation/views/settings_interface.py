@@ -80,7 +80,7 @@ class SettingsInterface(ScrollArea):
         self.setObjectName("settingsInterface")
         self.viewport().setObjectName("settingsViewport")
         self._store = app_store
-        self._form_settings: tuple[str, str, bool, str, bool, str] | None = None
+        self._form_settings: tuple[str, str, bool, str, bool, str, int] | None = None
 
         container = QWidget(self)
         container.setObjectName("settingsCanvas")
@@ -121,6 +121,17 @@ class SettingsInterface(ScrollArea):
         self.direction_combo.addItem("Trái sang phải", userData="ltr")
         _setting_row(
             reading_layout, "Chiều đọc", "Có thể đặt riêng cho từng truyện.", self.direction_combo
+        )
+
+        self.gate_combo = ComboBox(reading)
+        self.gate_combo.addItem("Mở ngay (không chờ dịch)", userData=0)
+        self.gate_combo.addItem("Chờ 1 trang đầu (Nhanh)", userData=1)
+        self.gate_combo.addItem("Chờ lô 5 trang", userData=5)
+        _setting_row(
+            reading_layout,
+            "Mở màn đọc",
+            "Chọn mở ngay ảnh gốc hoặc dịch trước 1–5 trang đầu.",
+            self.gate_combo,
         )
         self.reduce_motion_switch = SwitchButton(reading)
         self.reduce_motion_switch.setOnText("Bật")
@@ -268,6 +279,11 @@ class SettingsInterface(ScrollArea):
                     default_reading_direction=str(self.direction_combo.currentData() or "auto"),
                     reduce_motion=self.reduce_motion_switch.isChecked(),
                     translation_backend=str(self.backend_combo.currentData() or "agy_cli"),
+                    reader_gate_size=(
+                        int(self.gate_combo.currentData())
+                        if self.gate_combo.currentData() is not None
+                        else 1
+                    ),
                 )
             )
         )
@@ -351,6 +367,7 @@ class SettingsInterface(ScrollArea):
             settings.default_reading_direction,
             settings.reduce_motion,
             settings.translation_backend,
+            settings.reader_gate_size,
         )
         if form_settings == self._form_settings:
             return
@@ -360,6 +377,7 @@ class SettingsInterface(ScrollArea):
             (self.mode_combo, settings.default_reader_mode),
             (self.direction_combo, settings.default_reading_direction),
             (self.backend_combo, settings.translation_backend),
+            (self.gate_combo, settings.reader_gate_size),
         ):
             index = combo.findData(value)
             with QSignalBlocker(combo):
