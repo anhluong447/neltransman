@@ -1,0 +1,19 @@
+Bundled Vietnamese Manga Fonts — SIL Open Font License (OFL 1.1)
+=================================================================
+
+All font files in this directory are open-source fonts downloaded from the
+official Google Fonts repository (https://github.com/google/fonts) under the
+SIL Open Font License, Version 1.1 (https://openfontlicense.org/):
+
+- Patrick Hand (PatrickHand-Regular.ttf) — Patrick Wagesreiter
+- Playpen Sans (PlaypenSans-Bold.ttf) — TypeTogether
+- Shantell Sans (ShantellSans-Bold.ttf) — Shantell Martin / Arrow Type
+- Mali (Mali-Bold.ttf, Mali-SemiBold.ttf) — Cadson Demak
+- Baloo 2 (Baloo2-SemiBold.ttf) — Ek Type
+- Nunito (Nunito-Bold.ttf) — Vernon Adams / Cyreal / Jacques Le Bailly
+- Pangolin (Pangolin-Regular.ttf) — Kevin Burke
+- Grandstander (Grandstander-Bold.ttf) — Tyler Finck / Etcetera Type Company
+
+Users may additionally drop private/custom `.ttf` or `.otf` fonts into the
+gitignored runtime folder `data/fonts/` to make them available in the reader
+font dropdown locally without committing them to version control.

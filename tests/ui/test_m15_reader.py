@@ -220,3 +220,30 @@ def test_reader_full_scales_to_window_and_supports_zoom_in_out_reset(qtbot, read
     # Long strip mode also scales to full viewport width without legacy 570px cap
     store.dispatch(SwitchModeIntent(ReaderMode.LONG_STRIP))
     qtbot.waitUntil(lambda: reader._canvases[0].width() > 900, timeout=1500)
+
+
+def test_reader_font_dropdown_switches_active_font_and_refreshes_canvas(
+    qtbot, ready_state
+) -> None:
+    store = _ReaderModel(ready_state)
+    reader = _show(qtbot, store)
+    selected: list[str] = []
+    options = (
+        ("patrick_hand", "Patrick Hand"),
+        ("mali_bold", "Mali Bold"),
+        ("playpen_bold", "Playpen Sans Bold"),
+    )
+    reader.set_font_selector(
+        options,
+        "patrick_hand",
+        lambda fid: (selected.append(fid), reader.refresh_rendered_pages()),
+    )
+    assert reader.font_combo.isVisible()
+    assert reader.font_combo.count() == 3
+    assert reader.font_combo.currentData() == "patrick_hand"
+
+    idx = reader.font_combo.findData("mali_bold")
+    assert idx >= 0
+    reader.font_combo.setCurrentIndex(idx)
+    assert selected == ["mali_bold"]
+    assert reader.font_combo.currentData() == "mali_bold"

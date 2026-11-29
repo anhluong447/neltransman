@@ -36,6 +36,10 @@ from nelmantrans.infrastructure.detectors import (
 from nelmantrans.infrastructure.detectors.bubble_detector import LocalBubbleDetector
 from nelmantrans.infrastructure.ocr import ChromeLensOcrAdapter
 from nelmantrans.infrastructure.renderers import OpenCvPillowRenderer
+from nelmantrans.infrastructure.renderers.font_registry import (
+    DEFAULT_FONT_ID,
+    get_font_options,
+)
 from nelmantrans.infrastructure.storage import SqliteMangaRepository
 from nelmantrans.infrastructure.translators import (
     AgyCliTranslator,
@@ -123,14 +127,20 @@ class AppContainer:
                 active_key_index=self.gemini_env.active_key_index,
             )
         )
-        self.renderer = OpenCvPillowRenderer()
-
         saved_raw = self.repository.get_app_settings()
         reading_direction = saved_raw.get("default_reading_direction", "auto")
         saved_backend = saved_raw.get("translation_backend", "agy_cli")
         if saved_backend not in ("agy_cli", "ocr_gemini_api"):
             saved_backend = "agy_cli"
         self._active_backend = saved_backend
+
+        self.custom_fonts_dir = self.config.db_path.parent / "fonts"
+        saved_font = saved_raw.get("render_font", DEFAULT_FONT_ID)
+        self.renderer = OpenCvPillowRenderer(
+            font_id=saved_font,
+            custom_fonts_dir=self.custom_fonts_dir,
+        )
+        self._active_font_id = self.renderer.active_font_id
 
         self.translate_use_case = TranslatePageUseCase(
             detector=self.detector,
@@ -229,6 +239,7 @@ class AppContainer:
                     "reduce_motion": "1" if s.reduce_motion else "0",
                     "translation_backend": s.translation_backend,
                     "reader_gate_size": str(s.reader_gate_size),
+                    "render_font": self._active_font_id,
                 }
             ),
             direction_getter=self.repository.get_series_reading_direction,
@@ -244,6 +255,25 @@ class AppContainer:
         self._active_backend = (
             "ocr_gemini_api" if backend == "ocr_gemini_api" else "agy_cli"
         )
+
+    @property
+    def active_font_id(self) -> str:
+        return self._active_font_id
+
+    def get_font_options(self) -> tuple[tuple[str, str], ...]:
+        return get_font_options(self.custom_fonts_dir)
+
+    def set_active_font(
+        self,
+        font_id: str,
+        *,
+        on_updated: Callable[[], None] | None = None,
+    ) -> str:
+        resolved = self.renderer.set_font(font_id, custom_fonts_dir=self.custom_fonts_dir)
+        self._active_font_id = resolved
+        self.repository.save_app_settings({"render_font": resolved})
+        self.reader_store.rerender_loaded_pages(self.renderer.render_page, on_updated=on_updated)
+        return resolved
 
     def close(self) -> None:
         if self._closed:

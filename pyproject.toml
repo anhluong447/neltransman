@@ -35,7 +35,7 @@ dev = [
 where = ["src"]
 
 [tool.setuptools.package-data]
-nelmantrans = ["resources/*.json"]
+nelmantrans = ["resources/*.json", "resources/fonts/*.ttf", "resources/fonts/*.txt"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
