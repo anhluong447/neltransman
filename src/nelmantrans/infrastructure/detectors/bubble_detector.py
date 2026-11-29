@@ -227,10 +227,15 @@ def compute_disjoint_bubble_ownership(
         bx2 = min(rx2 - rx1, det.bbox.x2 - rx1 + 4)
         by2 = min(ry2 - ry1, det.bbox.y2 - ry1 + 2)
 
-        # Measure how much non-text dark artwork (e.g. clothing stripes) intrudes inside det.bbox
-        in_det_bg = bg_bin[by1:by2, bx1:bx2]
+        # Measure how much non-text dark artwork (e.g. clothing stripes) intrudes STRICTLY
+        # inside det.bbox (without the ±4px seed padding so thin bubble borders are never counted).
+        ix1 = max(0, det.bbox.x - rx1)
+        iy1 = max(0, det.bbox.y - ry1)
+        ix2 = min(rx2 - rx1, det.bbox.x2 - rx1)
+        iy2 = min(ry2 - ry1, det.bbox.y2 - ry1)
+        in_det_bg = bg_bin[iy1:iy2, ix1:ix2]
         if text_dil is not None and in_det_bg.size > 0:
-            in_det_txt = text_dil[ry1:ry2, rx1:rx2][by1:by2, bx1:bx2]
+            in_det_txt = text_dil[ry1:ry2, rx1:rx2][iy1:iy2, ix1:ix2]
             non_txt = in_det_txt == 0
             interior_art_ratio = (
                 float(np.mean(in_det_bg[non_txt] == 0)) if np.any(non_txt) else 0.0
@@ -499,6 +504,8 @@ class LocalBubbleDetector:
                     mask=artifact,
                     is_dark=own.is_dark,
                     confidence=det.confidence,
+                    is_closed=own.is_closed,
+                    interior_art_ratio=own.interior_art_ratio,
                 )
             )
         return tuple(instances)
