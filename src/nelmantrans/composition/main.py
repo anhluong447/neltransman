@@ -206,7 +206,7 @@ def _run_desktop(
     container: AppContainer | None = None
     window: MainWindow | None = None
     bridge: LocalBridgeServer | None = None
-    bridge_controls: ThreadPoolExecutor | None = None
+    local_tasks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="local_maintenance")
     try:
         container = AppContainer(cfg, ui_invoker=invoker.invoke)
         window = MainWindow(
@@ -224,6 +224,29 @@ def _run_desktop(
             ),
             lambda: (diagnostics.level, diagnostics.file_available),
         ))
+
+        def update_cover_cache(clear: bool) -> None:
+            assert container is not None and window is not None
+            settings = window.settings_interface
+            if not settings.cover_cache_btn.isEnabled():
+                return
+            settings.cover_cache_btn.setEnabled(False)
+
+            def update_in_background() -> None:
+                size = None
+                try:
+                    if clear:
+                        container.catalog.clear_cover_cache()
+                    size = container.catalog.cover_cache_bytes()
+                except OSError:
+                    log_event(
+                        _LOG, "catalog.cover_cache.failed", level=logging.WARNING, exc_info=True,
+                    )
+                invoker.invoke(lambda: settings.set_cover_cache_size(size))
+
+            local_tasks.submit(update_in_background)
+
+        window.settings_interface.set_cover_cache_action(update_cover_cache)
 
         def _on_chapter_sync(
             series_id: str,
@@ -288,7 +311,11 @@ def _run_desktop(
                     port=cfg.bridge_port,
                     auth_token=token,
                 )
-                server.start()
+                try:
+                    server.start()
+                except BridgeStartError:
+                    server.stop()
+                    raise
                 log_event(_LOG, "bridge.listening", level=logging.INFO)
                 return server
 
@@ -298,12 +325,8 @@ def _run_desktop(
                 log_event(_LOG, "bridge.bind_failed", level=logging.WARNING, exc_info=True)
                 window.show_banner("warning", "Local Bridge", f"Không thể bật Local Bridge: {exc}")
 
-            bridge_controls = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="bridge_controls",
-            )
-
             def toggle_bridge() -> None:
-                assert bridge_controls is not None and window is not None
+                assert window is not None
                 window.settings_interface.set_bridge_busy(True)
 
                 def toggle_in_background() -> None:
@@ -330,7 +353,7 @@ def _run_desktop(
 
                     invoker.invoke(show_result)
 
-                bridge_controls.submit(toggle_in_background)
+                local_tasks.submit(toggle_in_background)
 
             window.settings_interface.set_bridge_toggle(toggle_bridge)
         window.set_bridge_status(bridge.url if bridge is not None else None)
@@ -377,7 +400,7 @@ def _run_desktop(
         return result
     finally:
         _close_components((
-            ("bridge_controls", bridge_controls.shutdown if bridge_controls is not None else None),
+            ("local_maintenance", local_tasks.shutdown),
             ("bridge", lambda: bridge.stop() if bridge is not None else None),
             ("window", window.close if window is not None else None),
             ("container", container.close if container is not None else None),

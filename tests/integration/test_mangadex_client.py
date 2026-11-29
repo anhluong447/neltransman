@@ -6,12 +6,42 @@ import json
 from pathlib import Path
 
 import httpx
+import pytest
 
 from nelmantrans.domain.catalog_models import CatalogQuery
 from nelmantrans.infrastructure.catalog.mangadex_client import (
     MangaDexApiClient,
     MangaDexClientConfig,
 )
+
+
+def test_clear_cover_cache_keeps_unrelated_files_and_page_cache(tmp_path: Path) -> None:
+    calls = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        calls.append(str(request.url))
+        return httpx.Response(200, content=b"image")
+
+    unrelated = tmp_path / "keep.bin"
+    unrelated.write_bytes(b"keep")
+    cover = "https://uploads.mangadex.org/covers/series/cover.jpg"
+    page = "https://uploads.mangadex.org/data/chapter/1.jpg"
+    with (
+        httpx.Client(transport=httpx.MockTransport(handle)) as client,
+        MangaDexApiClient(
+            MangaDexClientConfig(cover_cache_dir=tmp_path, report_at_home=False),
+            http_client=client,
+        ) as catalog,
+    ):
+        assert catalog.fetch_image(cover) == b"image"
+        assert catalog.fetch_image(page) == b"image"
+        assert catalog.cover_cache_bytes() == 5
+        catalog.clear_cover_cache()
+        assert catalog.cover_cache_bytes() == 0
+        assert unrelated.read_bytes() == b"keep"
+        catalog.fetch_image(page)
+        catalog.fetch_image(cover)
+        assert calls == [cover, page, cover]
 
 
 def test_mangadex_search_detail_feed_at_home_and_title_fallback(tmp_path: Path) -> None:
@@ -106,6 +136,19 @@ def test_mangadex_search_detail_feed_at_home_and_title_fallback(tmp_path: Path) 
                     "chapter": {"hash": "abc123", "data": ["01.jpg", "02.jpg"]},
                 },
             )
+        if path == "/chapter/ch-1":
+            assert request.url.params.get_list("includes[]") == ["scanlation_group"]
+            return httpx.Response(
+                200,
+                json={"data": {
+                    "id": "ch-1",
+                    "attributes": {"chapter": "1", "pages": 18},
+                    "relationships": [
+                        {"type": "manga", "id": "m-1"},
+                        {"type": "scanlation_group", "attributes": {"name": "RawGroup"}},
+                    ],
+                }},
+            )
         if path.endswith("cov1.jpg.512.jpg"):
             return httpx.Response(200, content=b"cover-bytes")
         return httpx.Response(404, json={"error": "not found"})
@@ -134,6 +177,11 @@ def test_mangadex_search_detail_feed_at_home_and_title_fallback(tmp_path: Path) 
         client.get_chapter_feed("m-1", include_external=True)
         assert feed_params[1].get("includeExternalUrl") == "1"
         assert "includeEmptyPages" not in feed_params[1]
+
+        exact = client.get_chapter_info("m-1", "ch-1")
+        assert exact.chapter_id == "ch-1" and exact.scanlation_group == "RawGroup"
+        with pytest.raises(ValueError, match="ch-1"):
+            client.get_chapter_info("different-series", "ch-1")
 
         urls = client.get_chapter_page_urls("ch-1")
         assert urls == (

@@ -4,7 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QEasingCurve, QObject, QPropertyAnimation, Qt, Signal
+from PySide6.QtCore import (
+    QAbstractAnimation,
+    QEasingCurve,
+    QObject,
+    QPropertyAnimation,
+    QSize,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import QKeyEvent, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
@@ -16,6 +24,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QStackedLayout,
     QTableWidget,
     QTableWidgetItem,
@@ -72,6 +81,8 @@ class FadePageCanvas(QWidget):
         self._trans_pixmap = QPixmap()
         self._has_translation = False
         self._translated_page: PageViewModel | None = None
+        self._last_pixmap_target: tuple[QSize, int, int] | None = None
+        self._reduce_motion = False
 
         layout = QStackedLayout(self)
         layout.setStackingMode(QStackedLayout.StackingMode.StackAll)
@@ -80,12 +91,14 @@ class FadePageCanvas(QWidget):
 
         self.base_label = QLabel(self)
         self.base_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.base_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.base_label.setStyleSheet("background-color: #111115;")
         self.base_label.setMouseTracking(True)
         self.base_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
 
         self.overlay_label = QLabel(self)
         self.overlay_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.overlay_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.overlay_label.setStyleSheet("background-color: transparent;")
         self.overlay_label.setMouseTracking(True)
         self.overlay_label.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
@@ -107,6 +120,13 @@ class FadePageCanvas(QWidget):
 
     def _on_fade_finished(self) -> None:
         if self._opacity.opacity() >= 0.99:
+            self._opacity.setEnabled(False)
+
+    def set_reduce_motion(self, reduced: bool) -> None:
+        self._reduce_motion = reduced
+        if reduced and self._fade_anim.state() == QAbstractAnimation.State.Running:
+            self._fade_anim.stop()
+            self._opacity.setOpacity(1.0)
             self._opacity.setEnabled(False)
 
     def set_page(self, page: PageViewModel, *, peek_original: bool) -> None:
@@ -152,7 +172,7 @@ class FadePageCanvas(QWidget):
             self._opacity.setOpacity(0.0)
             self._opacity.setEnabled(False)
             self.overlay_label.hide()
-        elif page_changed:
+        elif page_changed or self._reduce_motion:
             # Already translated before becoming visible (e.g., Loading gate or prefetch):
             # display immediately without flashing the untranslated original first.
             self._fade_anim.stop()
@@ -170,7 +190,7 @@ class FadePageCanvas(QWidget):
             self._fade_anim.setStartValue(0.0)
             self._fade_anim.setEndValue(1.0)
             self._fade_anim.start()
-        else:
+        elif self._fade_anim.state() != QAbstractAnimation.State.Running:
             self._fade_anim.stop()
             self._opacity.setOpacity(1.0)
             self._opacity.setEnabled(False)
@@ -180,8 +200,12 @@ class FadePageCanvas(QWidget):
 
     def _refresh_pixmaps(self) -> None:
         target = self.size()
-        if target.width() <= 10 or target.height() <= 10:
-            target_w, target_h = 900, 1200
+        key = (target, self._orig_pixmap.cacheKey(), self._trans_pixmap.cacheKey())
+        if self._last_pixmap_target == key:
+            return
+        self._last_pixmap_target = key
+        if target.isEmpty():
+            target_w, target_h = 1, 1
         else:
             target_w, target_h = target.width(), target.height()
 
@@ -194,6 +218,8 @@ class FadePageCanvas(QWidget):
                     Qt.TransformationMode.SmoothTransformation,
                 )
             )
+        else:
+            self.base_label.clear()
         if not self._trans_pixmap.isNull():
             self.overlay_label.setPixmap(
                 self._trans_pixmap.scaled(
@@ -421,21 +447,21 @@ class ReaderWindow(QMainWindow):
         if state.mode == ReaderMode.LONG_STRIP:
             self._ensure_canvas_count(len(visible), vertical=True)
             for canvas, page in zip(self._canvases, visible, strict=True):
-                canvas.set_page(page, peek_original=state.peek_original)
+                canvas.set_page(page, peek_original=state.viewing_original)
         elif state.mode == ReaderMode.DOUBLE:
             # Manga RTL puts [N+1, N]; LTR puts [N, N+1]
             ordered = (
                 tuple(reversed(visible))
-                if state.reading_direction.strip().lower() == "rtl"
+                if state.page_direction == "rtl"
                 else visible
             )
             self._ensure_canvas_count(len(ordered), vertical=False)
             for canvas, page in zip(self._canvases, ordered, strict=True):
-                canvas.set_page(page, peek_original=state.peek_original)
+                canvas.set_page(page, peek_original=state.viewing_original)
         else:
             self._ensure_canvas_count(len(visible), vertical=False)
             for canvas, page in zip(self._canvases, visible, strict=True):
-                canvas.set_page(page, peek_original=state.peek_original)
+                canvas.set_page(page, peek_original=state.viewing_original)
 
         self._render_sidebar_boxes(state)
         self._render_glossary(state)

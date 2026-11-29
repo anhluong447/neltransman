@@ -74,6 +74,7 @@ class AppState:
     loading_title: str = ""
     loading_stage: str = ""
     loading_phase: str = ""
+    loading_error: str = ""
     loading_done: int = 0
     loading_total: int = 0
     loading_request: ChapterRequest | None = None

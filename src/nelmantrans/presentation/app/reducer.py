@@ -93,7 +93,8 @@ def chapter_neighbors(state: AppState) -> tuple[ChapterInfo | None, ChapterInfo 
     if chapter is None:
         return None, None
     ordered = group_chapters(
-        state.active_chapter_list, preferred_language=chapter.language,
+        tuple(item for item in state.active_chapter_list if item.series_id == chapter.series_id),
+        preferred_language=chapter.language,
         preferred_group=chapter.scanlation_group, readable_only=True,
     )
     for i, candidate in enumerate(ordered):
@@ -123,7 +124,7 @@ def _begin_download(
     return replace(
         state, screen=AppScreen.LOADING, previous_screen=_chapter_back_screen(state),
         chapter_loading=True, chapter_request_id=request_id, loading_request=request,
-        loading_resume=None, loading_phase="download",
+        loading_resume=None, loading_phase="download", loading_error="",
         loading_title=f"{title} — {chapter.display_label}",
         loading_stage="Đang tải ảnh truyện từ MangaDex…", loading_done=0,
         loading_total=max(1, min(5, chapter.pages_count or 5)), last_error="",
@@ -222,6 +223,18 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
     if isinstance(intent, DetailLoadedIntent):
         if intent.request_id != state.detail_request_id:
             return state, ()
+        if state.screen != AppScreen.DETAIL and intent.request_id:
+            chapter = (
+                state.loading_request.chapter if state.loading_request else state.active_chapter
+            )
+            if (
+                state.screen in (AppScreen.LOADING, AppScreen.READER)
+                and state.previous_screen == AppScreen.DETAIL
+                and chapter is not None
+                and chapter.series_id == intent.detail.series.series_id
+            ):
+                return replace(state, selected_detail=intent.detail, detail_loading=False), ()
+            return replace(state, detail_loading=False), ()
         return (
             replace(
                 state,
@@ -309,6 +322,7 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
         return replace(
             state, screen=AppScreen.LOADING, previous_screen=_chapter_back_screen(state),
             chapter_loading=True, chapter_request_id=request_id, loading_phase="resolve",
+            loading_error="",
             loading_request=None, loading_resume=progress,
             loading_title=f"{progress.series_title} — {progress.chapter_label}",
             loading_stage="Đang tìm bản dịch của chương đã lưu…",
@@ -372,7 +386,11 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
             if state.previous_screen not in (AppScreen.READER, AppScreen.LOADING)
             else AppScreen.DETAIL
         )
-        if target == AppScreen.DETAIL and state.selected_detail is None:
+        if (
+            target == AppScreen.DETAIL
+            and state.previous_screen != AppScreen.DETAIL
+            and state.selected_detail is None
+        ):
             target = AppScreen.EXPLORE
         next_req = state.chapter_request_id + 1
         return (
@@ -382,7 +400,7 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
                 chapter_loading=False,
                 chapter_request_id=next_req,
                 loading_stage="",
-                loading_phase="", loading_request=None, loading_resume=None,
+                loading_phase="", loading_request=None, loading_resume=None, loading_error="",
                 loading_done=0,
                 last_error="",
             ),
@@ -454,15 +472,19 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
             return state, ()
         return replace(
             state, chapter_loading=False, loading_phase="error",
-            loading_stage="Tải chương thất bại", last_error=intent.error,
+            loading_stage="Tải chương thất bại", loading_error=intent.error,
+            last_error=intent.error,
         ), ()
 
     if isinstance(intent, SaveReadingProgressIntent):
         next_detail = state.selected_detail
         if next_detail is not None and next_detail.series.series_id == intent.progress.series_id:
             next_detail = replace(next_detail, progress=intent.progress)
+        history = (intent.progress, *(
+            item for item in state.history if item.series_id != intent.progress.series_id
+        ))
         return (
-            replace(state, selected_detail=next_detail),
+            replace(state, selected_detail=next_detail, history=history[:50]),
             (SaveReadingProgressEffect(progress=intent.progress),),
         )
 

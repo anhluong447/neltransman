@@ -100,8 +100,8 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         self._direction_getter = direction_getter
         self._direction_saver = direction_saver
         self._executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="app_io")
-        self._settings_executor = ThreadPoolExecutor(
-            max_workers=1, thread_name_prefix="settings_io"
+        self._persistence_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="local_persistence"
         )
         self._closed = False
         self.register_effect_handler(self._handle_effect)
@@ -271,7 +271,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     )
                 )
 
-            self._submit(_work_library, "library")
+            self._submit(_work_library, "library", executor=self._persistence_executor)
             return
 
         if isinstance(effect, ResolveReadingProgressEffect):
@@ -280,7 +280,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     return
                 series_id = effect.progress.series_id
                 try:
-                    detail = self._detail_uc.execute(series_id)
+                    detail = self._detail_uc.execute_for_resume(effect.progress)
                     direction = self._direction_getter(series_id) if self._direction_getter else ""
                 except Exception as exc:
                     log_event(_LOG, "app.request.failed", level=logging.ERROR, exc_info=True)
@@ -332,15 +332,13 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
 
         if isinstance(effect, SaveReadingProgressEffect):
             def _work_progress() -> None:
-                if self._closed:
-                    return
                 with bind_diagnostic_context(
                     chapter_id=effect.progress.chapter_id, page_index=effect.progress.page_index,
                 ):
                     self._library_uc.save_progress(effect.progress)
                     log_event(_LOG, "app.progress.saved")
 
-            self._submit(_work_progress, "progress")
+            self._submit(_work_progress, "progress", executor=self._persistence_executor)
             return
 
         if isinstance(effect, SaveSettingsEffect):
@@ -353,7 +351,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                 if save_settings is not None:
                     self._submit(
                         lambda: save_settings(settings_obj), "settings",
-                        executor=self._settings_executor,
+                        executor=self._persistence_executor,
                     )
             return
 
@@ -522,4 +520,4 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         self._closed = True
         self._reader_store.cancel_pending("")
         self._executor.shutdown(wait=wait, cancel_futures=True)
-        self._settings_executor.shutdown(wait=wait)
+        self._persistence_executor.shutdown(wait=wait)

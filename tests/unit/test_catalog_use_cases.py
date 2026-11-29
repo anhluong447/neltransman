@@ -51,10 +51,13 @@ class _FakeCatalog:
         languages: tuple[str, ...] = (),
         limit: int = 100,
         offset: int = 0,
+        include_external: bool = False,
     ) -> tuple[ChapterInfo, ...]:
-        if languages:
-            return tuple(c for c in self.chapters if c.language in languages)
-        return self.chapters
+        return tuple(
+            chapter for chapter in self.chapters
+            if (not languages or chapter.language in languages)
+            and (include_external or not chapter.external_url)
+        )
 
     def get_chapter_page_urls(self, chapter_id: str) -> tuple[str, ...]:
         if chapter_id == "c1":
@@ -107,6 +110,7 @@ def test_catalog_use_cases_search_detail_load_and_external_guard() -> None:
     assert detail.series.series_id == "m1"
     assert len(detail.chapters) == 1
     assert detail.is_bookmarked is False
+    assert detail_uc.execute("m1").chapters[1].external_url == "https://external.example/2"
 
     load_uc = LoadRemoteChapterUseCase(catalog)
     loaded = load_uc.execute(catalog.chapters[0])
@@ -121,6 +125,25 @@ def test_catalog_use_cases_search_detail_load_and_external_guard() -> None:
     assert manage.toggle_bookmark(catalog.series) is False
     manage.save_progress(ReadingProgress("m1", "Test", "c1", "Ch. 1", 1, 2))
     assert manage.get_progress("m1") is not None
+
+
+def test_resume_loads_exact_saved_variant_missing_from_feed() -> None:
+    exact = ChapterInfo("saved-en", "m1", "1", language="en", pages_count=2)
+    lookups = []
+
+    class _CappedCatalog(_FakeCatalog):
+        def get_chapter_info(self, series_id: str, chapter_id: str) -> ChapterInfo:
+            lookups.append((series_id, chapter_id))
+            return exact
+
+    detail_uc = GetMangaDetailUseCase(_CappedCatalog(), _FakeLibraryRepo())
+    progress = ReadingProgress("m1", "Test", "c1", "Ch. 1", 1, 2)
+    assert detail_uc.execute_for_resume(progress).chapters[0].chapter_id == "c1"
+    assert not lookups
+
+    missing = ReadingProgress("m1", "Test", exact.chapter_id, "Ch. 1", 1, 2)
+    assert detail_uc.execute_for_resume(missing).chapters[-1] == exact
+    assert lookups == [("m1", exact.chapter_id)]
 
 
 def test_load_remote_chapter_retries_at_home_fallback_and_isolates_page_error() -> None:

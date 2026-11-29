@@ -52,6 +52,21 @@ class SetPeekOriginalIntent:
 
 
 @dataclass(frozen=True)
+class ToggleOriginalIntent:
+    pass
+
+
+@dataclass(frozen=True)
+class SetDisplayDirectionIntent:
+    direction: str
+
+
+@dataclass(frozen=True)
+class ToggleFocusModeIntent:
+    pass
+
+
+@dataclass(frozen=True)
 class ToggleSidebarIntent:
     pass
 
@@ -129,6 +144,9 @@ type ReaderIntent = (
     | NextPageIntent
     | PrevPageIntent
     | SetPeekOriginalIntent
+    | ToggleOriginalIntent
+    | SetDisplayDirectionIntent
+    | ToggleFocusModeIntent
     | ToggleSidebarIntent
     | ToggleFullscreenIntent
     | SwitchModeIntent

@@ -13,7 +13,9 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLineEdit,
     QPlainTextEdit,
@@ -23,6 +25,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+from qfluentwidgets import SubtitleLabel, TitleLabel
 
 from nelmantrans.presentation.diagnostics import DiagnosticsSource, LogRow
 from nelmantrans.presentation.theme import ThemePalette, style_with_palette
@@ -33,14 +36,26 @@ _LEVEL_NAMES = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 def _diagnostics_style(palette: ThemePalette) -> str:
     return (
         f"#diagnosticsDialog {{ background-color: {palette.canvas_bg}; }}"
-        f"QWidget {{ color: {palette.text_primary}; }}"
+        f"QWidget {{ color: {palette.text_primary}; font-family: 'Segoe UI', sans-serif; }}"
+        f"#diagnosticsPanel {{ background-color: {palette.card_bg}; "
+        f"border: 1px solid {palette.border_subtle}; border-radius: 14px; }}"
+        f"#diagnosticsStatus {{ color: {palette.text_secondary}; }}"
         "QLineEdit, QComboBox, QPushButton, QPlainTextEdit, QTableWidget, "
-        "QAbstractItemView, QHeaderView::section { "
+        "QAbstractItemView { "
         f"background-color: {palette.card_bg}; "
         f"border: 1px solid {palette.border_subtle}; "
         f"selection-color: {palette.on_accent}; selection-background-color: {palette.accent}; }}"
-        "QLineEdit, QComboBox, QPushButton { padding: 4px 7px; border-radius: 5px; }"
+        f"QTableWidget {{ alternate-background-color: {palette.elevated_bg}; border-radius: 8px; }}"
+        f"QHeaderView::section {{ background: {palette.elevated_bg}; padding: 7px 9px; "
+        f"font-weight: 600; border: 0; border-bottom: 1px solid {palette.border_subtle}; }}"
+        "QLineEdit, QComboBox, QPushButton { padding: 6px 9px; border-radius: 7px; }"
+        f"QLineEdit:focus, QComboBox:focus, QPushButton:focus {{ border-color: {palette.accent}; }}"
         f"QPushButton:hover {{ background-color: {palette.elevated_bg}; }}"
+        f"#exportDiagnostics {{ background-color: {palette.accent}; color: {palette.on_accent}; }}"
+        f"#exportDiagnostics:disabled {{ background-color: {palette.elevated_bg}; "
+        f"color: {palette.text_muted}; }}"
+        "QPlainTextEdit { font-family: 'Cascadia Mono', 'Consolas', monospace; "
+        "border-radius: 8px; padding: 7px; }"
     )
 
 
@@ -68,46 +83,88 @@ class DiagnosticsDialog(QDialog):
         self._visible: list[LogRow] = []
 
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 18, 22, 18)
+        layout.setSpacing(12)
+        heading = QHBoxLayout()
+        headings = QVBoxLayout()
+        headings.setSpacing(2)
+        headings.addWidget(TitleLabel("Chẩn đoán", self))
+        self.status = QLabel()
+        self.status.setObjectName("diagnosticsStatus")
+        headings.addWidget(self.status)
+        heading.addLayout(headings, 1)
+        self._export_status = QLabel()
+        heading.addWidget(self._export_status)
+        self._export_button = QPushButton("Xuất ZIP…")
+        self._export_button.setObjectName("exportDiagnostics")
+        self._export_button.clicked.connect(self._start_export)
+        heading.addWidget(self._export_button)
+        layout.addLayout(heading)
+
+        panel = QFrame(self)
+        panel.setObjectName("diagnosticsPanel")
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(14, 14, 14, 14)
+        panel_layout.setSpacing(10)
+        layout.addWidget(panel, 1)
+
         controls = QHBoxLayout()
         self.search = QLineEdit(placeholderText="Tìm sự kiện, nội dung hoặc mã truy vết")
+        self.search.setClearButtonEnabled(True)
+        self.search.setAccessibleName("Tìm nhật ký")
         self.component = QLineEdit(placeholderText="Thành phần")
+        self.component.setClearButtonEnabled(True)
+        self.component.setAccessibleName("Lọc theo thành phần")
         self.minimum = QComboBox()
         self.minimum.addItems(("Mọi mức", *_LEVEL_NAMES))
+        self.minimum.setAccessibleName("Mức log tối thiểu để hiển thị")
         self.capture = QComboBox()
         self.capture.addItems(_LEVEL_NAMES[:4])
         self.capture.setCurrentText(status()[0])
         self.pause = QCheckBox("Tạm dừng cuộn")
-        for widget in (self.search, self.component, self.minimum, self.capture, self.pause):
-            controls.addWidget(widget)
-        self.capture.setToolTip("Mức log đang thu")
-        controls.addWidget(QLabel("Mức thu"))
-        layout.addLayout(controls)
-        self.status = QLabel()
-        layout.addWidget(self.status)
+        controls.addWidget(self.search, 3)
+        controls.addWidget(self.component, 1)
+        controls.addWidget(self.minimum)
+        controls.addWidget(self.pause)
+        panel_layout.addLayout(controls)
 
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(("UTC", "Mức", "Thành phần", "Mã truy vết", "Sự kiện"))
         self.table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self.table.horizontalHeader().setStretchLastSection(True)
-        layout.addWidget(self.table, 3)
+        self.table.setAlternatingRowColors(True)
+        self.table.setShowGrid(False)
+        self.table.verticalHeader().hide()
+        self.table.verticalHeader().setDefaultSectionSize(29)
+        table_header = self.table.horizontalHeader()
+        table_header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        table_header.setStretchLastSection(True)
+        for index, width in enumerate((180, 75, 120, 145)):
+            self.table.setColumnWidth(index, width)
+        panel_layout.addWidget(self.table, 3)
+
+        details_heading = QHBoxLayout()
+        details_heading.addWidget(SubtitleLabel("Nội dung sự kiện", panel), 1)
+        self._copy_button = QPushButton("Sao chép mã truy vết")
+        self._copy_button.setEnabled(False)
+        self._copy_button.clicked.connect(self._copy_trace)
+        details_heading.addWidget(self._copy_button)
+        panel_layout.addLayout(details_heading)
         self.details = QPlainTextEdit(readOnly=True)
-        layout.addWidget(self.details, 1)
+        self.details.setAccessibleName("Nội dung sự kiện được chọn")
+        panel_layout.addWidget(self.details, 1)
 
         buttons = QHBoxLayout()
-        for text, callback in (
-            ("Sao chép mã", self._copy_trace),
-            ("Mở thư mục log", open_log_dir),
-            ("Xuất ZIP…", self._start_export),
-        ):
-            button = QPushButton(text)
-            button.clicked.connect(callback)
-            buttons.addWidget(button)
-            if callback == self._start_export:
-                self._export_button = button
-        self._export_status = QLabel()
-        buttons.addWidget(self._export_status)
+        capture_label = QLabel("Mức thu")
+        capture_label.setBuddy(self.capture)
+        self.capture.setAccessibleName("Mức log đang thu")
+        buttons.addWidget(capture_label)
+        buttons.addWidget(self.capture)
+        buttons.addStretch(1)
+        folder_button = QPushButton("Mở thư mục log")
+        folder_button.clicked.connect(open_log_dir)
+        buttons.addWidget(folder_button)
         layout.addLayout(buttons)
 
         self.table.itemSelectionChanged.connect(self._show_details)
@@ -177,6 +234,9 @@ class DiagnosticsDialog(QDialog):
 
     def _show_details(self) -> None:
         row = self._selected_row()
+        self._copy_button.setEnabled(
+            row is not None and bool(row.context.get("trace_id") or row.context.get("request_id"))
+        )
         if row is None:
             self.details.clear()
             return
@@ -188,7 +248,7 @@ class DiagnosticsDialog(QDialog):
 
     def _copy_trace(self) -> None:
         if (row := self._selected_row()) is not None:
-            trace_id = row.context.get("trace_id", row.context.get("request_id", ""))
+            trace_id = row.context.get("trace_id") or row.context.get("request_id", "")
             QApplication.clipboard().setText(str(trace_id))
 
     def _start_export(self) -> None:

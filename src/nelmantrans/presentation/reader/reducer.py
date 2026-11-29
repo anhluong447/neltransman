@@ -29,10 +29,13 @@ from nelmantrans.presentation.reader.intents import (
     ReaderIntent,
     RetranslateCurrentPageIntent,
     RetranslatePageIntent,
+    SetDisplayDirectionIntent,
     SetPeekOriginalIntent,
     SetPreferHighQualityIntent,
     SwitchModeIntent,
+    ToggleFocusModeIntent,
     ToggleFullscreenIntent,
+    ToggleOriginalIntent,
     ToggleSidebarIntent,
     UnloadChapterIntent,
     UpsertGlossaryIntent,
@@ -346,6 +349,17 @@ def reduce_reader(
         if state.peek_original == intent.peeking:
             return state, ()
         return replace(state, peek_original=intent.peeking), ()
+
+    if isinstance(intent, ToggleOriginalIntent):
+        return replace(state, original_selected=not state.original_selected), ()
+
+    if isinstance(intent, SetDisplayDirectionIntent):
+        if intent.direction not in ("ltr", "rtl") or state.display_direction == intent.direction:
+            return state, ()
+        return replace(state, display_direction=intent.direction), ()
+
+    if isinstance(intent, ToggleFocusModeIntent):
+        return replace(state, focus_mode=not state.focus_mode), ()
 
     if isinstance(intent, ToggleSidebarIntent):
         return replace(state, sidebar_open=not state.sidebar_open), ()

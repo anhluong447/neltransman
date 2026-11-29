@@ -90,6 +90,7 @@ class _FakeCatalog:
         languages: tuple[str, ...] = (),
         limit: int = 100,
         offset: int = 0,
+        include_external: bool = False,
     ) -> tuple[ChapterInfo, ...]:
         if languages:
             return tuple(c for c in self.chapters if c.language in languages)
@@ -344,6 +345,11 @@ def test_native_shell_search_resume_retry_and_reader_focus(qtbot, tmp_path: Path
         window.reader_view.focus_btn.click()
         assert window.top_bar.isVisible()
         assert reader.state.current_index == 1
+        window.reader_view.prev_page_btn.click()
+        assert reader.state.current_index == 0
+        window.reader_back_btn.click()
+        assert store.state.history[0].page_index == 0
+        qtbot.waitUntil(lambda: repo.progress["s1"].page_index == 0)
     finally:
         window.close()
         store.shutdown()

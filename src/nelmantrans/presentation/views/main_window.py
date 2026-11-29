@@ -16,13 +16,13 @@ from qfluentwidgets import (
     InfoBarPosition,
     NavigationItemPosition,
     PushButton,
-    SearchLineEdit,
 )
 
 from nelmantrans.domain.catalog_models import CatalogQuery, ReadingProgress
 from nelmantrans.domain.models import GlossaryEntry
 from nelmantrans.presentation.app.effects import AppEffect, ShowInfoBannerEffect
 from nelmantrans.presentation.app.intents import (
+    AppIntent,
     BackFromReaderIntent,
     NavigateScreenIntent,
     NextChapterIntent,
@@ -114,9 +114,9 @@ class MainWindow(FluentWindow):
 
         self.reader_view = ZenReaderInterface(
             reader_store,
-            on_back=lambda: self._app_store.dispatch(BackFromReaderIntent()),
-            on_next_chapter=lambda: self._app_store.dispatch(NextChapterIntent()),
-            on_prev_chapter=lambda: self._app_store.dispatch(PrevChapterIntent()),
+            on_back=lambda: self._leave_reader(BackFromReaderIntent()),
+            on_next_chapter=lambda: self._leave_reader(NextChapterIntent()),
+            on_prev_chapter=lambda: self._leave_reader(PrevChapterIntent()),
             on_toggle_theme=self._toggle_theme,
             on_open_diagnostics=self._show_diagnostics,
             on_retry_chapter=self._retry_reader_chapter,
@@ -147,6 +147,7 @@ class MainWindow(FluentWindow):
         )
         self.navigationInterface.setExpandWidth(202)
         self.navigationInterface.setMinimumExpandWidth(1100)
+        self.navigationInterface.expand(useAni=False)
 
         self.stackedWidget.addWidget(self.detail_interface)
         self._screen_widgets[AppScreen.DETAIL] = self.detail_interface
@@ -183,16 +184,13 @@ class MainWindow(FluentWindow):
         self.top_bar_title = BodyLabel("Khám phá", self.top_bar)
         row.addWidget(self.top_bar_title)
         row.addStretch(1)
-        self.global_search = SearchLineEdit(self.top_bar)
+        self.global_search = self.explore_interface.search_edit
         self.global_search.setAccessibleName("Tìm truyện")
         self.global_search.setPlaceholderText("Tìm truyện…")
         self.global_search.setMaximumWidth(345)
-        self.global_search.searchSignal.connect(self.explore_interface.submit_search)
-        self.global_search.returnPressed.connect(
-            lambda: self.explore_interface.submit_search(self.global_search.text())
-        )
-        self.global_search.clearSignal.connect(lambda: self.explore_interface.submit_search(""))
         row.addWidget(self.global_search, 1)
+        self.global_search_btn = self.explore_interface.search_btn
+        row.addWidget(self.global_search_btn)
         self.top_diagnostics_btn = PushButton("Chẩn đoán", self.top_bar)
         self.top_diagnostics_btn.clicked.connect(self._show_diagnostics)
         self.top_diagnostics_btn.setEnabled(False)
@@ -214,9 +212,13 @@ class MainWindow(FluentWindow):
     def _retry_reader_chapter(self) -> None:
         state = self._app_store.state
         if state.active_chapter is not None:
-            self._app_store.dispatch(OpenRemoteChapterIntent(
+            self._leave_reader(OpenRemoteChapterIntent(
                 state.active_chapter, self._reader_store.state.current_index, state.active_series,
             ))
+
+    def _leave_reader(self, intent: AppIntent) -> None:
+        self._flush_pending_progress()
+        self._app_store.dispatch(intent)
 
     def _render_chrome(self, focused: bool | None = None) -> None:
         screen = self._app_store.state.screen
@@ -228,6 +230,7 @@ class MainWindow(FluentWindow):
         self.navigationInterface.setVisible(normal_catalog)
         self.top_bar.setVisible(normal_catalog or (is_reader and not immersive))
         self.global_search.setVisible(normal_catalog)
+        self.global_search_btn.setVisible(normal_catalog)
         self._global_search_shortcut.setEnabled(normal_catalog)
         self.titleBar.setVisible(not immersive)
         self.widgetLayout.setContentsMargins(0, 0 if immersive else 48, 0, 0)
@@ -251,6 +254,10 @@ class MainWindow(FluentWindow):
         key = (r_state.series_id, r_state.chapter_id, r_state.current_index)
         if key == self._last_progress_key:
             return
+        if self._pending_progress is not None and (
+            self._pending_progress.series_id, self._pending_progress.chapter_id
+        ) != key[:2]:
+            self._flush_pending_progress()
         self._last_progress_key = key
         series = self._app_store.state.active_series
         cover_url = series.cover_url if series and series.series_id == r_state.series_id else ""
@@ -326,8 +333,6 @@ class MainWindow(FluentWindow):
             self.stackedWidget.setCurrentWidget(target, popOut=False)
 
         self._render_chrome()
-        if previous is None or state.query.search_text != previous.query.search_text:
-            self.global_search.setText(state.query.search_text)
         self.reader_view.set_chapter_navigation(
             *(chapter is not None for chapter in chapter_neighbors(state))
         )
