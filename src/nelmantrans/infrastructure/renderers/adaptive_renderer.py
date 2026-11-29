@@ -1,4 +1,4 @@
-"""Adaptive Vietnamese manga renderer (bubble expansion + CTD-mask inpainting)."""
+"""Adaptive Vietnamese manga renderer (disjoint bubble ownership + safe mask-aware typesetting)."""
 
 from __future__ import annotations
 
@@ -8,12 +8,18 @@ from dataclasses import dataclass
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
+from typing import Literal
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from nelmantrans.domain.models import BoundingBox, DetectedBox, TextBoxType, TranslatedBox
+from nelmantrans.infrastructure.detectors.bubble_detector import (
+    BubbleOwnership,
+    compute_disjoint_bubble_ownership,
+    estimate_bubble_background,
+)
 from nelmantrans.infrastructure.diagnostics.records import log_event
 
 _LOG = logging.getLogger(__name__)
@@ -27,6 +33,8 @@ _DEFAULT_FONT_CANDIDATES = (
 )
 _VI_GLYPH_PROBE = "ăâđêôơưĂÂĐÊÔƠƯệộữả"
 
+LayoutStatus = Literal["fits", "overflow", "unsafe_geometry"]
+
 
 @dataclass(frozen=True)
 class AdaptiveRendererConfig:
@@ -38,8 +46,8 @@ class AdaptiveRendererConfig:
     line_spacing_ratio: float = 1.24
     edge_variance_threshold: float = 22.0
     color_match_tolerance: float = 28.0
-    max_horizontal_expand_px: int = 100
-    bubble_padding_px: int = 5
+    max_horizontal_expand_px: int = 72
+    bubble_padding_px: int = 4
     output_format: str = "PNG"
 
 
@@ -52,6 +60,26 @@ class FittedTextLayout:
     line_height: int
     total_height: int
     max_line_width: int
+    status: LayoutStatus = "fits"
+
+
+@dataclass(frozen=True)
+class MaskLinePlacement:
+    """Exact local coordinates for one rendered line inside an ownership mask."""
+
+    text: str
+    x: int  # local draw x relative to ownership bbox.x
+    y: int  # local draw y relative to ownership bbox.y
+
+
+@dataclass(frozen=True)
+class MaskAwareLayout:
+    """Contour-aware layout verified strictly against a bubble's safe interior mask."""
+
+    placements: tuple[MaskLinePlacement, ...]
+    font_size: int
+    line_height: int
+    status: LayoutStatus
 
 
 def _supports_vietnamese(font: ImageFont.FreeTypeFont) -> bool:
@@ -89,37 +117,32 @@ def _wrap_words_to_width(
     *,
     allow_word_split: bool = True,
 ) -> list[str] | None:
-    paragraphs = [p.strip() for p in text.splitlines() if p.strip()]
-    if not paragraphs:
-        return []
-
     lines: list[str] = []
-    for para in paragraphs:
-        words = para.split()
+    for paragraph in text.splitlines():
+        words = paragraph.strip().split()
+        if not words:
+            continue
         current = ""
         for word in words:
-            candidate = word if not current else f"{current} {word}"
+            candidate = f"{current} {word}".strip()
             if measure_fn(candidate) <= max_width:
                 current = candidate
                 continue
-
             if current:
                 lines.append(current)
                 current = ""
-
             if measure_fn(word) <= max_width:
                 current = word
             elif not allow_word_split:
                 return None
             else:
-                # Hard-break extra-long single token if narrower than box
                 chunk = ""
                 for ch in word:
-                    if chunk and measure_fn(chunk + ch) > max_width:
+                    if measure_fn(chunk + ch) <= max_width or not chunk:
+                        chunk += ch
+                    else:
                         lines.append(chunk)
                         chunk = ch
-                    else:
-                        chunk += ch
                 current = chunk
         if current:
             lines.append(current)
@@ -137,316 +160,381 @@ def fit_vietnamese_text(
     stroke_ratio: float = 0.0,
     font_candidates: tuple[str, ...] = _DEFAULT_FONT_CANDIDATES,
 ) -> FittedTextLayout:
-    """Find the largest font size whose wrapped Vietnamese lines fit inside the target box.
-
-    Policy when no font in ``[min_font_size, max_font_size]`` fits: falls back to the layout
-    with minimal vertical overflow (``min_font_size``, wrapping with ``allow_word_split=True``)
-    rather than truncating or picking the largest overflowing font.
-    """
-    cleaned = " ".join(text.split())
-    if not cleaned:
+    """Find the largest readable font size so wrapped Vietnamese text fits inside a box."""
+    clean = " ".join(text.strip().split())
+    if not clean:
         return FittedTextLayout(
             lines=(),
             font_size=min_font_size,
-            line_height=int(round(min_font_size * line_spacing_ratio)),
+            line_height=min_font_size,
             total_height=0,
             max_line_width=0,
+            status="fits",
         )
 
     safe_w = max(16, max_width)
     safe_h = max(16, max_height)
-    dummy = Image.new("RGB", (1, 1))
-    draw = ImageDraw.Draw(dummy)
+    probe = Image.new("RGB", (1, 1))
+    draw = ImageDraw.Draw(probe)
 
-    best_overflow_layout: FittedTextLayout | None = None
+    fallback: FittedTextLayout | None = None
+    for allow_split in (False, True):
+        for size in range(max_font_size, min_font_size - 1, -1):
+            font = load_comic_font(size, font_candidates)
+            stroke_w = max(2, int(round(size * stroke_ratio))) if stroke_ratio > 0 else 0
 
-    for size in range(max_font_size, min_font_size - 1, -1):
-        font = load_comic_font(size, font_candidates)
-        stroke_w = max(0, int(round(size * stroke_ratio))) if stroke_ratio > 0 else 0
+            def _measure(
+                s: str,
+                f: ImageFont.FreeTypeFont | ImageFont.ImageFont = font,
+                sw: int = stroke_w,
+            ) -> int:
+                bbox = draw.textbbox((0, 0), s, font=f, stroke_width=sw)
+                return int(bbox[2] - bbox[0])
 
-        def _measure(s: str, f=font, sw=stroke_w) -> int:
-            bb = draw.textbbox((0, 0), s, font=f, stroke_width=sw)
-            return int(bb[2] - bb[0])
-
-        lines = _wrap_words_to_width(cleaned, safe_w, _measure, allow_word_split=False)
-        if lines is None:
-            if size == min_font_size:
-                lines = _wrap_words_to_width(cleaned, safe_w, _measure, allow_word_split=True)
-            else:
+            lines = _wrap_words_to_width(clean, safe_w, _measure, allow_word_split=allow_split)
+            if not lines:
                 continue
-        elif size == min_font_size:
-            lines = _wrap_words_to_width(cleaned, safe_w, _measure, allow_word_split=True)
-        if not lines:
+
+            sample_bbox = draw.textbbox((0, 0), _VI_GLYPH_PROBE, font=font, stroke_width=stroke_w)
+            glyph_h = max(size, int(sample_bbox[3] - sample_bbox[1]))
+            line_h = max(glyph_h + 2, int(round(glyph_h * line_spacing_ratio)))
+            total_h = line_h * len(lines)
+            max_lw = max(_measure(line) for line in lines)
+
+            candidate = FittedTextLayout(
+                lines=tuple(lines),
+                font_size=size,
+                line_height=line_h,
+                total_height=total_h,
+                max_line_width=max_lw,
+                status="fits" if (total_h <= safe_h and max_lw <= safe_w) else "overflow",
+            )
+            if allow_split:
+                fallback = candidate
+            if total_h <= safe_h and max_lw <= safe_w:
+                return candidate
+
+    assert fallback is not None
+    return fallback
+
+
+def _erode_safe_interior(ownership_mask: np.ndarray, margin_px: int) -> np.ndarray:
+    """Erode an ownership mask inward so glyphs never touch bubble borders or seam cutlines."""
+    if margin_px <= 0:
+        return (ownership_mask > 0).astype(np.uint8)
+    # Pad with 0 border so erosion shrinks away from ROI edges too (in case mask touches edge).
+    padded = np.pad(
+        (ownership_mask > 0).astype(np.uint8), margin_px, mode="constant", constant_values=0
+    )
+    ksize = 2 * margin_px + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+    eroded = cv2.erode(padded, kernel, iterations=1)
+    return eroded[margin_px:-margin_px, margin_px:-margin_px]
+
+
+def _row_safe_spans(safe_mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Compute leftmost and rightmost owned x for each row (invalid rows have lx > rx)."""
+    h, w = safe_mask.shape[:2]
+    row_lx = np.full(h, w, dtype=np.int32)
+    row_rx = np.full(h, -1, dtype=np.int32)
+    for y in range(h):
+        xs = np.flatnonzero(safe_mask[y] > 0)
+        if xs.size == 0:
+            continue
+        # Pick the widest contiguous run on row y (handles concave bubbles cleanly)
+        if xs[-1] - xs[0] + 1 == xs.size:
+            row_lx[y] = int(xs[0])
+            row_rx[y] = int(xs[-1]) + 1
+        else:
+            splits = np.where(np.diff(xs) > 1)[0] + 1
+            runs = np.split(xs, splits)
+            best = max(runs, key=lambda r: r.size)
+            row_lx[y] = int(best[0])
+            row_rx[y] = int(best[-1]) + 1
+    return row_lx, row_rx
+
+
+def _band_span(
+    row_lx: np.ndarray, row_rx: np.ndarray, y1: int, y2: int
+) -> tuple[int, int] | None:
+    """Return the guaranteed horizontal interval [lx, rx) valid across EVERY row in [y1, y2)."""
+    h = len(row_lx)
+    if y1 < 0 or y2 > h or y2 <= y1:
+        return None
+    lx = int(row_lx[y1:y2].max())
+    rx = int(row_rx[y1:y2].min())
+    if rx - lx < 12:
+        return None
+    return lx, rx
+
+
+def _verify_glyph_pixels_inside_mask(
+    placements: list[MaskLinePlacement],
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    safe_mask: np.ndarray,
+) -> bool:
+    """Rasterize candidate lines to an alpha buffer and confirm 0 inked pixels leave safe_mask."""
+    h, w = safe_mask.shape[:2]
+    alpha_im = Image.new("L", (w, h), color=0)
+    draw = ImageDraw.Draw(alpha_im)
+    for item in placements:
+        draw.text((item.x, item.y), item.text, font=font, fill=255)
+    alpha_arr = np.asarray(alpha_im, dtype=np.uint8)
+    inked = alpha_arr > 48
+    if not np.any(inked):
+        return False
+    outside = inked & (safe_mask == 0)
+    return int(outside.sum()) == 0
+
+
+def fit_text_in_mask(
+    text: str,
+    ownership_mask: np.ndarray,
+    *,
+    min_font_size: int = 8,
+    max_font_size: int = 28,
+    line_spacing_ratio: float = 1.20,
+    border_margins: tuple[int, ...] = (4, 2),
+    font_candidates: tuple[str, ...] = _DEFAULT_FONT_CANDIDATES,
+) -> MaskAwareLayout:
+    """Contour-aware Vietnamese typesetting verified strictly inside a bubble's ownership mask.
+
+    Never returns a layout whose glyph pixels touch borders, intruding artwork, or
+    adjacent speech bubbles. Returns ``status='overflow'`` or ``'unsafe_geometry'`` if no
+    readable layout fits inside the mask.
+    """
+    clean = " ".join(text.strip().split())
+    if not clean:
+        return MaskAwareLayout(
+            placements=(), font_size=min_font_size, line_height=min_font_size, status="fits"
+        )
+
+    h, w = ownership_mask.shape[:2]
+    if h < 12 or w < 12 or int(ownership_mask.sum()) < 64:
+        return MaskAwareLayout(
+            placements=(),
+            font_size=min_font_size,
+            line_height=min_font_size,
+            status="unsafe_geometry",
+        )
+
+    probe = Image.new("RGB", (1, 1))
+    probe_draw = ImageDraw.Draw(probe)
+    words = clean.split()
+
+    for margin_px in border_margins:
+        safe_mask = _erode_safe_interior(ownership_mask, margin_px)
+        if int(safe_mask.sum()) < 48:
             continue
 
-        line_h = max(size + 2, int(round(size * line_spacing_ratio)))
-        total_h = line_h * len(lines)
-        max_lw = max(_measure(line) for line in lines)
+        row_lx, row_rx = _row_safe_spans(safe_mask)
+        widths = np.maximum(0, row_rx - row_lx)
+        valid_rows = np.flatnonzero(widths >= 14)
+        if valid_rows.size < 10:
+            continue
 
-        layout = FittedTextLayout(
-            lines=tuple(lines),
-            font_size=size,
-            line_height=line_h,
-            total_height=total_h,
-            max_line_width=max_lw,
-        )
-        if total_h <= safe_h and max_lw <= safe_w:
-            return layout
-        if best_overflow_layout is None or layout.total_height <= best_overflow_layout.total_height:
-            best_overflow_layout = layout
+        y_min = int(valid_rows[0])
+        y_max = int(valid_rows[-1]) + 1
+        avail_h = y_max - y_min
+        # Weighted vertical center of the bubble interior (robust to thin tails)
+        weights = widths[valid_rows].astype(np.float64)
+        center_y = float(np.sum(valid_rows * weights) / np.sum(weights))
 
-    assert best_overflow_layout is not None
-    return best_overflow_layout
+        for allow_split in (False, True):
+            for size in range(max_font_size, min_font_size - 1, -1):
+                font = load_comic_font(size, font_candidates)
+                sample_tb = probe_draw.textbbox((0, 0), _VI_GLYPH_PROBE, font=font)
+                glyph_h = max(size, int(sample_tb[3] - sample_tb[1]))
+                line_h = max(glyph_h + 1, int(round(glyph_h * line_spacing_ratio)))
+                if line_h > avail_h:
+                    continue
+
+                def _measure(
+                    s: str, f: ImageFont.FreeTypeFont | ImageFont.ImageFont = font
+                ) -> int:
+                    tb = probe_draw.textbbox((0, 0), s, font=f)
+                    return int(tb[2] - tb[0])
+
+                # Estimate max lines that could fit inside avail_h
+                max_lines = max(1, avail_h // line_h)
+                # Try wrapping greedily across centered contour-aware bands for target line count
+                # Start with the widest central span to estimate line count, then refine per-line
+                mid_y = int(round(center_y))
+                mid_band = _band_span(
+                    row_lx,
+                    row_rx,
+                    max(y_min, mid_y - line_h // 2),
+                    min(y_max, mid_y + max(1, line_h - line_h // 2)),
+                )
+                if mid_band is None:
+                    continue
+                mid_w = mid_band[1] - mid_band[0]
+                rough_lines = _wrap_words_to_width(
+                    clean, mid_w, _measure, allow_word_split=allow_split
+                )
+                if not rough_lines or len(rough_lines) > max_lines:
+                    continue
+
+                # Try candidate vertical start anchors around center_y (for n, n+1, n+2 lines)
+                found_placements: list[MaskLinePlacement] | None = None
+                for extra_lines in (0, 1, 2):
+                    est_n = min(max_lines, len(rough_lines) + extra_lines)
+                    total_h = est_n * line_h
+                    start_y = int(round(center_y - total_h / 2.0))
+                    start_y = max(y_min, min(y_max - total_h, start_y))
+
+                    # Greedily wrap words into each row's true horizontal safe span
+                    placements: list[MaskLinePlacement] = []
+                    word_idx = 0
+                    line_idx = 0
+                    ok = True
+                    while word_idx < len(words):
+                        ly = start_y + line_idx * line_h
+                        if ly + glyph_h > y_max:
+                            ok = False
+                            break
+                        band = _band_span(row_lx, row_rx, ly, min(y_max, ly + glyph_h + 1))
+                        if band is None:
+                            ok = False
+                            break
+                        blx, brx = band
+                        bw = brx - blx
+
+                        cur_line = ""
+                        while word_idx < len(words):
+                            w_tok = words[word_idx]
+                            cand = f"{cur_line} {w_tok}".strip()
+                            if _measure(cand) <= bw:
+                                cur_line = cand
+                                word_idx += 1
+                            elif cur_line:
+                                break
+                            elif allow_split and bw >= size:
+                                # Split oversized token across lines when allow_split=True
+                                chunk = ""
+                                for ch in w_tok:
+                                    if _measure(chunk + ch) <= bw or not chunk:
+                                        chunk += ch
+                                    else:
+                                        break
+                                cur_line = chunk
+                                rem = w_tok[len(chunk) :]
+                                if rem:
+                                    words = [*words[:word_idx], rem, *words[word_idx + 1 :]]
+                                else:
+                                    word_idx += 1
+                                break
+                            else:
+                                ok = False
+                                break
+
+                        if not ok or not cur_line:
+                            ok = False
+                            break
+
+                        tb = probe_draw.textbbox((0, 0), cur_line, font=font)
+                        lw = int(tb[2] - tb[0])
+                        lx = blx + max(0, (bw - lw) // 2) - int(tb[0])
+                        draw_y = ly - int(tb[1])
+                        placements.append(MaskLinePlacement(text=cur_line, x=lx, y=draw_y))
+                        line_idx += 1
+
+                    if ok and placements:
+                        # Re-center actual placed line block vertically inside [y_min, y_max]
+                        actual_h = len(placements) * line_h
+                        shift_y = int(round((center_y - actual_h / 2.0) - start_y))
+                        if shift_y != 0:
+                            shifted = [
+                                MaskLinePlacement(text=p.text, x=p.x, y=p.y + shift_y)
+                                for p in placements
+                            ]
+                            if _verify_glyph_pixels_inside_mask(shifted, font, safe_mask):
+                                found_placements = shifted
+                                break
+                        if _verify_glyph_pixels_inside_mask(placements, font, safe_mask):
+                            found_placements = placements
+                            break
+
+                if found_placements is not None:
+                    return MaskAwareLayout(
+                        placements=tuple(found_placements),
+                        font_size=size,
+                        line_height=line_h,
+                        status="fits",
+                    )
+
+    return MaskAwareLayout(
+        placements=(),
+        font_size=min_font_size,
+        line_height=min_font_size,
+        status="overflow",
+    )
 
 
-def _estimate_bubble_background(
-    img_rgb: np.ndarray,
-    bbox: BoundingBox,
-    mask_arr: np.ndarray | None,
-    *,
-    tolerance: float,
-) -> tuple[bool, tuple[int, int, int]]:
-    """Detect whether a text box sits inside a relatively flat speech bubble and pick fill RGB."""
-    h, w = img_rgb.shape[:2]
-    pad = 6
-    ox1 = max(0, bbox.x - pad)
-    oy1 = max(0, bbox.y - pad)
-    ox2 = min(w, bbox.x2 + pad)
-    oy2 = min(h, bbox.y2 + pad)
-    patch = img_rgb[oy1:oy2, ox1:ox2]
-    if patch.size == 0:
-        return True, (255, 255, 255)
-
-    ring_mask = np.ones((oy2 - oy1, ox2 - ox1), dtype=bool)
-    ix1 = max(0, bbox.x - ox1)
-    iy1 = max(0, bbox.y - oy1)
-    ix2 = min(ox2 - ox1, bbox.x2 - ox1)
-    iy2 = min(oy2 - oy1, bbox.y2 - oy1)
-    if ix2 > ix1 + 4 and iy2 > iy1 + 4:
-        ring_mask[iy1 + 2 : iy2 - 2, ix1 + 2 : ix2 - 2] = False
-
-    if mask_arr is not None:
-        local_text = mask_arr[oy1:oy2, ox1:ox2] > 0
-        non_text = ~local_text
-        sample = patch[non_text] if np.any(non_text) else patch[ring_mask]
-    else:
-        sample = patch[ring_mask] if np.any(ring_mask) else patch.reshape(-1, 3)
-
-    if sample.size == 0:
-        sample = patch.reshape(-1, 3)
-
-    sample_f = sample.astype(np.float32)
-    luma = 0.299 * sample_f[:, 0] + 0.587 * sample_f[:, 1] + 0.114 * sample_f[:, 2]
-    chroma = np.max(sample_f, axis=1) - np.min(sample_f, axis=1)
-
-    bright_flat = sample_f[(luma >= 210.0) & (chroma <= 30.0)]
-    dark_flat = sample_f[(luma <= 45.0) & (chroma <= 30.0)]
-
-    if len(bright_flat) >= max(12, int(0.32 * len(sample_f))):
-        med = np.median(bright_flat, axis=0)
-        bg = (int(med[0]), int(med[1]), int(med[2]))
-        return True, bg
-
-    if len(dark_flat) >= max(12, int(0.35 * len(sample_f))):
-        med = np.median(dark_flat, axis=0)
-        bg = (int(med[0]), int(med[1]), int(med[2]))
-        return True, bg
-
-    ring_pixels = patch[ring_mask] if np.any(ring_mask) else sample
-    med = np.median(ring_pixels, axis=0)
-    bg = (int(med[0]), int(med[1]), int(med[2]))
-    dist = np.linalg.norm(ring_pixels.astype(np.float32) - np.array(bg, dtype=np.float32), axis=1)
-    flat_ratio = float(np.mean(dist <= tolerance))
-    std_mean = float(np.mean(np.std(ring_pixels.astype(np.float32), axis=0)))
-    return (flat_ratio >= 0.72 and std_mean < 28.0), bg
-
-
-def _clean_bubble_interior(
+def _erase_bubble_text_safely(
     canvas_rgb: np.ndarray,
     base_rgb: np.ndarray,
-    bbox: BoundingBox,
-    bg_color: tuple[int, int, int],
+    det_bbox: BoundingBox,
+    ownership: BubbleOwnership,
     mask_arr: np.ndarray | None,
     *,
-    tolerance: float,
-    max_expand: int,
-) -> BoundingBox:
-    """Fill the interior text inside a flat speech bubble cleanly without leaking out."""
-    h, w = base_rgb.shape[:2]
-    rx1 = max(0, bbox.x - max_expand)
-    ry1 = max(0, bbox.y - 24)
-    rx2 = min(w, bbox.x2 + max_expand)
-    ry2 = min(h, bbox.y2 + 24)
+    color_tolerance: float,
+) -> None:
+    """Erase original glyphs strictly inside ``ownership.mask`` without touching borders/art."""
+    ox1, oy1, ox2, oy2 = ownership.bbox.x, ownership.bbox.y, ownership.bbox.x2, ownership.bbox.y2
+    own_m = ownership.mask > 0
+    if not np.any(own_m):
+        return
 
-    roi = base_rgb[ry1:ry2, rx1:rx2].astype(np.float32)
-    target = np.array(bg_color, dtype=np.float32)
-    bg_bin = (np.linalg.norm(roi - target, axis=2) <= tolerance).astype(np.uint8)
+    roi = base_rgb[oy1:oy2, ox1:ox2].astype(np.float32)
+    target = np.array(ownership.bg_color, dtype=np.float32)
+    bg_bin = (np.linalg.norm(roi - target, axis=2) <= color_tolerance).astype(np.uint8)
 
-    bx1 = max(0, bbox.x - rx1)
-    by1 = max(0, bbox.y - ry1)
-    bx2 = min(rx2 - rx1, bbox.x2 - rx1)
-    by2 = min(ry2 - ry1, bbox.y2 - ry1)
+    bx1 = max(0, det_bbox.x - ox1 - 3)
+    by1 = max(0, det_bbox.y - oy1 - 3)
+    bx2 = min(ox2 - ox1, det_bbox.x2 - ox1 + 3)
+    by2 = min(oy2 - oy1, det_bbox.y2 - oy1 + 3)
+    in_text_bbox = np.zeros_like(bg_bin)
+    if bx2 > bx1 and by2 > by1:
+        in_text_bbox[by1:by2, bx1:bx2] = 1
 
-    # Identify connected background component(s) touching the inside of bbox
-    num_labels, labels = cv2.connectedComponents(bg_bin, connectivity=8)
-    seed_region = labels[by1:by2, bx1:bx2]
-    touching = [int(lbl) for lbl in np.unique(seed_region) if lbl > 0]
-
-    filled_interior = np.zeros_like(bg_bin)
-    if touching:
-        best_lbl = max(touching, key=lambda lbl: int(np.sum(seed_region == lbl)))
-        comp = (labels == best_lbl).astype(np.uint8) * 255
-        contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if contours:
-            cv2.drawContours(filled_interior, contours, -1, 1, thickness=-1)
-
-    # Guard against leaked open-border bubbles: require interior stays reasonably bounded
-    border_hits = (
-        int(np.sum(filled_interior[0, :] > 0))
-        + int(np.sum(filled_interior[-1, :] > 0))
-        + int(np.sum(filled_interior[:, 0] > 0))
-        + int(np.sum(filled_interior[:, -1] > 0))
-    )
-    perim = 2 * (filled_interior.shape[0] + filled_interior.shape[1])
-    leaked = perim > 0 and border_hits > int(0.55 * perim)
-
-    if leaked or int(np.sum(filled_interior)) < max(16, (bx2 - bx1) * (by2 - by1) // 3):
-        expanded = _expand_bubble_horizontally(
-            base_rgb, bbox, bg_color, tolerance=tolerance, max_expand=max_expand
-        )
-        ex1 = max(rx1, expanded.x) - rx1
-        ex2 = min(rx2, expanded.x2) - rx1
-        clean_mask = np.zeros_like(bg_bin)
-        clean_mask[by1:by2, ex1:ex2] = 1
-        if mask_arr is not None:
-            local_m = (mask_arr[ry1:ry2, rx1:rx2] > 0).astype(np.uint8)
-            dil_m = cv2.dilate(local_m, np.ones((5, 5), dtype=np.uint8), iterations=1)
-            box_gate = np.zeros_like(bg_bin)
-            gate_x1, gate_y1 = max(0, bx1 - 4), max(0, by1 - 4)
-            gate_x2, gate_y2 = min(rx2 - rx1, bx2 + 4), min(ry2 - ry1, by2 + 4)
-            box_gate[gate_y1:gate_y2, gate_x1:gate_x2] = 1
-            clean_mask = np.maximum(clean_mask, dil_m & box_gate)
-        canvas_rgb[ry1:ry2, rx1:rx2][clean_mask > 0] = bg_color
-        return expanded
-
-    # Erase interior text holes + CTD text mask inside the text bbox without eating bubble border
-    clean_roi_mask = np.zeros_like(bg_bin)
-    pad_x1, pad_y1 = max(0, bx1 - 3), max(0, by1 - 3)
-    pad_x2, pad_y2 = min(rx2 - rx1, bx2 + 3), min(ry2 - ry1, by2 + 3)
-    bbox_region = np.zeros_like(bg_bin)
-    bbox_region[pad_y1:pad_y2, pad_x1:pad_x2] = 1
-
-    # Everything inside filled_interior & bbox_region gets flattened cleanly to bg_color
-    clean_roi_mask = filled_interior & bbox_region
+    # Erase owned pixels inside det_bbox + CTD glyph mask dilated slightly (capped to own_m)
+    clean_mask = (own_m.astype(np.uint8)) & in_text_bbox
     if mask_arr is not None:
-        local_m = (mask_arr[ry1:ry2, rx1:rx2] > 0).astype(np.uint8)
+        local_m = (mask_arr[oy1:oy2, ox1:ox2] > 0).astype(np.uint8)
         dil_m = cv2.dilate(local_m, np.ones((5, 5), dtype=np.uint8), iterations=1)
-        clean_roi_mask = np.maximum(clean_roi_mask, dil_m & filled_interior & bbox_region)
+        clean_mask = np.maximum(clean_mask, dil_m & own_m.astype(np.uint8))
 
-    # Also erase any isolated text holes slightly outside pad inside the middle of the bubble
-    inner_holes = (filled_interior > 0) & (bg_bin == 0)
-    clean_roi_mask = np.maximum(clean_roi_mask, inner_holes.astype(np.uint8) & bbox_region)
-    # Dilate text mask 1px inside filled_interior so anti-aliased glyph halos vanish cleanly
-    halos = cv2.dilate((bg_bin == 0).astype(np.uint8) & filled_interior, np.ones((3, 3), np.uint8))
-    clean_roi_mask = np.maximum(clean_roi_mask, halos & filled_interior & bbox_region)
+    # Also clean 1px anti-aliased glyph halos strictly inside ownership & text bbox
+    non_bg_owned = ((bg_bin == 0) & own_m).astype(np.uint8)
+    halos = cv2.dilate(non_bg_owned, np.ones((3, 3), dtype=np.uint8), iterations=1)
+    clean_mask = np.maximum(clean_mask, halos & own_m.astype(np.uint8) & in_text_bbox)
 
-    canvas_rgb[ry1:ry2, rx1:rx2][clean_roi_mask > 0] = bg_color
-
-    # Compute largest safe horizontal span inside filled_interior across central rows of bbox
-    mid_y1 = min(by2 - 1, by1 + max(1, (by2 - by1) // 5))
-    mid_y2 = max(mid_y1 + 1, by2 - max(1, (by2 - by1) // 5))
-    band = filled_interior[mid_y1:mid_y2, :]
-    col_ok = np.mean(band > 0, axis=0) >= 0.85
-    cx = max(0, min(col_ok.shape[0] - 1, (bx1 + bx2) // 2))
-    if col_ok[cx]:
-        lx = cx
-        while lx > 0 and col_ok[lx - 1]:
-            lx -= 1
-        rx = cx
-        while rx + 1 < col_ok.shape[0] and col_ok[rx + 1]:
-            rx += 1
-        safe_x1 = rx1 + lx + 3
-        safe_x2 = rx1 + rx - 2
-        if safe_x2 - safe_x1 >= max(bbox.width, 24):
-            draw_box = BoundingBox(
-                x=safe_x1,
-                y=bbox.y,
-                width=safe_x2 - safe_x1,
-                height=bbox.height,
-            )
-            # Also flatten inside the chosen draw_box where it stays inside filled_interior
-            dx1, dx2 = max(0, safe_x1 - rx1), min(rx2 - rx1, safe_x2 - rx1)
-            canvas_rgb[ry1 + by1 : ry1 + by2, rx1 + dx1 : rx1 + dx2][
-                filled_interior[by1:by2, dx1:dx2] > 0
-            ] = bg_color
-            return draw_box
-
-    return _expand_bubble_horizontally(
-        base_rgb, bbox, bg_color, tolerance=tolerance, max_expand=max_expand
-    )
-
-
-def _expand_bubble_horizontally(
-    img_rgb: np.ndarray,
-    bbox: BoundingBox,
-    bg_color: tuple[int, int, int],
-    *,
-    tolerance: float,
-    max_expand: int,
-) -> BoundingBox:
-    h, w = img_rgb.shape[:2]
-    target = np.array(bg_color, dtype=np.float32)
-
-    y_start = max(0, bbox.y + bbox.height // 4)
-    y_end = min(h, bbox.y2 - bbox.height // 4)
-    if y_end <= y_start:
-        y_start, y_end = max(0, bbox.y), min(h, bbox.y2)
-
-    margin = 4
-    new_x1 = bbox.x
-    limit_left = max(0, bbox.x - max_expand)
-    for x in range(bbox.x - 1, limit_left - 1, -1):
-        col = img_rgb[y_start:y_end, x].astype(np.float32)
-        dist = np.linalg.norm(col - target, axis=1)
-        if float(np.mean(dist <= tolerance)) < 0.85:
-            new_x1 = min(bbox.x, x + margin)
-            break
-    else:
-        new_x1 = limit_left
-
-    new_x2 = bbox.x2
-    limit_right = min(w, bbox.x2 + max_expand)
-    for x in range(bbox.x2, limit_right):
-        col = img_rgb[y_start:y_end, x].astype(np.float32)
-        dist = np.linalg.norm(col - target, axis=1)
-        if float(np.mean(dist <= tolerance)) < 0.85:
-            new_x2 = max(bbox.x2, x - margin)
-            break
-    else:
-        new_x2 = limit_right
-
-    if new_x2 <= new_x1:
-        return bbox
-    return BoundingBox(x=new_x1, y=bbox.y, width=new_x2 - new_x1, height=bbox.height)
+    canvas_rgb[oy1:oy2, ox1:ox2][clean_mask > 0] = ownership.bg_color
 
 
 def _luminance(rgb: tuple[int, int, int]) -> float:
     return 0.299 * rgb[0] + 0.587 * rgb[1] + 0.114 * rgb[2]
 
 
+# Backwards-compatible helper aliases kept for internal callers/diagnostics
+_estimate_bubble_background = estimate_bubble_background
+
+
 class OpenCvPillowRenderer:
-    """PageRendererPort adapter combining OpenCV mask inpainting and Pillow Unicode typesetting."""
+    """PageRendererPort adapter combining disjoint bubble ownership, inpainting & Unicode layout."""
 
     def __init__(self, config: AdaptiveRendererConfig | None = None) -> None:
         self._config = config or AdaptiveRendererConfig()
 
-    def render_page(
+    def render_page_with_report(
         self,
         original_image_bytes: bytes,
         detected_boxes: tuple[DetectedBox, ...],
         translated_boxes: tuple[TranslatedBox, ...],
         mask_png_bytes: bytes | None = None,
-    ) -> bytes:
+    ) -> tuple[bytes, dict[int, str], dict[int, BubbleOwnership]]:
+        """Render translated boxes transactionally and return (bytes, statuses, ownerships)."""
         with Image.open(BytesIO(original_image_bytes)) as raw_im:
             oriented = ImageOps.exif_transpose(raw_im) or raw_im
             base_rgb = np.array(oriented.convert("RGB"), dtype=np.uint8)
@@ -461,82 +549,125 @@ class OpenCvPillowRenderer:
                 mask_arr = m
 
         by_id = {b.id: b for b in translated_boxes}
-        canvas = base_rgb.copy()
+        # Compute mutually exclusive ownership across ALL detected boxes so untranslated
+        # neighbors still protect their own bubble territory.
+        ownerships = compute_disjoint_bubble_ownership(
+            base_rgb,
+            detected_boxes,
+            mask_arr,
+            color_tolerance=self._config.color_match_tolerance,
+            max_expand_px=self._config.max_horizontal_expand_px,
+        )
 
-        # Pass 1: erase/clean original text regions (flood-fill bubble clean or mask inpaint)
-        render_specs: list[tuple[BoundingBox, TranslatedBox, bool, tuple[int, int, int]]] = []
+        # Pass 1 (Layout BEFORE erasing!): plan every box transactionally
+        bubble_plans: list[tuple[DetectedBox, TranslatedBox, BubbleOwnership, MaskAwareLayout]] = []
+        free_plans: list[
+            tuple[DetectedBox, TranslatedBox, tuple[int, int, int], FittedTextLayout]
+        ] = []
+        statuses: dict[int, str] = {}
+
         for det in detected_boxes:
             tr = by_id.get(det.id)
             if tr is None or not tr.vi.strip():
+                statuses[det.id] = "skipped"
                 continue
 
-            is_bubble, bg_color = _estimate_bubble_background(
-                base_rgb,
-                det.bbox,
-                mask_arr,
-                tolerance=self._config.color_match_tolerance,
-            )
-            if is_bubble and tr.box_type != TextBoxType.SFX:
-                draw_box = _clean_bubble_interior(
-                    canvas,
+            own = ownerships.get(det.id)
+            if own is not None and tr.box_type != TextBoxType.SFX:
+                effective_min = min(self._config.min_font_size, 8)
+                layout = fit_text_in_mask(
+                    tr.vi,
+                    own.mask,
+                    min_font_size=effective_min,
+                    max_font_size=self._config.max_font_size,
+                    line_spacing_ratio=min(self._config.line_spacing_ratio, 1.20),
+                    border_margins=(self._config.bubble_padding_px, 2),
+                    font_candidates=self._config.font_candidates,
+                )
+                if layout.status == "fits" and layout.placements:
+                    bubble_plans.append((det, tr, own, layout))
+                    statuses[det.id] = "fits"
+                else:
+                    # Transactional safety: do NOT erase original text if layout overflows
+                    statuses[det.id] = layout.status
+                    log_event(
+                        _LOG,
+                        "renderer.region.preserved",
+                        level=logging.WARNING,
+                        box_id=det.id,
+                        reason=layout.status,
+                    )
+            else:
+                _, bg_color = estimate_bubble_background(
                     base_rgb,
                     det.bbox,
-                    bg_color,
                     mask_arr,
                     tolerance=self._config.color_match_tolerance,
-                    max_expand=self._config.max_horizontal_expand_px,
                 )
-                render_specs.append((draw_box, tr, True, bg_color))
-            else:
-                draw_box = det.bbox
-                self._inpaint_region(canvas, draw_box, mask_arr)
-                render_specs.append((draw_box, tr, False, bg_color))
+                pad = self._config.bubble_padding_px
+                inner_w = max(16, det.bbox.width - 2 * pad)
+                inner_h = max(16, det.bbox.height - 2 * pad)
+                effective_min = (
+                    min(self._config.min_font_size, 8)
+                    if inner_w < 64
+                    else self._config.min_font_size
+                )
+                free_layout = fit_vietnamese_text(
+                    tr.vi,
+                    inner_w,
+                    inner_h,
+                    min_font_size=effective_min,
+                    max_font_size=self._config.max_font_size,
+                    line_spacing_ratio=self._config.line_spacing_ratio,
+                    stroke_ratio=0.16,
+                    font_candidates=self._config.font_candidates,
+                )
+                if free_layout.lines:
+                    free_plans.append((det, tr, bg_color, free_layout))
+                    statuses[det.id] = "inpainted"
+                else:
+                    statuses[det.id] = "overflow"
 
+        # Pass 2: erase ONLY regions with verified layouts
+        canvas = base_rgb.copy()
+        for det, _tr, own, _layout in bubble_plans:
+            _erase_bubble_text_safely(
+                canvas,
+                base_rgb,
+                det.bbox,
+                own,
+                mask_arr,
+                color_tolerance=self._config.color_match_tolerance,
+            )
+        for det, _tr, _bg, _layout in free_plans:
+            self._inpaint_region(canvas, det.bbox, mask_arr)
+
+        # Pass 3: draw verified Vietnamese typography
         pil_canvas = Image.fromarray(canvas, mode="RGB")
         draw = ImageDraw.Draw(pil_canvas)
 
-        # Pass 2: draw Vietnamese text cleanly into cleaned bubble or inpainted SFX region
-        pad = self._config.bubble_padding_px
-        for draw_box, tr, is_bubble, bg_color in render_specs:
+        for _det, _tr, own, layout in bubble_plans:
+            font = load_comic_font(layout.font_size, self._config.font_candidates)
+            text_fill = (245, 245, 245) if own.is_dark else (18, 18, 18)
+            for item in layout.placements:
+                draw.text(
+                    (own.bbox.x + item.x, own.bbox.y + item.y),
+                    item.text,
+                    font=font,
+                    fill=text_fill,
+                )
 
-            inner_w = max(16, draw_box.width - 2 * pad)
-            inner_h = max(16, draw_box.height - 2 * pad)
-            stroke_ratio = 0.0 if is_bubble else 0.16
-            effective_min_font = (
-                min(self._config.min_font_size, 8)
-                if inner_w < 64
-                else self._config.min_font_size
-            )
-
-            layout = fit_vietnamese_text(
-                tr.vi,
-                inner_w,
-                inner_h,
-                min_font_size=effective_min_font,
-                max_font_size=self._config.max_font_size,
-                line_spacing_ratio=self._config.line_spacing_ratio,
-                stroke_ratio=stroke_ratio,
-                font_candidates=self._config.font_candidates,
-            )
-            if not layout.lines:
-                continue
-
+        for det, _tr, bg_color, layout in free_plans:
             font = load_comic_font(layout.font_size, self._config.font_candidates)
             is_light_bg = _luminance(bg_color) >= 128.0
-            if is_bubble:
-                text_fill = (18, 18, 18) if is_light_bg else (245, 245, 245)
-                stroke_w = 0
-                stroke_fill = None
-            else:
-                text_fill = (255, 255, 255) if not is_light_bg else (20, 20, 20)
-                stroke_fill = (15, 15, 15) if not is_light_bg else (255, 255, 255)
-                stroke_w = max(2, int(round(layout.font_size * 0.16)))
-
-            start_y = draw_box.y + max(0, (draw_box.height - layout.total_height) // 2)
+            text_fill = (255, 255, 255) if not is_light_bg else (20, 20, 20)
+            stroke_fill = (15, 15, 15) if not is_light_bg else (255, 255, 255)
+            stroke_w = max(2, int(round(layout.font_size * 0.16)))
+            start_y = det.bbox.y + max(0, (det.bbox.height - layout.total_height) // 2)
             for idx, line in enumerate(layout.lines):
                 tb = draw.textbbox((0, 0), line, font=font, stroke_width=stroke_w)
                 lw = tb[2] - tb[0]
-                lx = draw_box.x + max(0, (draw_box.width - lw) // 2) - tb[0]
+                lx = det.bbox.x + max(0, (det.bbox.width - lw) // 2) - tb[0]
                 ly = start_y + idx * layout.line_height
                 draw.text(
                     (lx, ly),
@@ -550,12 +681,33 @@ class OpenCvPillowRenderer:
         out = BytesIO()
         pil_canvas.save(out, format=self._config.output_format)
         log_event(
-            _LOG, "renderer.page.completed", width=pil_canvas.width, height=pil_canvas.height,
-            rendered_count=len(render_specs),
-            inpaint_count=sum(not is_bubble for _, _, is_bubble, _ in render_specs),
+            _LOG,
+            "renderer.page.completed",
+            width=pil_canvas.width,
+            height=pil_canvas.height,
+            rendered_count=len(bubble_plans) + len(free_plans),
+            inpaint_count=len(free_plans),
+            preserved_count=sum(
+                1 for st in statuses.values() if st in ("overflow", "unsafe_geometry")
+            ),
             bytes_count=out.tell(),
         )
-        return out.getvalue()
+        return out.getvalue(), statuses, ownerships
+
+    def render_page(
+        self,
+        original_image_bytes: bytes,
+        detected_boxes: tuple[DetectedBox, ...],
+        translated_boxes: tuple[TranslatedBox, ...],
+        mask_png_bytes: bytes | None = None,
+    ) -> bytes:
+        rendered_bytes, _, _ = self.render_page_with_report(
+            original_image_bytes,
+            detected_boxes,
+            translated_boxes,
+            mask_png_bytes,
+        )
+        return rendered_bytes
 
     def _inpaint_region(
         self,
@@ -569,21 +721,21 @@ class OpenCvPillowRenderer:
         y1 = max(0, bbox.y - pad)
         x2 = min(w, bbox.x2 + pad)
         y2 = min(h, bbox.y2 + pad)
-        if x2 <= x1 or y2 <= y1:
+        roi = canvas_rgb[y1:y2, x1:x2]
+        if roi.size == 0:
             return
 
-        roi_bgr = cv2.cvtColor(canvas_rgb[y1:y2, x1:x2], cv2.COLOR_RGB2BGR)
         if mask_arr is not None:
-            local_mask = mask_arr[y1:y2, x1:x2]
-            if np.any(local_mask > 0):
-                kernel = np.ones((5, 5), dtype=np.uint8)
-                dilated = cv2.dilate(local_mask, kernel, iterations=1)
-                cleaned_bgr = cv2.inpaint(
-                    roi_bgr, dilated, inpaintRadius=4, flags=cv2.INPAINT_NS
-                )
-                canvas_rgb[y1:y2, x1:x2] = cv2.cvtColor(cleaned_bgr, cv2.COLOR_BGR2RGB)
-                return
+            local_mask = (mask_arr[y1:y2, x1:x2] > 0).astype(np.uint8) * 255
+            local_mask = cv2.dilate(local_mask, np.ones((5, 5), dtype=np.uint8), iterations=1)
+        else:
+            local_mask = np.zeros(roi.shape[:2], dtype=np.uint8)
 
-        # Fallback if no mask was produced: soft blur over inner box
-        blurred_bgr = cv2.GaussianBlur(roi_bgr, (9, 9), 0)
-        canvas_rgb[y1:y2, x1:x2] = cv2.cvtColor(blurred_bgr, cv2.COLOR_BGR2RGB)
+        if not np.any(local_mask):
+            local_mask[
+                max(0, bbox.y - y1) : max(0, bbox.y2 - y1),
+                max(0, bbox.x - x1) : max(0, bbox.x2 - x1),
+            ] = 255
+
+        inpainted = cv2.inpaint(roi, local_mask, inpaintRadius=5, flags=cv2.INPAINT_NS)
+        canvas_rgb[y1:y2, x1:x2] = inpainted

@@ -90,7 +90,10 @@ def annotate_som(
     font_size = max(14, min(22, int(round(min(img_w, img_h) * 0.018))))
     font = _load_badge_font(font_size)
     draw = ImageDraw.Draw(annotated)
-    occupied: list[tuple[int, int, int, int]] = []
+    # Seed occupied rectangles with every text box so badges never obscure neighboring text.
+    occupied: list[tuple[int, int, int, int]] = [
+        (box.bbox.x, box.bbox.y, box.bbox.x2, box.bbox.y2) for box in boxes
+    ]
     pad_x, pad_y = 5, 2
 
     for box in boxes:

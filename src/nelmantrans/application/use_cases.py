@@ -30,8 +30,27 @@ from nelmantrans.domain.ports import (
 )
 from nelmantrans.domain.reading_order import resolve_reading_order
 
-PIPELINE_VERSION = 3
+PIPELINE_VERSION = 4
 _LOG = logging.getLogger(__name__)
+
+
+def _lookup_cached_detection(
+    detection_cache: DetectionCachePort | None,
+    page_hash: str,
+    detector: TextDetectorPort,
+) -> DetectionOutput | None:
+    if detection_cache is None:
+        return None
+    fp = str(getattr(detector, "detector_fingerprint", "") or "")
+    try:
+        cached = detection_cache.get_detection(page_hash, detector_fingerprint=fp)  # type: ignore[call-arg]
+    except TypeError:
+        cached = detection_cache.get_detection(page_hash)
+    if cached is None:
+        return None
+    if fp and cached.detector_fingerprint != fp:
+        return None
+    return cached
 
 
 @contextmanager
@@ -119,7 +138,7 @@ class TranslatePageUseCase:
     def _detect(self, page: PageInput) -> DetectionOutput:
         _check_cancelled(page)
         page_hash = page.resolved_hash()
-        cached = self._detection_cache.get_detection(page_hash) if self._detection_cache else None
+        cached = _lookup_cached_detection(self._detection_cache, page_hash, self._detector)
         if cached is not None:
             log_event(_LOG, "cache.detection", cache_status="hit")
             raw = cached
@@ -522,7 +541,7 @@ class EditBoxTranslationUseCase:
         with _stage("edit_translation"):
             self._translation_cache.save_translation(updated_tr)
 
-        raw_det = self._detection_cache.get_detection(page_hash) if self._detection_cache else None
+        raw_det = _lookup_cached_detection(self._detection_cache, page_hash, self._detector)
         if raw_det is None:
             raw_det = self._detector.detect(original_image_bytes)
             if self._detection_cache is not None:

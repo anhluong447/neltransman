@@ -35,16 +35,23 @@ CREATE TABLE IF NOT EXISTS page_translations (
     glossary_updates_json TEXT NOT NULL,
     model_used TEXT NOT NULL,
     warnings_json TEXT NOT NULL,
+    pipeline_version INTEGER NOT NULL DEFAULT 1,
+    model_tier TEXT NOT NULL DEFAULT 'live',
+    source_language TEXT NOT NULL DEFAULT 'auto',
+    reading_direction TEXT NOT NULL DEFAULT 'rtl',
+    status TEXT NOT NULL DEFAULT 'complete',
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE TABLE IF NOT EXISTS page_detections (
-    page_hash TEXT PRIMARY KEY,
+    page_hash TEXT NOT NULL,
+    detector_fingerprint TEXT NOT NULL DEFAULT '',
     boxes_json TEXT NOT NULL,
     mask_png_bytes BLOB,
     image_width INTEGER NOT NULL,
     image_height INTEGER NOT NULL,
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (page_hash, detector_fingerprint)
 );
 
 CREATE TABLE IF NOT EXISTS series_glossary (
@@ -55,6 +62,7 @@ CREATE TABLE IF NOT EXISTS series_glossary (
     category TEXT NOT NULL,
     note TEXT NOT NULL,
     sort_order INTEGER NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'llm',
     PRIMARY KEY (series_id, norm_key)
 );
 
@@ -100,7 +108,7 @@ CREATE TABLE IF NOT EXISTS series_preferences (
 );
 """
 
-CURRENT_SCHEMA_VERSION = 3
+CURRENT_SCHEMA_VERSION = 4
 
 
 class SqliteMangaRepository:
@@ -173,6 +181,38 @@ class SqliteMangaRepository:
                 if "origin" not in gl_cols:
                     self._conn.execute(
                         "ALTER TABLE series_glossary ADD COLUMN origin TEXT NOT NULL DEFAULT 'llm'"
+                    )
+            self._conn.execute("PRAGMA user_version = 3")
+            self._conn.commit()
+            version = 3
+
+        if version < 4:
+            with self._transaction("migration_v4"):
+                det_cols = self._column_names("page_detections")
+                if "detector_fingerprint" not in det_cols:
+                    self._conn.executescript(
+                        """
+                        CREATE TABLE page_detections_v4 (
+                            page_hash TEXT NOT NULL,
+                            detector_fingerprint TEXT NOT NULL DEFAULT '',
+                            boxes_json TEXT NOT NULL,
+                            mask_png_bytes BLOB,
+                            image_width INTEGER NOT NULL,
+                            image_height INTEGER NOT NULL,
+                            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                            PRIMARY KEY (page_hash, detector_fingerprint)
+                        );
+                        INSERT INTO page_detections_v4 (
+                            page_hash, detector_fingerprint, boxes_json,
+                            mask_png_bytes, image_width, image_height, updated_at
+                        )
+                        SELECT
+                            page_hash, '', boxes_json,
+                            mask_png_bytes, image_width, image_height, updated_at
+                        FROM page_detections;
+                        DROP TABLE page_detections;
+                        ALTER TABLE page_detections_v4 RENAME TO page_detections;
+                        """
                     )
             self._conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
             self._conn.commit()
@@ -292,11 +332,16 @@ class SqliteMangaRepository:
                     ),
                 )
 
-    def get_detection(self, page_hash: str) -> DetectionOutput | None:
+    def get_detection(
+        self, page_hash: str, *, detector_fingerprint: str = ""
+    ) -> DetectionOutput | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM page_detections WHERE page_hash = ?",
-                (page_hash,),
+                """
+                SELECT * FROM page_detections
+                WHERE page_hash = ? AND detector_fingerprint = ?
+                """,
+                (page_hash, detector_fingerprint),
             ).fetchone()
 
         if row is None:
@@ -318,11 +363,14 @@ class SqliteMangaRepository:
             for b in json.loads(row["boxes_json"])
         )
         mask = bytes(row["mask_png_bytes"]) if row["mask_png_bytes"] is not None else None
+        row_keys = set(row.keys())
+        fp = str(row["detector_fingerprint"]) if "detector_fingerprint" in row_keys else ""
         return DetectionOutput(
             boxes=boxes,
             mask_png_bytes=mask,
             image_width=int(row["image_width"]),
             image_height=int(row["image_height"]),
+            detector_fingerprint=fp,
         )
 
     def save_detection(self, page_hash: str, detection: DetectionOutput) -> None:
@@ -347,10 +395,11 @@ class SqliteMangaRepository:
                 self._conn.execute(
                     """
                     INSERT INTO page_detections (
-                        page_hash, boxes_json, mask_png_bytes, image_width, image_height
+                        page_hash, detector_fingerprint, boxes_json,
+                        mask_png_bytes, image_width, image_height
                     )
-                    VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(page_hash) DO UPDATE SET
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(page_hash, detector_fingerprint) DO UPDATE SET
                         boxes_json = excluded.boxes_json,
                         mask_png_bytes = excluded.mask_png_bytes,
                         image_width = excluded.image_width,
@@ -359,6 +408,7 @@ class SqliteMangaRepository:
                     """,
                     (
                         page_hash,
+                        detection.detector_fingerprint,
                         boxes_json,
                         detection.mask_png_bytes,
                         detection.image_width,
@@ -573,8 +623,8 @@ class SqliteMangaRepository:
                 cur = self._conn.execute(
                     """
                     DELETE FROM page_detections
-                    WHERE page_hash NOT IN (
-                        SELECT page_hash FROM page_detections
+                    WHERE rowid NOT IN (
+                        SELECT rowid FROM page_detections
                         ORDER BY updated_at DESC, rowid DESC
                         LIMIT ?
                     )

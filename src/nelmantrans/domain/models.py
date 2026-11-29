@@ -131,3 +131,51 @@ class BatchTranslationItem:
     annotated_image_path: str
     boxes: tuple[DetectedBox, ...]
     generation: int = 0
+
+
+@dataclass(frozen=True)
+class MaskArtifact:
+    """Encoded binary mask cropped to its bounding box in original page coordinates."""
+
+    bbox: BoundingBox
+    mask_png_bytes: bytes
+
+
+@dataclass(frozen=True)
+class BubbleInstance:
+    """A locally segmented speech-bubble interior owned by a single dialogue unit."""
+
+    bubble_id: str
+    bbox: BoundingBox
+    mask: MaskArtifact | None = None
+    is_dark: bool = False
+    confidence: float = 1.0
+
+
+@dataclass(frozen=True)
+class DetectedRegion:
+    """Unified dialogue/free-text unit fusing text geometry and bubble ownership."""
+
+    region_id: str
+    reading_order: int
+    text_boxes: tuple[BoundingBox, ...]
+    bubble_bbox: BoundingBox | None = None
+    text_mask: MaskArtifact | None = None
+    bubble_mask: MaskArtifact | None = None
+    box_type: TextBoxType = TextBoxType.UNKNOWN
+    is_vertical: bool = True
+    confidence: float = 1.0
+    geometry_status: str = "reliable"
+    panel_id: int | None = None
+
+    @property
+    def primary_bbox(self) -> BoundingBox:
+        if self.text_boxes:
+            x1 = min(b.x for b in self.text_boxes)
+            y1 = min(b.y for b in self.text_boxes)
+            x2 = max(b.x2 for b in self.text_boxes)
+            y2 = max(b.y2 for b in self.text_boxes)
+            return BoundingBox(x=x1, y=y1, width=x2 - x1, height=y2 - y1)
+        if self.bubble_bbox is not None:
+            return self.bubble_bbox
+        raise ValueError(f"DetectedRegion {self.region_id} has neither text_boxes nor bubble_bbox")
