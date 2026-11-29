@@ -110,6 +110,16 @@ def load_comic_font(
     return ImageFont.load_default()
 
 
+def _split_hyphen_word(word: str) -> list[str] | None:
+    """Split an internal hyphenated compound (e.g. 'ITONAGA-KUN?') keeping hyphens on prefixes."""
+    if "-" not in word or len(word) < 6:
+        return None
+    parts = word.split("-")
+    if len(parts) < 2 or any(not p for p in parts):
+        return None
+    return [f"{p}-" for p in parts[:-1]] + [parts[-1]]
+
+
 def _wrap_words_to_width(
     text: str,
     max_width: int,
@@ -119,9 +129,17 @@ def _wrap_words_to_width(
 ) -> list[str] | None:
     lines: list[str] = []
     for paragraph in text.splitlines():
-        words = paragraph.strip().split()
-        if not words:
+        raw_words = paragraph.strip().split()
+        if not raw_words:
             continue
+        words: list[str] = []
+        for w in raw_words:
+            if measure_fn(w) > max_width:
+                hyphen_parts = _split_hyphen_word(w)
+                if hyphen_parts and all(measure_fn(hp) <= max_width for hp in hyphen_parts):
+                    words.extend(hyphen_parts)
+                    continue
+            words.append(w)
         current = ""
         for word in words:
             candidate = f"{current} {word}".strip()
@@ -272,8 +290,8 @@ def _verify_glyph_pixels_inside_mask(
     placements: list[MaskLinePlacement],
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
     safe_mask: np.ndarray,
-) -> bool:
-    """Rasterize candidate lines to an alpha buffer and confirm 0 inked pixels leave safe_mask."""
+) -> tuple[bool, int, int]:
+    """Rasterize lines, verify 0 pixels leave safe_mask, and return (ok, ink_y1, ink_y2)."""
     h, w = safe_mask.shape[:2]
     alpha_im = Image.new("L", (w, h), color=0)
     draw = ImageDraw.Draw(alpha_im)
@@ -282,9 +300,166 @@ def _verify_glyph_pixels_inside_mask(
     alpha_arr = np.asarray(alpha_im, dtype=np.uint8)
     inked = alpha_arr > 48
     if not np.any(inked):
-        return False
+        return False, 0, 0
     outside = inked & (safe_mask == 0)
-    return int(outside.sum()) == 0
+    if int(outside.sum()) > 0:
+        return False, 0, 0
+    ys = np.flatnonzero(np.any(inked, axis=1))
+    return True, int(ys[0]), int(ys[-1]) + 1
+
+
+def _sanitize_render_text(
+    text: str,
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+) -> str:
+    """Normalize punctuation and strip stray non-Latin characters missing glyphs (no tofu boxes)."""
+    normalized = text.replace("\u2026", "...")
+    notdef_bytes: bytes | None = None
+    try:
+        notdef_bytes = bytes(font.getmask("\u0378"))
+    except Exception:
+        notdef_bytes = None
+    out_chars: list[str] = []
+    for ch in normalized:
+        if ch.isspace():
+            out_chars.append(" ")
+            continue
+        code = ord(ch)
+        is_cjk_or_kana = (
+            0x3000 <= code <= 0x30FF
+            or 0x3400 <= code <= 0x4DBF
+            or 0x4E00 <= code <= 0x9FFF
+            or 0xAC00 <= code <= 0xD7AF
+        )
+        if is_cjk_or_kana:
+            try:
+                mask = font.getmask(ch)
+                if mask.getbbox() is None or (
+                    notdef_bytes is not None and bytes(mask) == notdef_bytes
+                ):
+                    continue
+            except Exception:
+                continue
+        out_chars.append(ch)
+    cleaned = " ".join("".join(out_chars).split()).strip()
+    return cleaned or " ".join(normalized.split()).strip()
+
+
+def _optical_center(safe_mask: np.ndarray) -> tuple[float, float]:
+    """Compute the tail-resistant optical interior center (cx, cy) via distance transform."""
+    dist = cv2.distanceTransform((safe_mask > 0).astype(np.uint8), cv2.DIST_L2, 5)
+    max_d = float(dist.max())
+    if max_d <= 0.0:
+        ys, xs = np.where(safe_mask > 0)
+        return float(np.mean(xs)), float(np.mean(ys))
+    core = dist >= max_d * 0.72
+    ys, xs = np.where(core)
+    weights = dist[ys, xs].astype(np.float64) ** 2
+    total = float(weights.sum())
+    if total <= 0.0:
+        return float(np.mean(xs)), float(np.mean(ys))
+    return float(np.sum(xs * weights) / total), float(np.sum(ys * weights) / total)
+
+
+def _wrap_balanced_into_bands(
+    words: list[str],
+    capacities: list[int],
+    measure: Callable[[str], int],
+    *,
+    allow_split: bool,
+    min_char_w: int,
+) -> list[str] | None:
+    """Wrap words across ``capacities`` balancing line widths and avoiding 1-word orphans."""
+    n_lines = len(capacities)
+    if n_lines <= 0 or not words:
+        return None
+    # Pre-split oversized words: first cleanly at internal hyphens (even with allow_split=False),
+    # then by character only when allow_split=True.
+    max_cap = max(capacities)
+    tokens: list[str] = []
+    for tok in words:
+        if measure(tok) <= max_cap:
+            tokens.append(tok)
+            continue
+        hyphen_parts = _split_hyphen_word(tok)
+        if hyphen_parts and all(measure(hp) <= max_cap for hp in hyphen_parts):
+            tokens.extend(hyphen_parts)
+            continue
+        if allow_split and max_cap >= min_char_w:
+            rem = tok
+            while rem:
+                chunk = ""
+                for ch in rem:
+                    if measure(chunk + ch) <= max_cap or not chunk:
+                        chunk += ch
+                    else:
+                        break
+                tokens.append(chunk)
+                rem = rem[len(chunk) :]
+        else:
+            return None
+
+    m = len(tokens)
+    if m < n_lines:
+        return None
+
+    # Precompute width of tokens[i..j] joined by space
+    line_w: dict[tuple[int, int], int] = {}
+    for i in range(m):
+        cur = ""
+        for j in range(i, m):
+            cur = f"{cur} {tokens[j]}".strip()
+            w_val = measure(cur)
+            if w_val > max_cap:
+                break
+            line_w[(i, j)] = w_val
+
+    inf = 1e18
+    # dp[k][j] = min cost to place tokens[0..j-1] into exactly k lines
+    dp = [[inf] * (m + 1) for _ in range(n_lines + 1)]
+    back: list[list[int]] = [[-1] * (m + 1) for _ in range(n_lines + 1)]
+    dp[0][0] = 0.0
+
+    for k in range(1, n_lines + 1):
+        cap = capacities[k - 1]
+        if cap < min_char_w:
+            return None
+        for end in range(k, m - (n_lines - k) + 1):
+            best_cost = inf
+            best_start = -1
+            for start in range(k - 1, end):
+                prev = dp[k - 1][start]
+                if prev >= inf * 0.5:
+                    continue
+                w_val = line_w.get((start, end - 1))
+                if w_val is None or w_val > cap:
+                    continue
+                fill = w_val / float(max(1, cap))
+                # Penalize unused slack squared so lines distribute evenly across the bubble oval
+                cost = (1.0 - fill) ** 2
+                # Penalize tiny orphan single-word lines when there are >= 3 lines
+                if n_lines >= 3 and (end - start) == 1 and fill < 0.35:
+                    cost += 0.45
+                total_cost = prev + cost
+                if total_cost < best_cost:
+                    best_cost = total_cost
+                    best_start = start
+            dp[k][end] = best_cost
+            back[k][end] = best_start
+
+    if dp[n_lines][m] >= inf * 0.5:
+        return None
+
+    result: list[str] = []
+    cur_end = m
+    for k in range(n_lines, 0, -1):
+        st = back[k][cur_end]
+        if st < 0:
+            return None
+        result.append(" ".join(tokens[st:cur_end]))
+        cur_end = st
+    result.reverse()
+    return result
 
 
 def fit_text_in_mask(
@@ -297,14 +472,14 @@ def fit_text_in_mask(
     border_margins: tuple[int, ...] = (4, 2),
     font_candidates: tuple[str, ...] = _DEFAULT_FONT_CANDIDATES,
 ) -> MaskAwareLayout:
-    """Contour-aware Vietnamese typesetting verified strictly inside a bubble's ownership mask.
+    """Contour-aware Vietnamese typesetting centered optically on a single shared axis.
 
     Never returns a layout whose glyph pixels touch borders, intruding artwork, or
     adjacent speech bubbles. Returns ``status='overflow'`` or ``'unsafe_geometry'`` if no
     readable layout fits inside the mask.
     """
-    clean = " ".join(text.strip().split())
-    if not clean:
+    raw_clean = " ".join(text.strip().split())
+    if not raw_clean:
         return MaskAwareLayout(
             placements=(), font_size=min_font_size, line_height=min_font_size, status="fits"
         )
@@ -320,7 +495,6 @@ def fit_text_in_mask(
 
     probe = Image.new("RGB", (1, 1))
     probe_draw = ImageDraw.Draw(probe)
-    words = clean.split()
 
     for margin_px in border_margins:
         safe_mask = _erode_safe_interior(ownership_mask, margin_px)
@@ -336,13 +510,17 @@ def fit_text_in_mask(
         y_min = int(valid_rows[0])
         y_max = int(valid_rows[-1]) + 1
         avail_h = y_max - y_min
-        # Weighted vertical center of the bubble interior (robust to thin tails)
-        weights = widths[valid_rows].astype(np.float64)
-        center_y = float(np.sum(valid_rows * weights) / np.sum(weights))
+        opt_cx, opt_cy = _optical_center(safe_mask)
 
         for allow_split in (False, True):
             for size in range(max_font_size, min_font_size - 1, -1):
                 font = load_comic_font(size, font_candidates)
+                clean = _sanitize_render_text(raw_clean, font)
+                words = clean.split()
+                if not words:
+                    return MaskAwareLayout(
+                        placements=(), font_size=size, line_height=size, status="fits"
+                    )
                 sample_tb = probe_draw.textbbox((0, 0), _VI_GLYPH_PROBE, font=font)
                 glyph_h = max(size, int(sample_tb[3] - sample_tb[1]))
                 line_h = max(glyph_h + 1, int(round(glyph_h * line_spacing_ratio)))
@@ -355,11 +533,8 @@ def fit_text_in_mask(
                     tb = probe_draw.textbbox((0, 0), s, font=f)
                     return int(tb[2] - tb[0])
 
-                # Estimate max lines that could fit inside avail_h
                 max_lines = max(1, avail_h // line_h)
-                # Try wrapping greedily across centered contour-aware bands for target line count
-                # Start with the widest central span to estimate line count, then refine per-line
-                mid_y = int(round(center_y))
+                mid_y = int(round(opt_cy))
                 mid_band = _band_span(
                     row_lx,
                     row_rx,
@@ -375,85 +550,98 @@ def fit_text_in_mask(
                 if not rough_lines or len(rough_lines) > max_lines:
                     continue
 
-                # Try candidate vertical start anchors around center_y (for n, n+1, n+2 lines)
                 found_placements: list[MaskLinePlacement] | None = None
-                for extra_lines in (0, 1, 2):
-                    est_n = min(max_lines, len(rough_lines) + extra_lines)
+                min_n = max(1, len(rough_lines) - 1)
+                max_n = min(max_lines, len(rough_lines) + 2)
+
+                for est_n in range(min_n, max_n + 1):
                     total_h = est_n * line_h
-                    start_y = int(round(center_y - total_h / 2.0))
+                    if total_h > avail_h:
+                        continue
+                    start_y = int(round(opt_cy - total_h / 2.0))
                     start_y = max(y_min, min(y_max - total_h, start_y))
 
-                    # Greedily wrap words into each row's true horizontal safe span
-                    placements: list[MaskLinePlacement] = []
-                    word_idx = 0
-                    line_idx = 0
-                    ok = True
-                    while word_idx < len(words):
-                        ly = start_y + line_idx * line_h
-                        if ly + glyph_h > y_max:
-                            ok = False
-                            break
+                    bands: list[tuple[int, int]] = []
+                    bands_ok = True
+                    for idx_l in range(est_n):
+                        ly = start_y + idx_l * line_h
                         band = _band_span(row_lx, row_rx, ly, min(y_max, ly + glyph_h + 1))
                         if band is None:
-                            ok = False
+                            bands_ok = False
                             break
-                        blx, brx = band
-                        bw = brx - blx
+                        bands.append(band)
+                    if not bands_ok:
+                        continue
 
-                        cur_line = ""
-                        while word_idx < len(words):
-                            w_tok = words[word_idx]
-                            cand = f"{cur_line} {w_tok}".strip()
-                            if _measure(cand) <= bw:
-                                cur_line = cand
-                                word_idx += 1
-                            elif cur_line:
-                                break
-                            elif allow_split and bw >= size:
-                                # Split oversized token across lines when allow_split=True
-                                chunk = ""
-                                for ch in w_tok:
-                                    if _measure(chunk + ch) <= bw or not chunk:
-                                        chunk += ch
-                                    else:
-                                        break
-                                cur_line = chunk
-                                rem = w_tok[len(chunk) :]
-                                if rem:
-                                    words = [*words[:word_idx], rem, *words[word_idx + 1 :]]
-                                else:
-                                    word_idx += 1
-                                break
+                    # Lock a single shared horizontal axis_x across ALL lines so the text block
+                    # is genuinely center-aligned rather than zigzagging row-by-row.
+                    band_mids = [(bl + br) * 0.5 for bl, br in bands]
+                    shared_axis_x = float(np.median(band_mids))
+                    # Nudge towards optical center when still safely inside all bands
+                    blended_x = 0.65 * opt_cx + 0.35 * shared_axis_x
+                    axis_candidates = (blended_x, shared_axis_x)
+
+                    for axis_x in axis_candidates:
+                        # Compute symmetric widths centered on axis_x (with small 4px tolerance)
+                        sym_caps: list[int] = []
+                        for bl, br in bands:
+                            half_l = axis_x - bl
+                            half_r = br - axis_x
+                            sym = int(2.0 * min(half_l, half_r))
+                            if sym < 12:
+                                sym = br - bl
                             else:
-                                ok = False
-                                break
+                                sym = min(br - bl, sym + 4)
+                            sym_caps.append(max(0, sym))
 
-                        if not ok or not cur_line:
-                            ok = False
-                            break
+                        wrapped = _wrap_balanced_into_bands(
+                            words,
+                            sym_caps,
+                            _measure,
+                            allow_split=allow_split,
+                            min_char_w=max(8, size),
+                        )
+                        if wrapped is None:
+                            continue
 
-                        tb = probe_draw.textbbox((0, 0), cur_line, font=font)
-                        lw = int(tb[2] - tb[0])
-                        lx = blx + max(0, (bw - lw) // 2) - int(tb[0])
-                        draw_y = ly - int(tb[1])
-                        placements.append(MaskLinePlacement(text=cur_line, x=lx, y=draw_y))
-                        line_idx += 1
+                        placements: list[MaskLinePlacement] = []
+                        for idx_l, (line_txt, (bl, br)) in enumerate(
+                            zip(wrapped, bands, strict=True)
+                        ):
+                            ly = start_y + idx_l * line_h
+                            tb = probe_draw.textbbox((0, 0), line_txt, font=font)
+                            lw = int(tb[2] - tb[0])
+                            # Place centered on shared axis_x, clamped strictly inside [bl, br]
+                            desired_left = int(round(axis_x - lw / 2.0))
+                            clamped_left = max(bl, min(br - lw, desired_left))
+                            lx = clamped_left - int(tb[0])
+                            draw_y = ly - int(tb[1])
+                            placements.append(MaskLinePlacement(text=line_txt, x=lx, y=draw_y))
 
-                    if ok and placements:
-                        # Re-center actual placed line block vertically inside [y_min, y_max]
-                        actual_h = len(placements) * line_h
-                        shift_y = int(round((center_y - actual_h / 2.0) - start_y))
-                        if shift_y != 0:
+                        ok_px, ink_y1, ink_y2 = _verify_glyph_pixels_inside_mask(
+                            placements, font, safe_mask
+                        )
+                        if not ok_px:
+                            continue
+
+                        # Optically re-center actual rendered ink vertically on opt_cy!
+                        ink_cy = (ink_y1 + ink_y2) * 0.5
+                        shift_y = int(round(opt_cy - ink_cy))
+                        if abs(shift_y) >= 2:
                             shifted = [
                                 MaskLinePlacement(text=p.text, x=p.x, y=p.y + shift_y)
                                 for p in placements
                             ]
-                            if _verify_glyph_pixels_inside_mask(shifted, font, safe_mask):
+                            ok_sh, _, _ = _verify_glyph_pixels_inside_mask(
+                                shifted, font, safe_mask
+                            )
+                            if ok_sh:
                                 found_placements = shifted
                                 break
-                        if _verify_glyph_pixels_inside_mask(placements, font, safe_mask):
-                            found_placements = placements
-                            break
+                        found_placements = placements
+                        break
+                    if found_placements is not None:
+                        break
 
                 if found_placements is not None:
                     return MaskAwareLayout(
@@ -490,25 +678,49 @@ def _erase_bubble_text_safely(
     target = np.array(ownership.bg_color, dtype=np.float32)
     bg_bin = (np.linalg.norm(roi - target, axis=2) <= color_tolerance).astype(np.uint8)
 
-    bx1 = max(0, det_bbox.x - ox1 - 3)
-    by1 = max(0, det_bbox.y - oy1 - 3)
-    bx2 = min(ox2 - ox1, det_bbox.x2 - ox1 + 3)
-    by2 = min(oy2 - oy1, det_bbox.y2 - oy1 + 3)
+    bx1 = max(0, det_bbox.x - ox1 - 4)
+    by1 = max(0, det_bbox.y - oy1 - 4)
+    bx2 = min(ox2 - ox1, det_bbox.x2 - ox1 + 4)
+    by2 = min(oy2 - oy1, det_bbox.y2 - oy1 + 4)
     in_text_bbox = np.zeros_like(bg_bin)
     if bx2 > bx1 and by2 > by1:
         in_text_bbox[by1:by2, bx1:bx2] = 1
 
-    # Erase owned pixels inside det_bbox + CTD glyph mask dilated slightly (capped to own_m)
-    clean_mask = (own_m.astype(np.uint8)) & in_text_bbox
+    # 1) Erase owned pixels inside det_bbox + CTD glyph mask dilated slightly (capped to own_m).
+    #    When artwork/stripes intrude inside det_bbox (high interior_art_ratio) and we have a
+    #    CTD glyph mask, only erase the dilated glyph strokes instead of blanking the whole box.
+    own_u8 = own_m.astype(np.uint8)
     if mask_arr is not None:
         local_m = (mask_arr[oy1:oy2, ox1:ox2] > 0).astype(np.uint8)
         dil_m = cv2.dilate(local_m, np.ones((5, 5), dtype=np.uint8), iterations=1)
-        clean_mask = np.maximum(clean_mask, dil_m & own_m.astype(np.uint8))
+        if ownership.interior_art_ratio >= 0.12:
+            clean_mask = dil_m & own_u8
+        else:
+            clean_mask = np.maximum(own_u8 & in_text_bbox, dil_m & own_u8)
+    else:
+        clean_mask = own_u8 & in_text_bbox
 
-    # Also clean 1px anti-aliased glyph halos strictly inside ownership & text bbox
+    # 2) Clean 1px anti-aliased glyph halos strictly inside ownership & text bbox (clean bubbles)
     non_bg_owned = ((bg_bin == 0) & own_m).astype(np.uint8)
-    halos = cv2.dilate(non_bg_owned, np.ones((3, 3), dtype=np.uint8), iterations=1)
-    clean_mask = np.maximum(clean_mask, halos & own_m.astype(np.uint8) & in_text_bbox)
+    if ownership.interior_art_ratio < 0.12:
+        halos = cv2.dilate(non_bg_owned, np.ones((3, 3), dtype=np.uint8), iterations=1)
+        clean_mask = np.maximum(clean_mask, halos & own_u8 & in_text_bbox)
+
+    # 3) Clean strictly floating ghost glyphs/punctuation enclosed inside the eroded bubble core
+    #    ONLY on clean closed speech bubbles (never on open/art-overlapping backgrounds).
+    if ownership.is_closed and ownership.interior_art_ratio < 0.08:
+        inner_safe = _erode_safe_interior(own_u8, 3)
+        if np.any(inner_safe):
+            outer_ring = (own_u8 > 0) & (inner_safe == 0)
+            n_cc, cc_lbls = cv2.connectedComponents(non_bg_owned, connectivity=8)
+            if n_cc > 1:
+                touching_border = set(np.unique(cc_lbls[outer_ring]).tolist())
+                floating = (cc_lbls > 0) & (~np.isin(cc_lbls, list(touching_border)))
+                if np.any(floating):
+                    float_dil = cv2.dilate(
+                        floating.astype(np.uint8), np.ones((3, 3), dtype=np.uint8), iterations=1
+                    )
+                    clean_mask = np.maximum(clean_mask, float_dil & inner_safe)
 
     canvas_rgb[oy1:oy2, ox1:ox2][clean_mask > 0] = ownership.bg_color
 
@@ -573,13 +785,29 @@ class OpenCvPillowRenderer:
                 continue
 
             own = ownerships.get(det.id)
-            if own is not None and tr.box_type != TextBoxType.SFX:
+            own_area = int((own.mask > 0).sum()) if own is not None else 0
+            det_area = max(1, det.bbox.width * det.bbox.height)
+            use_bubble = own is not None and (
+                (tr.box_type != TextBoxType.SFX and own.interior_art_ratio < 0.22)
+                or (
+                    own.is_closed
+                    and own.interior_art_ratio < 0.08
+                    and own_area >= int(det_area * 1.15)
+                )
+            )
+            if use_bubble and own is not None:
                 effective_min = min(self._config.min_font_size, 8)
+                clean_len = len(" ".join(tr.vi.strip().split()))
+                effective_max = (
+                    max(self._config.max_font_size, 38)
+                    if clean_len <= 4
+                    else self._config.max_font_size
+                )
                 layout = fit_text_in_mask(
                     tr.vi,
                     own.mask,
                     min_font_size=effective_min,
-                    max_font_size=self._config.max_font_size,
+                    max_font_size=effective_max,
                     line_spacing_ratio=min(self._config.line_spacing_ratio, 1.20),
                     border_margins=(self._config.bubble_padding_px, 2),
                     font_candidates=self._config.font_candidates,

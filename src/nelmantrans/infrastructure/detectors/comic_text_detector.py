@@ -20,7 +20,7 @@ from nelmantrans.domain.slicing import ImageSlice, merge_slice_boxes, plan_slice
 from nelmantrans.infrastructure.diagnostics.records import log_event
 
 _LOG = logging.getLogger(__name__)
-_DETECTOR_LOGIC_VERSION = "ctd-m16v1"
+_DETECTOR_LOGIC_VERSION = "ctd-m20v2"
 
 
 def _resolve_model_path() -> Path:
@@ -99,17 +99,21 @@ def _nms_xyxy(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float) -> list[
 
 
 def _build_structural_wall(base_rgb: np.ndarray, seg_u8: np.ndarray) -> np.ndarray:
-    """Identify structural dark borders/artwork while ignoring text glyphs and diacritics."""
+    """Identify structural dark bubble borders/artwork while ignoring bold/italic glyphs."""
     gray = cv2.cvtColor(base_rgb, cv2.COLOR_RGB2GRAY)
-    t_dil = cv2.dilate((seg_u8 > 0).astype(np.uint8), np.ones((9, 9), dtype=np.uint8), iterations=1)
-    raw_dark = ((gray < 170) & (t_dil == 0)).astype(np.uint8)
+    t_dil = cv2.dilate(
+        (seg_u8 > 0).astype(np.uint8), np.ones((11, 11), dtype=np.uint8), iterations=1
+    )
+    raw_dark = ((gray < 165) & (t_dil == 0)).astype(np.uint8)
     num_c, labels, stats, _ = cv2.connectedComponentsWithStats(raw_dark, connectivity=8)
     wall = np.zeros_like(raw_dark)
     for lbl in range(1, num_c):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
         bw = int(stats[lbl, cv2.CC_STAT_WIDTH])
         bh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
-        if area >= 24 or max(bw, bh) >= 16:
+        # Require a genuinely continuous structural stroke/border so bold italic letters
+        # partially missed by seg_u8 are never mistaken for a bubble divider wall.
+        if area >= 90 or max(bw, bh) >= 28:
             wall[labels == lbl] = 1
     return wall
 
@@ -168,7 +172,11 @@ def _refine_text_boxes(
     base_rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB)
     wall = _build_structural_wall(base_rgb, seg_u8)
 
-    # Pass 1: resolve nested duplicate boxes (subtract contained smaller box from oversized wrapper)
+    # Pass 1: resolve nested duplicate boxes.
+    # - True nested separate bubbles (e.g. a small top lobe separated by a border/gap) are kept
+    #   and subtracted from the oversized outer wrapper.
+    # - Partial sub-fragments of the SAME paragraph (high vertical/horizontal span overlap inside
+    #   an outer box with no structural wall between them) are dropped so they never split a bubble.
     by_area = sorted(raw_boxes, key=lambda b: b.bbox.width * b.bbox.height)
     deduped: list[tuple[BoundingBox, float, bool, TextBoxType]] = []
     for box in by_area:
@@ -176,18 +184,49 @@ def _refine_text_boxes(
         sub_mask = (seg_u8[by1:by2, bx1:bx2] > 0).copy()
         total_t = int(sub_mask.sum())
         subtracted = False
-        for kb, _, _, _ in deduped:
+        drop_indices: list[int] = []
+        for idx_k, (kb, _, _, _) in enumerate(deduped):
             ix1, iy1 = max(bx1, kb.x), max(by1, kb.y)
             ix2, iy2 = min(bx2, kb.x2), min(by2, kb.y2)
             if ix2 > ix1 and iy2 > iy1:
                 inter = (ix2 - ix1) * (iy2 - iy1)
                 if inter >= 0.70 * (kb.width * kb.height):
+                    # Check if kb is a vertical/horizontal column duplicate of the SAME paragraph
+                    h_cov = (iy2 - iy1) / float(max(1, box.bbox.height))
+                    w_cov = (ix2 - ix1) / float(max(1, box.bbox.width))
+                    rem_probe = sub_mask.copy()
                     sx1 = max(0, kb.x - 6 - bx1)
                     sy1 = max(0, kb.y - 6 - by1)
                     sx2 = min(bx2 - bx1, kb.x2 + 6 - bx1)
                     sy2 = min(by2 - by1, kb.y2 + 6 - by1)
-                    sub_mask[sy1:sy2, sx1:sx2] = False
-                    subtracted = True
+                    rem_probe[sy1:sy2, sx1:sx2] = False
+                    has_wall = False
+                    if int(rem_probe.sum()) >= 16:
+                        rys_p, rxs_p = np.where(rem_probe)
+                        rem_rect = (
+                            bx1 + int(rxs_p.min()),
+                            by1 + int(rys_p.min()),
+                            bx1 + int(rxs_p.max()) + 1,
+                            by1 + int(rys_p.max()) + 1,
+                        )
+                        has_wall = _dark_wall_between(
+                            wall, (kb.x, kb.y, kb.x2, kb.y2), rem_rect
+                        )
+                        gx_rem, gy_rem = _rect_gap((kb.x, kb.y, kb.x2, kb.y2), rem_rect)
+                    else:
+                        gx_rem, gy_rem = 0, 0
+                    # Drop kb ONLY if it slices right into the same text lines (tiny gap, no wall)
+                    if (
+                        not has_wall
+                        and max(gx_rem, gy_rem) <= 8
+                        and (h_cov >= 0.72 or w_cov >= 0.78)
+                    ):
+                        drop_indices.append(idx_k)
+                    else:
+                        sub_mask[sy1:sy2, sx1:sx2] = False
+                        subtracted = True
+        for idx_k in reversed(drop_indices):
+            deduped.pop(idx_k)
         if subtracted:
             if int(sub_mask.sum()) < max(24, int(0.18 * total_t)):
                 continue
@@ -266,14 +305,25 @@ def _refine_text_boxes(
 
         for i in range(len(lines)):
             for j in range(i + 1, len(lines)):
-                gx, gy = _rect_gap(lines[i], lines[j])
+                li, lj = lines[i], lines[j]
+                gx, gy = _rect_gap(li, lj)
                 if is_horiz:
-                    close = (gy <= med_thick * 1.75) and (gx <= med_thick * 1.1)
+                    # Allow slightly larger line spacing for hand-lettered / italic comic fonts,
+                    # and keep aligned multi-line columns inside the same bubble unified.
+                    ov_x = max(0, min(li[2], lj[2]) - max(li[0], lj[0]))
+                    min_w = max(1, min(li[2] - li[0], lj[2] - lj[0]))
+                    same_col = gx == 0 and (ov_x / float(min_w)) >= 0.55
+                    max_gy = max(28.0, med_thick * 2.8) if same_col else med_thick * 2.1
+                    close = (gy <= max_gy) and (gx <= med_thick * 1.4)
                 else:
-                    close = (gx <= med_thick * 1.75) and (gy <= med_thick * 1.1)
+                    ov_y = max(0, min(li[3], lj[3]) - max(li[1], lj[1]))
+                    min_h = max(1, min(li[3] - li[1], lj[3] - lj[1]))
+                    same_row = gy == 0 and (ov_y / float(min_h)) >= 0.55
+                    max_gx = max(28.0, med_thick * 2.8) if same_row else med_thick * 2.1
+                    close = (gx <= max_gx) and (gy <= med_thick * 1.4)
                 if not close:
                     continue
-                if _dark_wall_between(wall, lines[i], lines[j]):
+                if _dark_wall_between(wall, li, lj):
                     continue
                 ra, rb = _find(i), _find(j)
                 if ra != rb:
@@ -296,6 +346,50 @@ def _refine_text_boxes(
             cy2 = min(by2, max(r[3] for r in cl) + 4)
             orig_rects.append((cx1, cy1, cx2, cy2))
             cl_rects.append([cx1, cy1, cx2, cy2])
+
+        # First merge any thin 1-line fragment stacked directly onto a larger neighbor
+        # (same paragraph, no structural dark wall, small vertical/horizontal gap <= 26px).
+        substantial = [
+            k
+            for k, r in enumerate(cl_rects)
+            if (r[2] - r[0]) * (r[3] - r[1]) >= 1400
+            or (min(r[2] - r[0], r[3] - r[1]) >= 24 and (r[2] - r[0]) * (r[3] - r[1]) >= 500)
+        ]
+        if not substantial:
+            refined.append((bbox, conf, is_vert, btype))
+            continue
+
+        merged_map: dict[int, list[int]] = {k: list(cl_rects[k]) for k in substantial}
+        for k, r in enumerate(cl_rects):
+            if k in merged_map:
+                continue
+            best_target = -1
+            best_d = 1e9
+            r_tup = (r[0], r[1], r[2], r[3])
+            for sk in substantial:
+                sr = orig_rects[sk]
+                gx, gy = _rect_gap(r_tup, sr)
+                same_stack = (gx <= 6 and gy <= 26) if is_horiz else (gy <= 6 and gx <= 26)
+                d = float(np.hypot(gx, gy))
+                if same_stack and d < best_d and not _dark_wall_between(wall, r_tup, sr):
+                    best_d = d
+                    best_target = sk
+            if best_target >= 0:
+                t = merged_map[best_target]
+                t[0] = min(t[0], r[0])
+                t[1] = min(t[1], r[1])
+                t[2] = max(t[2], r[2])
+                t[3] = max(t[3], r[3])
+            elif (r[2] - r[0]) * (r[3] - r[1]) >= 450 and max(r[2] - r[0], r[3] - r[1]) >= 32:
+                # Distinct small bubble lobe separated by a real gap or dark wall
+                merged_map[k] = list(r)
+
+        if len(merged_map) < 2:
+            refined.append((bbox, conf, is_vert, btype))
+            continue
+
+        orig_rects = [(v[0], v[1], v[2], v[3]) for v in merged_map.values()]
+        cl_rects = list(merged_map.values())
 
         # Absorb unowned nearby seg_u8 glyph fragments using frozen orig_rects (no chain merge)
         n_sc, sc_lbls = cv2.connectedComponents(sub_seg, connectivity=8)
@@ -349,7 +443,27 @@ def _refine_text_boxes(
                     )
                 )
 
-    refined.sort(key=lambda item: (item[0].y, item[0].x))
+    # Pass 3: suppress residual same-bubble overlapping slivers created after Pass 1/2 splits
+    refined.sort(key=lambda item: item[0].width * item[0].height, reverse=True)
+    final_boxes: list[tuple[BoundingBox, float, bool, TextBoxType]] = []
+    for bb, conf, iv, btype in refined:
+        bb_area = max(1, bb.width * bb.height)
+        is_dup_sliver = False
+        for k_bb, _, _, _ in final_boxes:
+            ix1, iy1 = max(bb.x, k_bb.x), max(bb.y, k_bb.y)
+            ix2, iy2 = min(bb.x2, k_bb.x2), min(bb.y2, k_bb.y2)
+            if ix2 > ix1 and iy2 > iy1:
+                inter = (ix2 - ix1) * (iy2 - iy1)
+                if inter >= 0.65 * bb_area:
+                    h_cov = (iy2 - iy1) / float(max(1, k_bb.height))
+                    w_cov = (ix2 - ix1) / float(max(1, k_bb.width))
+                    if h_cov >= 0.65 or w_cov >= 0.75:
+                        is_dup_sliver = True
+                        break
+        if not is_dup_sliver:
+            final_boxes.append((bb, conf, iv, btype))
+
+    final_boxes.sort(key=lambda item: (item[0].y, item[0].x))
     return tuple(
         DetectedBox(
             id=idx + 1,
@@ -358,7 +472,7 @@ def _refine_text_boxes(
             is_vertical=iv,
             confidence=conf,
         )
-        for idx, (bb, conf, iv, btype) in enumerate(refined)
+        for idx, (bb, conf, iv, btype) in enumerate(final_boxes)
     )
 
 
