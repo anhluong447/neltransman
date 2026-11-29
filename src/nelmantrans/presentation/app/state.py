@@ -43,6 +43,15 @@ class AppSettings:
     prefer_high_quality: bool = False
     default_reader_mode: str = "single"
     theme_mode: ThemeMode = ThemeMode.DREAM
+    default_reading_direction: str = "auto"
+    reduce_motion: bool = False
+
+
+@dataclass(frozen=True)
+class ChapterRequest:
+    chapter: ChapterInfo
+    initial_index: int
+    series: MangaSeries | None
 
 
 @dataclass(frozen=True)
@@ -54,6 +63,7 @@ class AppState:
     query: CatalogQuery = CatalogQuery()
     explore_items: tuple[MangaSeries, ...] = ()
     explore_loading: bool = False
+    explore_error: str = ""
     search_request_id: int = 0
     selected_detail: MangaDetailResult | None = None
     detail_loading: bool = False
@@ -63,8 +73,11 @@ class AppState:
     chapter_request_id: int = 0
     loading_title: str = ""
     loading_stage: str = ""
+    loading_phase: str = ""
     loading_done: int = 0
     loading_total: int = 0
+    loading_request: ChapterRequest | None = None
+    loading_resume: ReadingProgress | None = None
     active_series: MangaSeries | None = None
     active_chapter: ChapterInfo | None = None
     active_chapter_list: tuple[ChapterInfo, ...] = ()

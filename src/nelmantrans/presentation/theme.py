@@ -82,10 +82,12 @@ def _animations_enabled() -> bool:
     return QApplication.style().styleHint(QStyle.StyleHint.SH_Widget_Animation_Duration) > 0
 
 
-def apply_fluent_theme(mode: ThemeMode, window: QWidget) -> ThemePalette:
+def apply_fluent_theme(
+    mode: ThemeMode, window: QWidget, reduce_motion: bool = False,
+) -> ThemePalette:
     palette = palette_for(mode)
     qt_theme = Theme.DARK if mode == ThemeMode.NIGHT else Theme.LIGHT
-    duration = 170 if _animations_enabled() else 0
+    duration = 170 if not reduce_motion and _animations_enabled() else 0
     for animation in window.findChildren(QPropertyAnimation):
         if animation.propertyName() == b"backgroundColor":
             animation.setDuration(duration)

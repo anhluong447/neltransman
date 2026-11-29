@@ -9,6 +9,7 @@ import shutil
 import sys
 import threading
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from time import perf_counter
@@ -205,6 +206,7 @@ def _run_desktop(
     container: AppContainer | None = None
     window: MainWindow | None = None
     bridge: LocalBridgeServer | None = None
+    bridge_controls: ThreadPoolExecutor | None = None
     try:
         container = AppContainer(cfg, ui_invoker=invoker.invoke)
         window = MainWindow(
@@ -276,22 +278,62 @@ def _run_desktop(
 
         if not args.no_bridge:
             token = resolve_or_create_bridge_token(cfg.work_dir)
-            bridge = LocalBridgeServer(
-                on_chapter_sync=_on_chapter_sync,
-                on_page_focus=_on_page_focus,
-                on_chapter_sync_traced=_on_chapter_sync,
-                host=cfg.bridge_host,
-                port=cfg.bridge_port,
-                auth_token=token,
-            )
+
+            def start_bridge() -> LocalBridgeServer:
+                server = LocalBridgeServer(
+                    on_chapter_sync=_on_chapter_sync,
+                    on_page_focus=_on_page_focus,
+                    on_chapter_sync_traced=_on_chapter_sync,
+                    host=cfg.bridge_host,
+                    port=cfg.bridge_port,
+                    auth_token=token,
+                )
+                server.start()
+                log_event(_LOG, "bridge.listening", level=logging.INFO)
+                return server
+
             try:
-                bridge.start()
+                bridge = start_bridge()
             except BridgeStartError as exc:
                 log_event(_LOG, "bridge.bind_failed", level=logging.WARNING, exc_info=True)
-                bridge = None
                 window.show_banner("warning", "Local Bridge", f"Không thể bật Local Bridge: {exc}")
-            else:
-                log_event(_LOG, "bridge.listening", level=logging.INFO)
+
+            bridge_controls = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="bridge_controls",
+            )
+
+            def toggle_bridge() -> None:
+                assert bridge_controls is not None and window is not None
+                window.settings_interface.set_bridge_busy(True)
+
+                def toggle_in_background() -> None:
+                    nonlocal bridge
+                    error = ""
+                    try:
+                        if bridge is None:
+                            bridge = start_bridge()
+                        else:
+                            bridge.stop()
+                            bridge = None
+                    except Exception as exc:
+                        log_event(
+                            _LOG, "bridge.toggle_failed", level=logging.WARNING, exc_info=True,
+                        )
+                        error = str(exc)
+
+                    def show_result() -> None:
+                        assert window is not None
+                        window.set_bridge_status(bridge.url if bridge is not None else None)
+                        window.settings_interface.set_bridge_busy(False)
+                        if error:
+                            window.show_banner("warning", "Local Bridge", error)
+
+                    invoker.invoke(show_result)
+
+                bridge_controls.submit(toggle_in_background)
+
+            window.settings_interface.set_bridge_toggle(toggle_bridge)
+        window.set_bridge_status(bridge.url if bridge is not None else None)
 
         if not model_present:
             log_event(_LOG, "startup.model_missing", level=logging.WARNING)
@@ -335,7 +377,8 @@ def _run_desktop(
         return result
     finally:
         _close_components((
-            ("bridge", bridge.stop if bridge is not None else None),
+            ("bridge_controls", bridge_controls.shutdown if bridge_controls is not None else None),
+            ("bridge", lambda: bridge.stop() if bridge is not None else None),
             ("window", window.close if window is not None else None),
             ("container", container.close if container is not None else None),
         ))

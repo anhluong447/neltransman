@@ -7,13 +7,16 @@ from dataclasses import replace
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout, QWidget
 from qfluentwidgets import (
+    BodyLabel,
     FluentIcon,
     FluentWindow,
     InfoBar,
     InfoBarPosition,
     NavigationItemPosition,
+    PushButton,
+    SearchLineEdit,
 )
 
 from nelmantrans.domain.catalog_models import CatalogQuery, ReadingProgress
@@ -23,12 +26,16 @@ from nelmantrans.presentation.app.intents import (
     BackFromReaderIntent,
     NavigateScreenIntent,
     NextChapterIntent,
+    OpenRemoteChapterIntent,
     PrevChapterIntent,
     RefreshLibraryIntent,
+    ResumeReadingIntent,
+    RetryChapterLoadingIntent,
     SaveReadingProgressIntent,
     SearchMangaIntent,
     SetThemeModeIntent,
 )
+from nelmantrans.presentation.app.reducer import chapter_neighbors
 from nelmantrans.presentation.app.state import AppScreen, AppState, ThemeMode
 from nelmantrans.presentation.app.store import AppStore
 from nelmantrans.presentation.reader.store import ReaderStore
@@ -37,6 +44,7 @@ from nelmantrans.presentation.theme import (
     NIGHT_PALETTE,
     apply_fluent_theme,
     build_global_qss,
+    style_with_palette,
 )
 from nelmantrans.presentation.views.detail_interface import MangaDetailInterface
 from nelmantrans.presentation.views.diagnostics_dialog import DiagnosticsDialog
@@ -72,6 +80,7 @@ class MainWindow(FluentWindow):
         self._app_store = app_store
         self._theme_mode: ThemeMode | None = None
         self._rendered_state: AppState | None = None
+        self._diagnostics: DiagnosticsDialog | None = None
         self._apply_theme(app_store.state.settings.theme_mode)
         self._reader_store = reader_store
         self._cover_loader = AsyncCoverLoader(cover_fetcher, self)
@@ -82,17 +91,25 @@ class MainWindow(FluentWindow):
         self._progress_timer.setInterval(max(10, progress_debounce_ms))
         self._progress_timer.timeout.connect(self._flush_pending_progress)
 
-        self.explore_interface = ExploreInterface(app_store, self._cover_loader, self)
+        self.explore_interface = ExploreInterface(
+            app_store, self._cover_loader, self, on_resume=self._resume_reading,
+        )
         self.library_interface = LibraryInterface(app_store, self._cover_loader, self)
-        self.history_interface = HistoryInterface(app_store, self)
+        self.history_interface = HistoryInterface(
+            app_store, self, on_resume=self._resume_reading, cover_loader=self._cover_loader,
+        )
         self.detail_interface = MangaDetailInterface(
             app_store,
             self._cover_loader,
             on_add_glossary=app_store.upsert_glossary,
             get_glossary=app_store.get_glossary,
             parent=self,
+            on_resume=self._resume_reading,
         )
-        self.loading_interface = LoadingInterface(app_store, self)
+        self.loading_interface = LoadingInterface(
+            app_store, self,
+            on_retry=lambda: self._app_store.dispatch(RetryChapterLoadingIntent()),
+        )
         self.settings_interface = SettingsInterface(app_store, self)
 
         self.reader_view = ZenReaderInterface(
@@ -101,10 +118,14 @@ class MainWindow(FluentWindow):
             on_next_chapter=lambda: self._app_store.dispatch(NextChapterIntent()),
             on_prev_chapter=lambda: self._app_store.dispatch(PrevChapterIntent()),
             on_toggle_theme=self._toggle_theme,
+            on_open_diagnostics=self._show_diagnostics,
+            on_retry_chapter=self._retry_reader_chapter,
             parent=self,
         )
         self.reader_host = self.reader_view
         self.reader_back_btn = self.reader_view.back_btn
+        self.reader_view.focus_mode_changed.connect(self._render_chrome)
+        self._build_top_bar()
 
         self._screen_widgets: dict[AppScreen, QWidget] = {
             AppScreen.EXPLORE: self.explore_interface,
@@ -124,6 +145,8 @@ class MainWindow(FluentWindow):
             "Cài đặt",
             position=NavigationItemPosition.BOTTOM,
         )
+        self.navigationInterface.setExpandWidth(202)
+        self.navigationInterface.setMinimumExpandWidth(1100)
 
         self.stackedWidget.addWidget(self.detail_interface)
         self._screen_widgets[AppScreen.DETAIL] = self.detail_interface
@@ -140,6 +163,80 @@ class MainWindow(FluentWindow):
         if auto_load_initial:
             self._app_store.dispatch(RefreshLibraryIntent())
             self._app_store.dispatch(SearchMangaIntent(CatalogQuery()))
+
+    def _build_top_bar(self) -> None:
+        content = QWidget(self)
+        column = QVBoxLayout(content)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        self.top_bar = QFrame(content)
+        self.top_bar.setObjectName("appTopBar")
+        style_with_palette(
+            self.top_bar, lambda palette: (
+                f"QFrame#appTopBar {{ background: {palette.card_bg}; "
+                f"border-bottom: 1px solid {palette.border_subtle}; }}"
+            ),
+        )
+        row = QHBoxLayout(self.top_bar)
+        row.setContentsMargins(24, 8, 21, 8)
+        row.setSpacing(10)
+        self.top_bar_title = BodyLabel("Khám phá", self.top_bar)
+        row.addWidget(self.top_bar_title)
+        row.addStretch(1)
+        self.global_search = SearchLineEdit(self.top_bar)
+        self.global_search.setAccessibleName("Tìm truyện")
+        self.global_search.setPlaceholderText("Tìm truyện…")
+        self.global_search.setMaximumWidth(345)
+        self.global_search.searchSignal.connect(self.explore_interface.submit_search)
+        self.global_search.returnPressed.connect(
+            lambda: self.explore_interface.submit_search(self.global_search.text())
+        )
+        self.global_search.clearSignal.connect(lambda: self.explore_interface.submit_search(""))
+        row.addWidget(self.global_search, 1)
+        self.top_diagnostics_btn = PushButton("Chẩn đoán", self.top_bar)
+        self.top_diagnostics_btn.clicked.connect(self._show_diagnostics)
+        self.top_diagnostics_btn.setEnabled(False)
+        row.addWidget(self.top_diagnostics_btn)
+        column.addWidget(self.top_bar)
+        self.widgetLayout.removeWidget(self.stackedWidget)
+        column.addWidget(self.stackedWidget, 1)
+        self.widgetLayout.addWidget(content)
+        self._global_search_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
+        self._global_search_shortcut.activated.connect(self._focus_global_search)
+
+    def _focus_global_search(self) -> None:
+        self.global_search.setFocus(Qt.FocusReason.ShortcutFocusReason)
+        self.global_search.selectAll()
+
+    def _resume_reading(self, progress: ReadingProgress) -> None:
+        self._app_store.dispatch(ResumeReadingIntent(progress))
+
+    def _retry_reader_chapter(self) -> None:
+        state = self._app_store.state
+        if state.active_chapter is not None:
+            self._app_store.dispatch(OpenRemoteChapterIntent(
+                state.active_chapter, self._reader_store.state.current_index, state.active_series,
+            ))
+
+    def _render_chrome(self, focused: bool | None = None) -> None:
+        screen = self._app_store.state.screen
+        is_reader = screen == AppScreen.READER
+        if focused is None:
+            focused = self.reader_view.focus_mode
+        immersive = is_reader and focused
+        normal_catalog = screen not in (AppScreen.READER, AppScreen.LOADING)
+        self.navigationInterface.setVisible(normal_catalog)
+        self.top_bar.setVisible(normal_catalog or (is_reader and not immersive))
+        self.global_search.setVisible(normal_catalog)
+        self._global_search_shortcut.setEnabled(normal_catalog)
+        self.titleBar.setVisible(not immersive)
+        self.widgetLayout.setContentsMargins(0, 0 if immersive else 48, 0, 0)
+        labels = {
+            AppScreen.EXPLORE: "Khám phá", AppScreen.DETAIL: "Chi tiết truyện",
+            AppScreen.LIBRARY: "Tủ truyện", AppScreen.HISTORY: "Lịch sử",
+            AppScreen.READER: "Đang đọc", AppScreen.SETTINGS: "Cài đặt",
+        }
+        self.top_bar_title.setText(labels.get(screen, ""))
 
     def _on_stack_changed(self, idx: int) -> None:
         widget = self.stackedWidget.widget(idx)
@@ -200,7 +297,7 @@ class MainWindow(FluentWindow):
         if self._theme_mode == mode:
             return
         self._theme_mode = mode
-        palette = apply_fluent_theme(mode, self)
+        palette = apply_fluent_theme(mode, self, self._app_store.state.settings.reduce_motion)
         self.setStyleSheet(build_global_qss(palette))
 
     def _toggle_theme(self) -> None:
@@ -213,6 +310,8 @@ class MainWindow(FluentWindow):
         previous = self._rendered_state
         self._rendered_state = state
         mode = state.settings.theme_mode
+        if previous is None or previous.settings.reduce_motion != state.settings.reduce_motion:
+            self.reader_view.set_reduce_motion(state.settings.reduce_motion)
         if previous is None or previous.settings.theme_mode != mode:
             self._apply_theme(mode)
             self.reader_view.render_theme(mode)
@@ -226,13 +325,19 @@ class MainWindow(FluentWindow):
         if self.stackedWidget.currentWidget() is not target:
             self.stackedWidget.setCurrentWidget(target, popOut=False)
 
-        # Hide navigation rail inside Loading & Reader for distraction-free focus
-        self.navigationInterface.setVisible(
-            state.screen not in (AppScreen.READER, AppScreen.LOADING)
+        self._render_chrome()
+        if previous is None or state.query.search_text != previous.query.search_text:
+            self.global_search.setText(state.query.search_text)
+        self.reader_view.set_chapter_navigation(
+            *(chapter is not None for chapter in chapter_neighbors(state))
         )
 
         self.explore_interface.render_state(state)
-        self.detail_interface.render_state(state)
+        if (
+            previous is None or state.screen == AppScreen.DETAIL
+            or previous.selected_detail != state.selected_detail
+        ):
+            self.detail_interface.render_state(state)
         self.loading_interface.render_state(state)
         self.library_interface.render_state(state)
         self.history_interface.render_state(state)
@@ -244,18 +349,28 @@ class MainWindow(FluentWindow):
     def upsert_glossary_entry(self, series_id: str, entry: GlossaryEntry) -> None:
         self._app_store.upsert_glossary(series_id, entry)
 
+    def _show_diagnostics(self) -> None:
+        if self._diagnostics is not None:
+            self._diagnostics.show()
+            self._diagnostics.raise_()
+            self._diagnostics.activateWindow()
+
+    def set_bridge_status(self, address: str | None) -> None:
+        self.settings_interface.set_bridge_status(address)
+
     def attach_diagnostics(self, dialog: DiagnosticsDialog) -> None:
         dialog.setParent(self, dialog.windowFlags())
-
-        def show_diagnostics() -> None:
-            dialog.show()
-            dialog.raise_()
-            dialog.activateWindow()
-
-        self.settings_interface.add_diagnostics_action(show_diagnostics)
+        self._diagnostics = dialog
+        self.top_diagnostics_btn.setEnabled(True)
+        self.navigationInterface.addItem(
+            routeKey="diagnosticsAction", icon=FluentIcon.INFO, text="Chẩn đoán",
+            onClick=self._show_diagnostics, selectable=False,
+            position=NavigationItemPosition.BOTTOM,
+        )
+        self.settings_interface.add_diagnostics_action(self._show_diagnostics)
         shortcut = QShortcut(QKeySequence("Ctrl+Shift+L"), self)
         shortcut.setObjectName("openDiagnostics")
-        shortcut.activated.connect(show_diagnostics)
+        shortcut.activated.connect(self._show_diagnostics)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._flush_pending_progress()

@@ -30,6 +30,7 @@ from nelmantrans.presentation.app.effects import (
     DownloadChapterEffect,
     FetchDetailEffect,
     LoadLibraryAndHistoryEffect,
+    ResolveReadingProgressEffect,
     RunSearchEffect,
     SaveReadingProgressEffect,
     SaveSeriesDirectionEffect,
@@ -46,12 +47,13 @@ from nelmantrans.presentation.app.intents import (
     ExploreFailedIntent,
     ExploreLoadedIntent,
     LibraryLoadedIntent,
+    ReadingProgressResolvedIntent,
     RemoteChapterFailedIntent,
     RemoteChapterLoadedIntent,
     UpdateChapterLoadingIntent,
 )
-from nelmantrans.presentation.app.reducer import reduce_app
-from nelmantrans.presentation.app.state import AppSettings, AppState
+from nelmantrans.presentation.app.reducer import reduce_app, resolve_reading_direction
+from nelmantrans.presentation.app.state import AppScreen, AppSettings, AppState
 from nelmantrans.presentation.mvi import Store
 from nelmantrans.presentation.reader.intents import (
     LoadChapterIntent,
@@ -133,7 +135,10 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         elif isinstance(intent, (DetailLoadedIntent, DetailFailedIntent)):
             current = previous.detail_request_id
             operation = "detail"
-        elif isinstance(intent, (RemoteChapterLoadedIntent, RemoteChapterFailedIntent)):
+        elif isinstance(
+            intent, (RemoteChapterLoadedIntent, RemoteChapterFailedIntent,
+                     ReadingProgressResolvedIntent),
+        ):
             current = previous.chapter_request_id
             operation = "chapter"
         else:
@@ -269,14 +274,38 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
             self._submit(_work_library, "library")
             return
 
+        if isinstance(effect, ResolveReadingProgressEffect):
+            def resolve_progress() -> None:
+                if not self._chapter_request_is_active(effect.request_id):
+                    return
+                series_id = effect.progress.series_id
+                try:
+                    detail = self._detail_uc.execute(series_id)
+                    direction = self._direction_getter(series_id) if self._direction_getter else ""
+                except Exception as exc:
+                    log_event(_LOG, "app.request.failed", level=logging.ERROR, exc_info=True)
+                    message = str(exc)
+                    self._run_on_ui(
+                        lambda: self.dispatch(RemoteChapterFailedIntent(message, effect.request_id))
+                    )
+                    return
+                self._run_on_ui(lambda: self.dispatch(
+                    ReadingProgressResolvedIntent(detail, direction or "", effect.request_id)
+                ))
+
+            self._submit(resolve_progress, "chapter", effect.request_id)
+            return
+
         if isinstance(effect, DownloadChapterEffect):
             self._reader_store.dispatch(UnloadChapterIntent())
 
             def _work_download() -> None:
-                if not self._chapter_request_is_active(effect):
+                if not self._chapter_request_is_active(effect.request_id):
                     return
                 try:
                     loaded = self._load_chapter_uc.execute(effect.chapter)
+                    if not any(loaded.page_images):
+                        raise ValueError("Không tải được ảnh nào của chương này.")
                 except Exception as exc:
                     log_event(_LOG, "app.request.failed", level=logging.ERROR, exc_info=True)
                     msg = str(exc)
@@ -377,17 +406,17 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         if isinstance(effect, ShowInfoBannerEffect):
             return
 
-    def _chapter_request_is_active(self, effect: DownloadChapterEffect) -> bool:
+    def _chapter_request_is_active(self, request_id: int) -> bool:
         state = self.state
         return (
-            not self._closed and state.chapter_loading
-            and effect.request_id == state.chapter_request_id
+            not self._closed and state.screen == AppScreen.LOADING and state.chapter_loading
+            and request_id == state.chapter_request_id
         )
 
     def _start_chapter_gate(
         self, effect: DownloadChapterEffect, loaded: LoadedRemoteChapter,
     ) -> None:
-        if not self._chapter_request_is_active(effect):
+        if not self._chapter_request_is_active(effect.request_id):
             log_event(_LOG, "app.request.ignored", reason="stale_chapter_after_download")
             return
 
@@ -398,10 +427,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         start = current // 5 * 5
         end = min(total, start + 5)
         series = effect.series
-        direction = self.state.series_direction_override or (
-            series.default_reading_direction.value
-            if series is not None else ("rtl" if effect.chapter.language == "ja" else "ltr")
-        )
+        direction = resolve_reading_direction(self.state, effect.chapter, series)
         source = effect.chapter.language.strip() or self.state.settings.default_source_language
         trace = str(get_diagnostic_context().get("trace_id") or f"chapter-{effect.request_id}")
         pages = tuple(
@@ -421,7 +447,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         )
 
         def handoff() -> None:
-            if not self._chapter_request_is_active(effect):
+            if not self._chapter_request_is_active(effect.request_id):
                 log_event(_LOG, "app.request.ignored", reason="stale_chapter_after_gate")
                 return
             self.dispatch(
@@ -442,10 +468,12 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
 
         def report_progress(done: int) -> None:
             message = f"Đang phân tích & dịch trang {start + 1}–{end} ({done}/{count})..."
-            self.dispatch(UpdateChapterLoadingIntent(message, done, count, effect.request_id))
+            self.dispatch(
+                UpdateChapterLoadingIntent(message, done, count, effect.request_id, "translate")
+            )
 
         def on_page(index: int, artifact: TranslatedPageArtifact) -> None:
-            if not self._chapter_request_is_active(effect) or index in pre_translated:
+            if not self._chapter_request_is_active(effect.request_id) or index in pre_translated:
                 return
             pre_translated[index] = artifact
             done = len(pre_translated)
@@ -459,7 +487,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     )
 
         def complete(future: Future[tuple[TranslatedPageArtifact, ...]]) -> None:
-            if not self._chapter_request_is_active(effect):
+            if not self._chapter_request_is_active(effect.request_id):
                 return
             try:
                 artifacts = future.result()
@@ -474,7 +502,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
             self._run_on_ui(handoff)
 
         report_progress(0)
-        if not self._chapter_request_is_active(effect):
+        if not self._chapter_request_is_active(effect.request_id):
             return
         try:
             future = self._reader_store.submit_gate_batch(

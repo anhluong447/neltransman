@@ -272,6 +272,85 @@ def test_fluent_main_window_explore_detail_bookmark_and_reader_nav(qtbot, tmp_pa
         scheduler.shutdown(wait=True)
 
 
+def test_native_shell_search_resume_retry_and_reader_focus(qtbot, tmp_path: Path) -> None:
+    from PySide6.QtWidgets import QPushButton
+
+    from nelmantrans.presentation.app import NavigateScreenIntent
+
+    class RetryCatalog(_FakeCatalog):
+        attempts = 0
+
+        def get_chapter_page_urls(self, chapter_id: str) -> tuple[str, ...]:
+            self.attempts += 1
+            if self.attempts == 1:
+                raise OSError("Tải trang bị gián đoạn")
+            return super().get_chapter_page_urls(chapter_id)
+
+    catalog = RetryCatalog()
+    repo = _FakeRepo()
+    repo.save_reading_progress(
+        ReadingProgress("s1", catalog.series.title, "c1", "Ch. 1", 1, 2),
+    )
+    invoker = QtUiInvoker()
+    detector, renderer = _Det(), _Rnd()
+    glossary = UpdateGlossaryUseCase(repo)
+    scheduler = PrefetchScheduler(TranslatePageUseCase(
+        detector=detector, som_annotator=_Som(tmp_path), translator=_Tr(), renderer=renderer,
+        translation_cache=repo, glossary_repo=repo,
+    ))
+    reader = ReaderStore(
+        scheduler=scheduler,
+        edit_box_use_case=EditBoxTranslationUseCase(
+            detector=detector, renderer=renderer, translation_cache=repo,
+        ),
+        glossary_use_case=glossary, ui_invoker=invoker.invoke,
+    )
+    store = AppStore(
+        search_use_case=SearchMangaUseCase(catalog),
+        detail_use_case=GetMangaDetailUseCase(catalog, repo),
+        load_chapter_use_case=LoadRemoteChapterUseCase(catalog),
+        library_use_case=ManageLibraryUseCase(repo),
+        glossary_use_case=glossary, reader_store=reader, ui_invoker=invoker.invoke,
+    )
+    window = MainWindow(
+        app_store=store, reader_store=reader, cover_fetcher=catalog.fetch_image,
+        auto_load_initial=False,
+    )
+    qtbot.addWidget(window)
+    window.show()
+    try:
+        window.global_search.setText("Frieren")
+        qtbot.keyClick(window.global_search, Qt.Key.Key_Return)
+        qtbot.waitUntil(lambda: bool(store.state.explore_items))
+        assert store.state.query.search_text == "Frieren"
+
+        store.dispatch(NavigateScreenIntent(AppScreen.HISTORY))
+        qtbot.waitUntil(lambda: bool(store.state.history))
+        resume = next(
+            button for button in window.history_interface.findChildren(QPushButton)
+            if button.text() == "Đọc tiếp"
+        )
+        qtbot.mouseClick(resume, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: store.state.loading_phase == "error")
+        assert window.loading_interface.retry_btn.isVisible()
+        qtbot.mouseClick(window.loading_interface.retry_btn, Qt.MouseButton.LeftButton)
+        qtbot.waitUntil(lambda: store.state.screen == AppScreen.READER)
+        assert catalog.attempts == 2
+        assert reader.state.chapter_id == "c1" and reader.state.current_index == 1
+
+        window.reader_view.focus_btn.click()
+        assert not window.top_bar.isVisible()
+        assert not window.titleBar.isVisible()
+        window.reader_view.focus_btn.click()
+        assert window.top_bar.isVisible()
+        assert reader.state.current_index == 1
+    finally:
+        window.close()
+        store.shutdown()
+        reader.shutdown()
+        scheduler.shutdown()
+
+
 def test_settings_persistence_wiring_debounce_and_resume_after_back(qtbot, tmp_path: Path) -> None:
     import time
 
@@ -298,6 +377,8 @@ def test_settings_persistence_wiring_debounce_and_resume_after_back(qtbot, tmp_p
                     default_source_language="ko",
                     prefer_high_quality=True,
                     default_reader_mode="double",
+                    default_reading_direction="ltr",
+                    reduce_motion=True,
                 )
             )
         )
@@ -310,6 +391,8 @@ def test_settings_persistence_wiring_debounce_and_resume_after_back(qtbot, tmp_p
         assert c2.app_store.state.settings.default_source_language == "ko"
         assert c2.app_store.state.settings.prefer_high_quality is True
         assert c2.app_store.state.settings.default_reader_mode == "double"
+        assert c2.app_store.state.settings.default_reading_direction == "ltr"
+        assert c2.app_store.state.settings.reduce_motion is True
         assert c2.reader_store.state.prefer_high_quality is True
     finally:
         c2.close()

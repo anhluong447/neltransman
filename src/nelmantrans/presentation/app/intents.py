@@ -106,11 +106,29 @@ class UpdateChapterLoadingIntent:
     done: int = 0
     total: int = 0
     request_id: int = 0
+    phase: str = ""
 
 
 @dataclass(frozen=True)
 class CancelChapterLoadingIntent:
     pass
+
+
+@dataclass(frozen=True)
+class RetryChapterLoadingIntent:
+    pass
+
+
+@dataclass(frozen=True)
+class ResumeReadingIntent:
+    progress: ReadingProgress
+
+
+@dataclass(frozen=True)
+class ReadingProgressResolvedIntent:
+    detail: MangaDetailResult
+    direction_override: str
+    request_id: int
 
 
 @dataclass(frozen=True)
@@ -193,6 +211,9 @@ type AppIntent = (
     | RemoteChapterFailedIntent
     | UpdateChapterLoadingIntent
     | CancelChapterLoadingIntent
+    | RetryChapterLoadingIntent
+    | ResumeReadingIntent
+    | ReadingProgressResolvedIntent
     | SaveReadingProgressIntent
     | UpdateSettingsIntent
     | SetThemeModeIntent

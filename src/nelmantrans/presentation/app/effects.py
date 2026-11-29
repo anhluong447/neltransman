@@ -45,6 +45,12 @@ class DownloadChapterEffect:
 
 
 @dataclass(frozen=True)
+class ResolveReadingProgressEffect:
+    progress: ReadingProgress
+    request_id: int
+
+
+@dataclass(frozen=True)
 class SaveReadingProgressEffect:
     progress: ReadingProgress
 
@@ -96,6 +102,7 @@ type AppEffect = (
     | ToggleBookmarkEffect
     | LoadLibraryAndHistoryEffect
     | DownloadChapterEffect
+    | ResolveReadingProgressEffect
     | SaveReadingProgressEffect
     | DispatchLoadChapterToReaderEffect
     | CancelChapterPipelineEffect
