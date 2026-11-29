@@ -383,6 +383,30 @@ tất khi đóng ứng dụng. Thiết lập thiếu hoặc lạ được đọc
 - Khi cập nhật QFluentWidgets ở milestone sau, chạy lại test chuyển theme
   liên tiếp. Phiên bản đang dùng có thể lồng quy tắc QSS ở API refresh mặc định.
 
+## M15 — Giao diện Qt theo mock đã duyệt
+
+Nhánh `m15-native-ui` kết hợp M13 và M14 trên nền `develop@e252ad0`. Các màn Khám phá,
+Chi tiết, Tủ truyện, Lịch sử, Reader, Cài đặt và Chẩn đoán dùng giao diện PySide6. Vườn Mơ
+và Đêm Sao đồng bộ giữa Cài đặt và Reader. Bố cục, chiều đọc và giảm chuyển động có tùy
+chọn riêng. Bộ lọc thể loại áp dụng trên kết quả hiện tại của Khám phá.
+
+### Kiểm chứng hậu milestone M15
+
+- Suite cuối trên Windows với venv dự án đạt **145 passed, 1 skipped**. Ruff và
+  `git diff --check` đạt. Suite ghi hai cảnh báo từ Starlette TestClient và QFluentWidgets.
+- Test Qt bao phủ tìm truyện bằng bàn phím, lưu truyện, mở lại vị trí đọc chính xác, tải
+  chương lỗi rồi thử lại, hủy tải trước khi dữ liệu chi tiết về, tải muộn giữa hai truyện,
+  chiều đọc, bố cục, chế độ tập trung, đổi giao diện và mở lại với cài đặt đã lưu.
+- Review độc lập bổ sung lấy metadata theo ID của bản chương đã lưu nếu feed thiếu bản
+  đó. Cover cache được kiểm tra riêng để xác nhận xóa ảnh bìa giữ được cache trang và
+  các tệp khác. Bridge và xuất chẩn đoán có test tích hợp.
+- Kiểm tra trực quan từ app Qt với dữ liệu fixture ở cả hai bảng màu. Chuyển cột Cài
+  đặt ra khỏi sự kiện đổi kích thước và giữ ngăn từ điển trong cùng một layout để xử lý
+  lỗi native khi thu hẹp cửa sổ.
+- Smoke test khởi động đường dẫn desktop với ảnh manga cục bộ. Detector ONNX tìm 15
+  vùng chữ. Tiến trình AGY nhận lượt và được hủy khi app đóng. Kiểm thử kết quả dịch
+  từ model thật còn chờ đăng nhập AGY. Test live MangaDex đã thử và gặp `WinError 10013`.
+
 ## Phụ lục: Kết quả Phase 0 Benchmark (M0)
 
 Đã chạy thực tế trên `benchmarks/data/sample_page_01_som.jpg` (6 box) và `sample_page_02_som.jpg` (4 box) bằng `benchmarks/bench_agy_manga.py` với `gemini-3.8-flash-low` (`--effort low`, `--disable-slash-commands`, `--json-schema`, `--add-dir`).
