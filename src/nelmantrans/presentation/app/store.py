@@ -429,14 +429,14 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         pre_translated: dict[int, TranslatedPageArtifact] = {}
         total = len(loaded.page_images)
         current = max(0, min(total - 1, effect.initial_index))
-        start = current // 5 * 5
-        end = min(total, start + 5)
+        gate_size = max(0, int(self.state.settings.reader_gate_size))
         series = effect.series
         direction = resolve_reading_direction(self.state, effect.chapter, series)
         source = effect.chapter.language.strip() or self.state.settings.default_source_language
         trace = str(get_diagnostic_context().get("trace_id") or f"chapter-{effect.request_id}")
-        pages = tuple(
-            PageInput(
+
+        def _make_page_input(index: int) -> PageInput:
+            return PageInput(
                 series_id=series.series_id if series else effect.chapter.series_id,
                 series_title=series.title if series else "MangaDex",
                 chapter_id=effect.chapter.chapter_id,
@@ -448,8 +448,14 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                 trace_id=trace,
                 chapter_generation=-effect.request_id,
             )
-            for index in range(start, end) if loaded.page_images[index]
-        )
+
+        # Prewarm local ONNX detection cache for upcoming pages off the network worker lane
+        sched = getattr(self._reader_store, "_scheduler", None)
+        prewarm = getattr(sched, "prewarm_detection", None)
+        if callable(prewarm):
+            for idx in range(current, min(total, current + 3)):
+                if loaded.page_images[idx]:
+                    prewarm(_make_page_input(idx))
 
         def handoff() -> None:
             if not self._chapter_request_is_active(effect.request_id):
@@ -464,6 +470,18 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     pre_translated=tuple(sorted(pre_translated.items())),
                 )
             )
+
+        if gate_size == 0:
+            handoff()
+            return
+
+        start = current if gate_size == 1 else current // gate_size * gate_size
+        end = min(total, start + gate_size)
+        pages = tuple(
+            _make_page_input(index)
+            for index in range(start, end)
+            if loaded.page_images[index]
+        )
 
         if not pages:
             handoff()

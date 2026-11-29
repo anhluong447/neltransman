@@ -7,7 +7,7 @@ import logging
 import queue
 import threading
 from collections.abc import Callable
-from concurrent.futures import CancelledError, Future
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from time import perf_counter
 from typing import Any
@@ -133,10 +133,60 @@ class PrefetchScheduler:
         self._active_chapter_id: str | None = None
         self._active_chapter_generation: int | None = None
         self._stopped = False
+        self._prewarm_seen: set[str] = set()
+        self._local_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="local_detect_prewarm"
+        )
         self._worker = threading.Thread(
             target=self._run_loop, name="translation_scheduler", daemon=True
         )
         self._worker.start()
+
+    def prewarm_detection(self, page: PageInput) -> None:
+        """Warm local ONNX text detection cache on a separate local thread off the network lane."""
+        page_hash = page.resolved_hash()
+        with self._lock:
+            if self._stopped or page_hash in self._prewarm_seen:
+                return
+            self._prewarm_seen.add(page_hash)
+            if len(self._prewarm_seen) > 256:
+                self._prewarm_seen.clear()
+                self._prewarm_seen.add(page_hash)
+
+        detect_fn = getattr(self._use_case, "_detect", None)
+        if not callable(detect_fn):
+            return
+
+        def _warm() -> None:
+            if self._stopped:
+                return
+            try:
+                detect_fn(page)
+            except Exception:
+                log_event(_LOG, "scheduler.prewarm.failed", level=logging.DEBUG, exc_info=True)
+
+        try:
+            self._local_pool.submit(_warm)
+        except RuntimeError:
+            pass
+
+    def cancel_all(self, *, reason: str = "cancel_all") -> int:
+        """Cancel all queued work and signal inflight jobs without shutting down the worker."""
+        with self._lock:
+            pending = tuple(self._pending_by_key.values())
+            running = tuple(
+                task
+                for task in self._inflight_by_key.values()
+                if not task.future.done() and not task.cancelled.is_set()
+            )
+            self._pending_by_key.clear()
+            for task in (*pending, *running):
+                task.cancelled.set()
+        for task in (*pending, *running):
+            self._log_job("cancelled", task, reason=reason)
+        for task in pending:
+            task.future.cancel()
+        return len(pending) + len(running)
 
     def set_active_chapter(self, chapter_id: str, *, chapter_generation: int | None = None) -> int:
         """Cancel queued and signal running work outside the selected chapter session."""
@@ -376,6 +426,7 @@ class PrefetchScheduler:
                 self._queue.put(_QueuedTask(priority=-1, seq=-1, is_stop=True))
         for task in pending:
             task.future.cancel()
+        self._local_pool.shutdown(wait=False, cancel_futures=True)
         if wait and self._worker.is_alive():
             self._worker.join(timeout=5.0)
             if self._worker.is_alive():

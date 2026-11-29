@@ -46,6 +46,7 @@ class AppSettings:
     default_reading_direction: str = "auto"
     reduce_motion: bool = False
     translation_backend: str = "agy_cli"
+    reader_gate_size: int = 1
 
 
 @dataclass(frozen=True)

@@ -1,6 +1,6 @@
 # NelManTrans — MangaDex Desktop Client & Live AI Vietnamese Translator
 
-Ứng dụng desktop đọc và dịch trực tiếp truyện tranh sang tiếng Việt (**Clean Architecture + Qt-free MVI + PySide6 Fluent UI**). Tích hợp duyệt catalog trực tiếp từ MangaDex (`api.mangadex.org`), phát hiện khung chữ cục bộ bằng `comic-text-detector` ONNX, dịch Set-of-Mark đa ngôn ngữ nguồn (`ja`/`zh`/`ko`/`en`/`auto`) qua Antigravity CLI (`agy`), render tiếng Việt thích ứng và đồng bộ trình duyệt qua Userscript + Local Bridge.
+Ứng dụng desktop đọc và dịch trực tiếp truyện tranh sang tiếng Việt (**Clean Architecture + Qt-free MVI + PySide6 Fluent UI** với hai chủ đề **Vườn Mơ** và **Đêm Sao**). Tích hợp duyệt catalog trực tiếp từ MangaDex (`api.mangadex.org`), phát hiện khung chữ & tách bong bóng Voronoi cục bộ (`comic-text-detector` ONNX + M16 Safe Mask Renderer), hỗ trợ **2 phương thức dịch độc lập** — mặc định **Antigravity CLI (`agy`)** hoặc tùy chọn **Google Lens OCR (pure-Python protobuf) + Gemini API xoay đa key/model** — cùng cơ chế mở màn đọc nhanh (Reader-first) và đồng bộ trình duyệt qua Userscript + Local Bridge.
 
 ---
 
@@ -8,8 +8,28 @@
 
 - **OS:** Windows 10/11 (khuyến nghị, hỗ trợ `DmlExecutionProvider`) hoặc Linux/macOS (Python 3.12+)
 - **Python:** `>= 3.12`
-- **Antigravity CLI (`agy`):** Cài đặt sẵn và có trên `PATH` để thực thi dịch AI live.
+- **Phương thức dịch (chọn trong Cài đặt → Dịch):**
+  1. **Antigravity CLI (`agy`, mặc định):** Cài sẵn lệnh `agy` trên `PATH`.
+  2. **Google Lens OCR + Gemini API (tùy chọn):** Không cần Node.js; chỉ cần tạo file `.env` cục bộ với danh sách `GEMINI_API_KEYS`.
 - **Model ONNX:** File trọng số `comictextdetector.pt.onnx` (không commit vào repo do dung lượng lớn).
+
+---
+
+## Cấu hình `.env` cho Gemini API (Xoay nhiều key & fallback model)
+
+1. Sao chép `.env.example` thành `.env` ngay tại thư mục gốc dự án (hoặc trong thư mục dữ liệu người dùng `%LOCALAPPDATA%\NelManTrans\.env`). File `.env` đã được đưa vào `.gitignore` và **không bao giờ lưu vào SQLite hay log**.
+2. Điền danh sách khóa Gemini (phân tách bằng dấu phẩy) và chuỗi ưu tiên model:
+   ```dotenv
+   GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai
+   GEMINI_API_KEYS=key-1,key-2,key-3
+   GEMINI_ACTIVE_KEY_INDEX=0
+   GEMINI_MODELS=gemini-3.5-flash-lite,gemini-3-flash-preview,gemini-2.5-flash,gemini-3.1-flash-lite,gemini-2.5-flash-lite
+   ```
+3. Mở **Cài đặt → Dịch**, chọn **Google Lens OCR + Gemini API**, bấm **Kiểm tra kết nối** và **Lưu cài đặt**. Khi gặp `429` (hết quota) hoặc `401/403` (key lỗi), hệ thống tự động xoay model và nhảy sang key tiếp theo mà không lộ khóa gốc vào log.
+4. Trong **Cài đặt → Trải nghiệm đọc → Mở màn đọc**, chọn:
+   - **Mở ngay (không chờ dịch):** Vào ngay màn đọc với ảnh gốc, trang đang xem dịch ưu tiên cao ở nền.
+   - **Chờ 1 trang đầu (Nhanh, mặc định):** Dịch sẵn trang đầu tiên rồi mở màn đọc.
+   - **Chờ lô 5 trang:** Dịch sẵn lô 5 trang như chế độ truyền thống.
 
 ---
 
@@ -40,7 +60,7 @@ Khởi chạy ứng dụng:
      $env:NELMANTRANS_MODEL_PATH = "D:\path\to\comictextdetector.pt.onnx"
      ```
 2. **Thư mục dữ liệu người dùng (SQLite DB, cache bìa, bridge token):**
-   - Trong repo checkout (`pyproject.toml` tồn tại): mặc định lưu tại `.\data\` (giữ nguyên database SQLite hiện có; các migration `PRAGMA user_version` tự động nâng cấp schema v1 → v3 không mất dữ liệu).
+   - Trong repo checkout (`pyproject.toml` tồn tại): mặc định lưu tại `.\data\` (giữ nguyên database SQLite hiện có; các migration `PRAGMA user_version` tự động nâng cấp schema v1 → v6 không mất dữ liệu, bao gồm cache tách theo backend, `detector_fingerprint` và `page_ocr_cache`).
    - Khi cài đặt từ file `.whl` ngoài checkout: mặc định lưu tại `%LOCALAPPDATA%\NelManTrans` (Windows) hoặc `~/.local/share/nelmantrans` (Unix), hoặc ghi đè bằng `NELMANTRANS_DATA_DIR`.
 
 ---
