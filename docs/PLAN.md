@@ -358,6 +358,31 @@ ghi lại các trường hợp tái hiện và tiêu chí nghiệm thu.
   dữ liệu giữ trong hàng đợi có vòng đời riêng. Detector và renderer native
   nhận hủy giữa các bước, còn HTTP đang chạy chịu timeout của adapter.
 
+## M14 — Vườn Mơ và Đêm Sao
+
+Nhánh `m14-reader-theme` tách từ `develop@e252ad0`. Cài đặt và nút trong HUD
+của Reader dùng chung một giá trị. Vườn Mơ là mặc định, Đêm Sao là chế độ tối.
+Đổi chế độ áp dụng ngay. Tùy chọn được ghi theo thứ tự người dùng chọn và hoàn
+tất khi đóng ứng dụng. Thiết lập thiếu hoặc lạ được đọc thành Vườn Mơ.
+
+### Kiểm chứng hậu milestone M14
+
+- Mock HTML offline chạy qua Edge với hai chế độ. Đã thử giữ vị trí cuộn,
+  focus bàn phím, đổi khi đang dịch lại, cửa sổ hẹp, khởi động lại và dữ liệu
+  Tiệm Mèo lưu từ mock cũ.
+- App Qt qua **104 test, 1 test live bỏ qua mặc định** với venv dự án. Ruff
+  và các test ranh giới Clean Architecture/MVI đạt. Kiểm tra ảnh Qt thật ở
+  Cài đặt và Reader cho cả hai bảng màu, dùng một trang manga fixture.
+- Review độc lập xác nhận bảo toàn ảnh, trang và cuộn khi đổi màu. Các test hồi quy
+  kiểm tra stylesheet ổn định qua nhiều lần chuyển, màu chữ phụ áp dụng đúng,
+  focus nhìn thấy và màn chi tiết ẩn không đọc lại từ điển khi chỉ chuyển theme.
+- Qt dùng chuyển nền Fluent 170 ms khi hiệu ứng được bật, hoặc 0 ms khi Windows
+  tắt ảnh động vùng nội dung. Nút HUD có nhãn trợ năng cố định. Tab vào nút đổi
+  giao diện, G mở từ điển và Space giữ chức năng xem ảnh gốc trong khung đọc.
+  [Tùy chọn ảnh động Windows](https://learn.microsoft.com/en-us/windows/win32/winauto/client-area-animation)
+- Khi cập nhật QFluentWidgets ở milestone sau, chạy lại test chuyển theme
+  liên tiếp. Phiên bản đang dùng có thể lồng quy tắc QSS ở API refresh mặc định.
+
 ## Phụ lục: Kết quả Phase 0 Benchmark (M0)
 
 Đã chạy thực tế trên `benchmarks/data/sample_page_01_som.jpg` (6 box) và `sample_page_02_som.jpg` (4 box) bằng `benchmarks/bench_agy_manga.py` với `gemini-3.8-flash-low` (`--effort low`, `--disable-slash-commands`, `--json-schema`, `--add-dir`).

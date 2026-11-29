@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QColor, QKeySequence, QShortcut
@@ -13,9 +14,6 @@ from qfluentwidgets import (
     InfoBar,
     InfoBarPosition,
     NavigationItemPosition,
-    Theme,
-    setTheme,
-    setThemeColor,
 )
 
 from nelmantrans.domain.catalog_models import CatalogQuery, ReadingProgress
@@ -29,11 +27,17 @@ from nelmantrans.presentation.app.intents import (
     RefreshLibraryIntent,
     SaveReadingProgressIntent,
     SearchMangaIntent,
+    SetThemeModeIntent,
 )
-from nelmantrans.presentation.app.state import AppScreen, AppState
+from nelmantrans.presentation.app.state import AppScreen, AppState, ThemeMode
 from nelmantrans.presentation.app.store import AppStore
 from nelmantrans.presentation.reader.store import ReaderStore
-from nelmantrans.presentation.theme import PALETTE, build_global_qss
+from nelmantrans.presentation.theme import (
+    DREAM_PALETTE,
+    NIGHT_PALETTE,
+    apply_fluent_theme,
+    build_global_qss,
+)
 from nelmantrans.presentation.views.detail_interface import MangaDetailInterface
 from nelmantrans.presentation.views.diagnostics_dialog import DiagnosticsDialog
 from nelmantrans.presentation.views.explore_interface import ExploreInterface
@@ -58,15 +62,17 @@ class MainWindow(FluentWindow):
         parent=None,
     ) -> None:
         super().__init__(parent)
-        setTheme(Theme.DARK)
-        setThemeColor(PALETTE.accent)
         self.setMicaEffectEnabled(False)
-        self.setCustomBackgroundColor(QColor(PALETTE.canvas_bg), QColor(PALETTE.canvas_bg))
+        self.setCustomBackgroundColor(
+            QColor(DREAM_PALETTE.canvas_bg), QColor(NIGHT_PALETTE.canvas_bg),
+        )
         self.setWindowTitle("NelManTrans — MangaDex AI Reader")
         self.resize(1360, 880)
-        self.setStyleSheet(build_global_qss())
 
         self._app_store = app_store
+        self._theme_mode: ThemeMode | None = None
+        self._rendered_state: AppState | None = None
+        self._apply_theme(app_store.state.settings.theme_mode)
         self._reader_store = reader_store
         self._cover_loader = AsyncCoverLoader(cover_fetcher, self)
         self._last_progress_key: tuple[str, str, int] | None = None
@@ -94,6 +100,7 @@ class MainWindow(FluentWindow):
             on_back=lambda: self._app_store.dispatch(BackFromReaderIntent()),
             on_next_chapter=lambda: self._app_store.dispatch(NextChapterIntent()),
             on_prev_chapter=lambda: self._app_store.dispatch(PrevChapterIntent()),
+            on_toggle_theme=self._toggle_theme,
             parent=self,
         )
         self.reader_host = self.reader_view
@@ -189,7 +196,31 @@ class MainWindow(FluentWindow):
             parent=self,
         )
 
+    def _apply_theme(self, mode: ThemeMode) -> None:
+        if self._theme_mode == mode:
+            return
+        self._theme_mode = mode
+        palette = apply_fluent_theme(mode, self)
+        self.setStyleSheet(build_global_qss(palette))
+
+    def _toggle_theme(self) -> None:
+        current = self._app_store.state.settings.theme_mode
+        self._app_store.dispatch(
+            SetThemeModeIntent(ThemeMode.DREAM if current == ThemeMode.NIGHT else ThemeMode.NIGHT)
+        )
+
     def render_state(self, state: AppState) -> None:
+        previous = self._rendered_state
+        self._rendered_state = state
+        mode = state.settings.theme_mode
+        if previous is None or previous.settings.theme_mode != mode:
+            self._apply_theme(mode)
+            self.reader_view.render_theme(mode)
+            if previous is not None and state == replace(
+                previous, settings=replace(previous.settings, theme_mode=mode),
+            ):
+                self.settings_interface.render_state(state)
+                return
         target = self._screen_widgets.get(state.screen, self.explore_interface)
         was_reader = self.stackedWidget.currentWidget() is self.reader_host
         if self.stackedWidget.currentWidget() is not target:

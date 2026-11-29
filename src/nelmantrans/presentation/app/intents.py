@@ -12,7 +12,7 @@ from nelmantrans.domain.catalog_models import (
     MangaSeries,
     ReadingProgress,
 )
-from nelmantrans.presentation.app.state import AppScreen, AppSettings
+from nelmantrans.presentation.app.state import AppScreen, AppSettings, ThemeMode
 
 
 @dataclass(frozen=True)
@@ -130,6 +130,11 @@ class UpdateSettingsIntent:
 
 
 @dataclass(frozen=True)
+class SetThemeModeIntent:
+    theme_mode: ThemeMode
+
+
+@dataclass(frozen=True)
 class SetSeriesReadingDirectionIntent:
     series_id: str
     direction: str
@@ -190,6 +195,7 @@ type AppIntent = (
     | CancelChapterLoadingIntent
     | SaveReadingProgressIntent
     | UpdateSettingsIntent
+    | SetThemeModeIntent
     | BackFromReaderIntent
     | NextChapterIntent
     | PrevChapterIntent

@@ -8,7 +8,7 @@ from PySide6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout
 from qfluentwidgets import BodyLabel, CaptionLabel, CardWidget
 
 from nelmantrans.domain.catalog_models import MangaSeries
-from nelmantrans.presentation.theme import PALETTE
+from nelmantrans.presentation.theme import set_secondary_text, style_with_palette
 from nelmantrans.presentation.views.widgets.cover_loader import AsyncCoverLoader
 
 
@@ -36,9 +36,11 @@ class MangaCoverCard(CardWidget):
         self.cover_label = QLabel(self)
         self.cover_label.setFixedSize(164, 224)
         self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover_label.setStyleSheet(
-            f"background-color: {PALETTE.elevated_bg}; "
-            f"border-radius: 6px; color: {PALETTE.text_muted}; font-size: 28px; font-weight: 700;"
+        style_with_palette(
+            self.cover_label, lambda palette: (
+                f"QLabel {{ background-color: {palette.elevated_bg}; border-radius: 6px; "
+                f"color: {palette.text_muted}; font-size: 28px; font-weight: 700; }}"
+            ),
         )
         initial = series.title[:1].upper() if series.title else "M"
         self.cover_label.setText(initial)
@@ -50,13 +52,15 @@ class MangaCoverCard(CardWidget):
         meta_row = QHBoxLayout()
         meta_row.setContentsMargins(0, 0, 0, 0)
         lang_pill = CaptionLabel(series.original_language.upper() or "?", self)
-        lang_pill.setStyleSheet(
-            f"background-color: {PALETTE.accent}; color: #FFFFFF; "
-            "padding: 1px 6px; border-radius: 4px; font-weight: 600;"
+        style_with_palette(
+            lang_pill, lambda palette: (
+                f"QLabel {{ background-color: {palette.accent}; color: {palette.on_accent}; "
+                "padding: 1px 6px; border-radius: 4px; font-weight: 600; }"
+            ),
         )
         status_txt = series.status.capitalize() if series.status else ""
         status_lbl = CaptionLabel(status_txt, self)
-        status_lbl.setStyleSheet(f"color: {PALETTE.text_secondary};")
+        set_secondary_text(status_lbl)
         meta_row.addWidget(lang_pill)
         meta_row.addStretch(1)
         meta_row.addWidget(status_lbl)

@@ -18,7 +18,7 @@ from qfluentwidgets import (
 from nelmantrans.presentation.app.intents import OpenMangaDetailIntent
 from nelmantrans.presentation.app.state import AppState
 from nelmantrans.presentation.app.store import AppStore
-from nelmantrans.presentation.theme import PALETTE
+from nelmantrans.presentation.theme import set_secondary_text
 from nelmantrans.presentation.views.widgets.cover_loader import AsyncCoverLoader
 from nelmantrans.presentation.views.widgets.manga_card import MangaCoverCard
 
@@ -49,7 +49,7 @@ class LibraryInterface(ScrollArea):
             "Chưa có bộ truyện nào được lưu. Bấm 'Lưu tủ truyện' ở trang chi tiết nhé!",
             self._container,
         )
-        self.empty_label.setStyleSheet(f"color: {PALETTE.text_secondary};")
+        set_secondary_text(self.empty_label)
         self._root.addWidget(self.empty_label)
 
         self._grid_host = QWidget(self._container)
@@ -101,7 +101,7 @@ class HistoryInterface(ScrollArea):
 
         self._root.addWidget(TitleLabel("Lịch sử đọc gần đây", self._container))
         self.empty_label = BodyLabel("Chưa có lịch sử đọc.", self._container)
-        self.empty_label.setStyleSheet(f"color: {PALETTE.text_secondary};")
+        set_secondary_text(self.empty_label)
         self._root.addWidget(self.empty_label)
 
         self._list_host = QWidget(self._container)

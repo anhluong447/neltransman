@@ -356,3 +356,13 @@ def test_stale_request_ids_screen_escape_cross_series_and_grouped_next_chapter()
         app_store.shutdown()
         r_store.shutdown()
         sched.shutdown(wait=True)
+def test_theme_update_keeps_other_settings_and_emits_one_save() -> None:
+    from nelmantrans.presentation.app import AppSettings, SetThemeModeIntent, ThemeMode
+    from nelmantrans.presentation.app.effects import SaveSettingsEffect
+
+    initial = AppState(settings=AppSettings("ko", True, "double"), screen=AppScreen.READER)
+    night, effects = reduce_app(initial, SetThemeModeIntent(ThemeMode.NIGHT))
+    assert night.screen is AppScreen.READER
+    assert night.settings == AppSettings("ko", True, "double", ThemeMode.NIGHT)
+    assert effects == (SaveSettingsEffect(night.settings),)
+    assert reduce_app(night, SetThemeModeIntent(ThemeMode.NIGHT)) == (night, ())

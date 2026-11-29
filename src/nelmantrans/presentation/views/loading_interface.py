@@ -18,7 +18,7 @@ from qfluentwidgets import (
 from nelmantrans.presentation.app.intents import CancelChapterLoadingIntent
 from nelmantrans.presentation.app.state import AppState
 from nelmantrans.presentation.app.store import AppStore
-from nelmantrans.presentation.theme import PALETTE
+from nelmantrans.presentation.theme import set_secondary_text
 
 
 class LoadingInterface(QWidget):
@@ -56,7 +56,7 @@ class LoadingInterface(QWidget):
 
         self.stage_label = BodyLabel("Đang tải và xử lý 5 trang đầu tiên...", card)
         self.stage_label.setWordWrap(True)
-        self.stage_label.setStyleSheet(f"color: {PALETTE.text_secondary};")
+        set_secondary_text(self.stage_label)
         box.addWidget(self.stage_label)
 
         self.progress_bar = ProgressBar(card)
@@ -66,7 +66,7 @@ class LoadingInterface(QWidget):
         box.addWidget(self.progress_bar)
 
         self.count_label = CaptionLabel("0 / 5 trang", card)
-        self.count_label.setStyleSheet(f"color: {PALETTE.text_secondary};")
+        set_secondary_text(self.count_label)
         box.addWidget(self.count_label)
 
         btn_row = QHBoxLayout()

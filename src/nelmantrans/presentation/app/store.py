@@ -98,6 +98,9 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         self._direction_getter = direction_getter
         self._direction_saver = direction_saver
         self._executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="app_io")
+        self._settings_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="settings_io"
+        )
         self._closed = False
         self.register_effect_handler(self._handle_effect)
 
@@ -145,7 +148,8 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         return result
 
     def _submit(
-        self, fn: Callable[[], None], operation: str, request_id: int | None = None
+        self, fn: Callable[[], None], operation: str, request_id: int | None = None,
+        *, executor: ThreadPoolExecutor | None = None,
     ) -> None:
         context = copy_context()
 
@@ -170,7 +174,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                         duration_ms=round((perf_counter() - started) * 1000, 2),
                     )
 
-        self._executor.submit(context.run, work)
+        (executor or self._executor).submit(context.run, work)
 
     def _handle_effect(self, effect: AppEffect) -> None:
         if self._closed:
@@ -316,13 +320,12 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                 self._reader_store.dispatch(
                     SetPreferHighQualityIntent(settings_obj.prefer_high_quality)
                 )
-                if self._settings_saver is not None:
-                    def _work_settings(s: AppSettings = settings_obj) -> None:
-                        if not self._closed:
-                            assert self._settings_saver is not None
-                            self._settings_saver(s)
-
-                    self._submit(_work_settings, "settings")
+                save_settings = self._settings_saver
+                if save_settings is not None:
+                    self._submit(
+                        lambda: save_settings(settings_obj), "settings",
+                        executor=self._settings_executor,
+                    )
             return
 
         if isinstance(effect, SaveSeriesDirectionEffect):
@@ -491,3 +494,4 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         self._closed = True
         self._reader_store.cancel_pending("")
         self._executor.shutdown(wait=wait, cancel_futures=True)
+        self._settings_executor.shutdown(wait=wait)

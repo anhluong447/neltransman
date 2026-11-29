@@ -19,7 +19,7 @@ from nelmantrans.domain.catalog_models import CatalogQuery, CatalogSort
 from nelmantrans.presentation.app.intents import OpenMangaDetailIntent, SearchMangaIntent
 from nelmantrans.presentation.app.state import AppState
 from nelmantrans.presentation.app.store import AppStore
-from nelmantrans.presentation.theme import PALETTE
+from nelmantrans.presentation.theme import set_secondary_text
 from nelmantrans.presentation.views.widgets.cover_loader import AsyncCoverLoader
 from nelmantrans.presentation.views.widgets.manga_card import MangaCoverCard
 
@@ -83,7 +83,7 @@ class ExploreInterface(ScrollArea):
         self.empty_label = BodyLabel(
             "Nhập từ khóa hoặc nhấn Tìm kiếm để tải truyện từ MangaDex.", self._container
         )
-        self.empty_label.setStyleSheet(f"color: {PALETTE.text_secondary};")
+        set_secondary_text(self.empty_label)
         self._root.addWidget(self.empty_label)
 
         self._grid_host = QWidget(self._container)

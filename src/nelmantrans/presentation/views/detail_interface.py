@@ -47,7 +47,7 @@ from nelmantrans.presentation.app.intents import (
 )
 from nelmantrans.presentation.app.state import AppScreen, AppState
 from nelmantrans.presentation.app.store import AppStore
-from nelmantrans.presentation.theme import PALETTE
+from nelmantrans.presentation.theme import set_secondary_text, style_with_palette
 from nelmantrans.presentation.views.widgets.cover_loader import AsyncCoverLoader
 
 _CHAPTER_PAGE_SIZE = 60
@@ -142,8 +142,10 @@ class MangaDetailInterface(ScrollArea):
         self.cover_label = QLabel(hero)
         self.cover_label.setFixedSize(160, 226)
         self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover_label.setStyleSheet(
-            f"background-color: {PALETTE.elevated_bg}; border-radius: 8px;"
+        style_with_palette(
+            self.cover_label, lambda palette: (
+                f"QLabel {{ background-color: {palette.elevated_bg}; border-radius: 8px; }}"
+            ),
         )
         hero_layout.addWidget(self.cover_label)
 
@@ -152,10 +154,12 @@ class MangaDetailInterface(ScrollArea):
         self.title_label = TitleLabel("Chọn một bộ truyện", hero)
         self.title_label.setWordWrap(True)
         self.meta_label = CaptionLabel("", hero)
-        self.meta_label.setStyleSheet(f"color: {PALETTE.text_secondary};")
+        set_secondary_text(self.meta_label)
         self.tags_label = CaptionLabel("", hero)
         self.tags_label.setWordWrap(True)
-        self.tags_label.setStyleSheet(f"color: {PALETTE.accent};")
+        style_with_palette(
+            self.tags_label, lambda palette: f"QLabel {{ color: {palette.accent}; }}",
+        )
         self.desc_label = BodyLabel("", hero)
         self.desc_label.setWordWrap(True)
 
@@ -200,7 +204,7 @@ class MangaDetailInterface(ScrollArea):
 
         self.chapters_status_label = CaptionLabel("", chapters_tab)
         self.chapters_status_label.setWordWrap(True)
-        self.chapters_status_label.setStyleSheet(f"color: {PALETTE.text_secondary};")
+        set_secondary_text(self.chapters_status_label)
         ch_layout.addWidget(self.chapters_status_label)
 
         self.chapters_host = QWidget(chapters_tab)
@@ -491,7 +495,7 @@ class MangaDetailInterface(ScrollArea):
                 )
 
             meta_lbl = CaptionLabel(_meta_text(initial_ch), card)
-            meta_lbl.setStyleSheet(f"color: {PALETTE.text_secondary};")
+            set_secondary_text(meta_lbl)
 
             variant_combo = ComboBox(card)
             variant_combo.setMinimumWidth(210)
