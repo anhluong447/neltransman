@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -16,6 +17,7 @@ from nelmantrans.domain.models import (
     DetectedBox,
     DetectedRegion,
     GlossaryEntry,
+    PageOcrResult,
     PageTranslationResult,
     TranslatedBox,
     TranslationContext,
@@ -160,3 +162,42 @@ class LibraryRepositoryPort(Protocol):
     def list_reading_history(self, limit: int = 50) -> tuple[ReadingProgress, ...]: ...
 
     def count_cached_pages(self, page_hashes: tuple[str, ...]) -> int: ...
+
+
+class OcrPort(Protocol):
+    """Recognizes source-language text across detected regions of a manga page."""
+
+    @property
+    def ocr_fingerprint(self) -> str: ...
+
+    def recognize_page(
+        self,
+        image_bytes: bytes,
+        regions: tuple[DetectedRegion, ...],
+        *,
+        page_hash: str = "",
+        source_language: str = "auto",
+        reading_direction: str = "rtl",
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> PageOcrResult: ...
+
+
+class OcrCachePort(Protocol):
+    """Caches page OCR results keyed by page + detector + OCR fingerprints."""
+
+    def get_ocr(
+        self,
+        page_hash: str,
+        *,
+        detector_fingerprint: str,
+        ocr_fingerprint: str,
+        source_language: str,
+    ) -> PageOcrResult | None: ...
+
+    def save_ocr(
+        self,
+        result: PageOcrResult,
+        *,
+        detector_fingerprint: str,
+        source_language: str,
+    ) -> None: ...

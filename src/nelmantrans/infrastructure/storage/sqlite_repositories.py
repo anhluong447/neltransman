@@ -18,7 +18,10 @@ from nelmantrans.domain.models import (
     DetectedBox,
     GlossaryCategory,
     GlossaryEntry,
+    OcrSegment,
+    PageOcrResult,
     PageTranslationResult,
+    RegionOcrResult,
     TextBoxType,
     TranslatedBox,
 )
@@ -106,9 +109,21 @@ CREATE TABLE IF NOT EXISTS series_preferences (
     series_id TEXT PRIMARY KEY,
     reading_direction TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS page_ocr_cache (
+    page_hash TEXT NOT NULL,
+    detector_fingerprint TEXT NOT NULL,
+    ocr_fingerprint TEXT NOT NULL,
+    source_language TEXT NOT NULL,
+    detected_language TEXT NOT NULL,
+    regions_json TEXT NOT NULL,
+    raw_segments_json TEXT NOT NULL,
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (page_hash, detector_fingerprint, ocr_fingerprint, source_language)
+);
 """
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 
 
 class SqliteMangaRepository:
@@ -214,6 +229,29 @@ class SqliteMangaRepository:
                         ALTER TABLE page_detections_v4 RENAME TO page_detections;
                         """
                     )
+            self._conn.execute("PRAGMA user_version = 4")
+            self._conn.commit()
+            version = 4
+
+        if version < 5:
+            with self._transaction("migration_v5"):
+                self._conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS page_ocr_cache (
+                        page_hash TEXT NOT NULL,
+                        detector_fingerprint TEXT NOT NULL,
+                        ocr_fingerprint TEXT NOT NULL,
+                        source_language TEXT NOT NULL,
+                        detected_language TEXT NOT NULL,
+                        regions_json TEXT NOT NULL,
+                        raw_segments_json TEXT NOT NULL,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        PRIMARY KEY (
+                            page_hash, detector_fingerprint, ocr_fingerprint, source_language
+                        )
+                    )
+                    """
+                )
             self._conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
             self._conn.commit()
 
@@ -729,6 +767,142 @@ class SqliteMangaRepository:
             )
             row = self._conn.execute(sql, page_hashes).fetchone()
         return int(row["cnt"]) if row is not None else 0
+
+    def get_ocr(
+        self,
+        page_hash: str,
+        *,
+        detector_fingerprint: str,
+        ocr_fingerprint: str,
+        source_language: str,
+    ) -> PageOcrResult | None:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM page_ocr_cache
+                WHERE page_hash = ?
+                  AND detector_fingerprint = ?
+                  AND ocr_fingerprint = ?
+                  AND source_language = ?
+                """,
+                (page_hash, detector_fingerprint, ocr_fingerprint, source_language),
+            ).fetchone()
+        if row is None:
+            return None
+
+        def _dec_seg(item: dict) -> OcrSegment:
+            return OcrSegment(
+                text=str(item["text"]),
+                bbox=BoundingBox(
+                    x=int(item["x"]),
+                    y=int(item["y"]),
+                    width=int(item["width"]),
+                    height=int(item["height"]),
+                ),
+                rotation_rad=float(item.get("rotation_rad", 0.0)),
+                writing_direction=int(item.get("writing_direction", 0)),
+                confidence=float(item.get("confidence", 1.0)),
+            )
+
+        regions = tuple(
+            RegionOcrResult(
+                region_id=str(r["region_id"]),
+                raw_text=str(r["raw_text"]),
+                detected_language=str(r.get("detected_language", "")),
+                status=str(r.get("status", "ok")),
+                segments=tuple(_dec_seg(s) for s in r.get("segments", ())),
+            )
+            for r in json.loads(row["regions_json"])
+        )
+        raw_segments = tuple(_dec_seg(s) for s in json.loads(row["raw_segments_json"]))
+        return PageOcrResult(
+            page_hash=str(row["page_hash"]),
+            ocr_fingerprint=str(row["ocr_fingerprint"]),
+            detected_language=str(row["detected_language"]),
+            regions=regions,
+            raw_segments=raw_segments,
+        )
+
+    def save_ocr(
+        self,
+        result: PageOcrResult,
+        *,
+        detector_fingerprint: str,
+        source_language: str,
+    ) -> None:
+        def _enc_seg(s: OcrSegment) -> dict:
+            return {
+                "text": s.text,
+                "x": s.bbox.x,
+                "y": s.bbox.y,
+                "width": s.bbox.width,
+                "height": s.bbox.height,
+                "rotation_rad": s.rotation_rad,
+                "writing_direction": s.writing_direction,
+                "confidence": s.confidence,
+            }
+
+        regions_json = json.dumps(
+            [
+                {
+                    "region_id": r.region_id,
+                    "raw_text": r.raw_text,
+                    "detected_language": r.detected_language,
+                    "status": r.status,
+                    "segments": [_enc_seg(s) for s in r.segments],
+                }
+                for r in result.regions
+            ],
+            ensure_ascii=False,
+        )
+        raw_segments_json = json.dumps(
+            [_enc_seg(s) for s in result.raw_segments],
+            ensure_ascii=False,
+        )
+        with self._lock:
+            with self._transaction("save_ocr"):
+                self._conn.execute(
+                    """
+                    INSERT INTO page_ocr_cache (
+                        page_hash, detector_fingerprint, ocr_fingerprint, source_language,
+                        detected_language, regions_json, raw_segments_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(
+                        page_hash, detector_fingerprint, ocr_fingerprint, source_language
+                    ) DO UPDATE SET
+                        detected_language = excluded.detected_language,
+                        regions_json = excluded.regions_json,
+                        raw_segments_json = excluded.raw_segments_json,
+                        updated_at = CURRENT_TIMESTAMP
+                    """,
+                    (
+                        result.page_hash,
+                        detector_fingerprint,
+                        result.ocr_fingerprint,
+                        source_language,
+                        result.detected_language,
+                        regions_json,
+                        raw_segments_json,
+                    ),
+                )
+
+    def prune_ocr_cache(self, max_rows: int = 1000) -> int:
+        keep = max(0, int(max_rows))
+        with self._lock:
+            with self._transaction("prune_ocr_cache"):
+                cur = self._conn.execute(
+                    """
+                    DELETE FROM page_ocr_cache
+                    WHERE rowid NOT IN (
+                        SELECT rowid FROM page_ocr_cache
+                        ORDER BY updated_at DESC, rowid DESC
+                        LIMIT ?
+                    )
+                    """,
+                    (keep,),
+                )
+                return int(cur.rowcount or 0)
 
     def close(self) -> None:
         with self._lock:
