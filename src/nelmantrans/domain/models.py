@@ -120,6 +120,24 @@ class PageTranslationResult:
     source_language: str = "auto"
     reading_direction: str = "rtl"
     status: str = "complete"
+    backend: str = "agy_cli"
+
+
+class TranslationBackend(StrEnum):
+    """Supported translation execution backends."""
+
+    AGY_CLI = "agy_cli"
+    OCR_GEMINI_API = "ocr_gemini_api"
+
+
+@dataclass(frozen=True)
+class OcrTranslationInput:
+    """Single OCR-extracted region handed to a text-only translator."""
+
+    box_id: int
+    region_id: str
+    src: str
+    box_type: TextBoxType = TextBoxType.DIALOGUE
 
 
 @dataclass(frozen=True)

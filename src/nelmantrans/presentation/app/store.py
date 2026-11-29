@@ -84,6 +84,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         settings_saver: Callable[[AppSettings], None] | None = None,
         direction_getter: Callable[[str], str | None] | None = None,
         direction_saver: Callable[[str, str], None] | None = None,
+        on_backend_changed: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__(
             initial_state=initial_state or AppState(),
@@ -99,6 +100,8 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         self._settings_saver = settings_saver
         self._direction_getter = direction_getter
         self._direction_saver = direction_saver
+        self._on_backend_changed = on_backend_changed
+        self._last_backend = self.state.settings.translation_backend
         self._executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="app_io")
         self._persistence_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="local_persistence"
@@ -344,6 +347,10 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         if isinstance(effect, SaveSettingsEffect):
             settings_obj = effect.settings
             if isinstance(settings_obj, AppSettings):
+                if settings_obj.translation_backend != self._last_backend:
+                    self._last_backend = settings_obj.translation_backend
+                    if self._on_backend_changed is not None:
+                        self._on_backend_changed(settings_obj.translation_backend)
                 self._reader_store.dispatch(
                     SetPreferHighQualityIntent(settings_obj.prefer_high_quality)
                 )

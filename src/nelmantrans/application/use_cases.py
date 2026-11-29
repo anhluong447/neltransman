@@ -15,20 +15,26 @@ from nelmantrans.application.dtos import PageInput, TranslatedPageArtifact
 from nelmantrans.domain.models import (
     BatchTranslationItem,
     GlossaryEntry,
+    OcrTranslationInput,
     PageTranslationResult,
+    TranslationBackend,
     TranslationContext,
 )
 from nelmantrans.domain.ports import (
     DetectionCachePort,
     DetectionOutput,
     GlossaryRepositoryPort,
+    OcrCachePort,
+    OcrPort,
     PageRendererPort,
     PageTranslatorPort,
     SomAnnotatorPort,
     TextDetectorPort,
+    TextTranslatorPort,
     TranslationCachePort,
 )
 from nelmantrans.domain.reading_order import resolve_reading_order
+from nelmantrans.domain.region_fusion import fuse_regions
 
 PIPELINE_VERSION = 4
 _LOG = logging.getLogger(__name__)
@@ -94,8 +100,24 @@ def _cleanup_som(path: Path) -> None:
         log_event(_LOG, "pipeline.som_cleanup_failed", level=logging.WARNING, exc_info=True)
 
 
+def _lookup_cached_translation(
+    translation_cache: TranslationCachePort,
+    page_hash: str,
+    backend: str,
+) -> PageTranslationResult | None:
+    try:
+        cached = translation_cache.get_translation(page_hash, backend=backend)  # type: ignore[call-arg]
+    except TypeError:
+        cached = translation_cache.get_translation(page_hash)
+    if cached is None:
+        return None
+    if getattr(cached, "backend", "agy_cli") != backend:
+        return None
+    return cached
+
+
 class TranslatePageUseCase:
-    """Detect text, translate via PageTranslatorPort with cache/context, and render Vietnamese."""
+    """Detect text, translate via active backend (AGY CLI or Lens+Gemini), and render."""
 
     def __init__(
         self,
@@ -107,6 +129,10 @@ class TranslatePageUseCase:
         translation_cache: TranslationCachePort,
         glossary_repo: GlossaryRepositoryPort,
         detection_cache: DetectionCachePort | None = None,
+        ocr_port: OcrPort | None = None,
+        ocr_cache: OcrCachePort | None = None,
+        text_translator: TextTranslatorPort | None = None,
+        backend_provider: Callable[[], str] | None = None,
     ) -> None:
         self._detector = detector
         self._som_annotator = som_annotator
@@ -115,10 +141,25 @@ class TranslatePageUseCase:
         self._translation_cache = translation_cache
         self._glossary_repo = glossary_repo
         self._detection_cache = detection_cache
+        self._ocr_port = ocr_port
+        self._ocr_cache = ocr_cache
+        self._text_translator = text_translator
+        self._backend_provider = backend_provider
+
+    def _active_backend(self) -> str:
+        if self._backend_provider is None:
+            return TranslationBackend.AGY_CLI.value
+        val = (self._backend_provider() or "").strip().lower()
+        if val == TranslationBackend.OCR_GEMINI_API.value:
+            return TranslationBackend.OCR_GEMINI_API.value
+        return TranslationBackend.AGY_CLI.value
 
     def _cached(self, page: PageInput, high_quality: bool) -> PageTranslationResult | None:
+        backend = self._active_backend()
         with _stage("lookup_translation"):
-            cached = self._translation_cache.get_translation(page.resolved_hash())
+            cached = _lookup_cached_translation(
+                self._translation_cache, page.resolved_hash(), backend
+            )
         if (
             cached is not None and cached.status == "complete"
             and cached.pipeline_version == PIPELINE_VERSION
@@ -126,10 +167,12 @@ class TranslatePageUseCase:
             and cached.source_language == page.source_language
             and (not high_quality or cached.model_tier == "hq")
         ):
-            log_event(_LOG, "cache.translation", cache_status="hit", from_cache=True)
+            log_event(
+                _LOG, "cache.translation", cache_status="hit", from_cache=True, backend=backend
+            )
             return cached
         log_event(
-            _LOG, "cache.translation",
+            _LOG, "cache.translation", backend=backend,
             cache_status=cached.status if cached and cached.status != "complete" else
             ("incompatible" if cached else "miss"),
         )
@@ -194,7 +237,7 @@ class TranslatePageUseCase:
             page_hash=page_hash, summary=self._glossary_repo.get_chapter_summary(page.chapter_id),
             model_used="none", pipeline_version=PIPELINE_VERSION, model_tier=tier,
             source_language=page.source_language, reading_direction=page.reading_direction,
-            status="complete",
+            status="complete", backend=self._active_backend(),
         )
         _check_cancelled(page)
         with _stage("save_translation"):
@@ -206,6 +249,7 @@ class TranslatePageUseCase:
     ) -> TranslatedPageArtifact:
         _check_cancelled(page)
         page_hash = page.resolved_hash()
+        backend = self._active_backend()
         if raw.page_hash != page_hash:
             raise ValueError("Translation returned a different page hash")
         if not raw.boxes and raw.warnings:
@@ -226,9 +270,10 @@ class TranslatePageUseCase:
             pipeline_version=PIPELINE_VERSION, model_tier=tier,
             source_language=page.source_language, reading_direction=page.reading_direction,
             status="partial" if partial else "complete",
+            backend=backend,
         )
         log_event(
-            _LOG, "pipeline.translation.validated", partial=partial,
+            _LOG, "pipeline.translation.validated", partial=partial, backend=backend,
             box_count=len(translation.boxes),
             missing_count=max(0, len(detection.boxes) - len(translation.boxes)),
         )
@@ -243,6 +288,84 @@ class TranslatePageUseCase:
             self._glossary_repo.save_chapter_summary(page.chapter_id, translation.summary)
         return TranslatedPageArtifact(page_hash, rendered, detection, translation)
 
+    def _translate_via_ocr_gemini(
+        self,
+        page: PageInput,
+        detection: DetectionOutput,
+        context: TranslationContext,
+        *,
+        high_quality: bool,
+    ) -> PageTranslationResult:
+        if self._ocr_port is None or self._text_translator is None:
+            raise RuntimeError(
+                "Phương thức Google Lens OCR + Gemini API chưa được cấu hình sẵn sàng."
+            )
+        page_hash = page.resolved_hash()
+        det_fp = str(
+            getattr(detection, "detector_fingerprint", "")
+            or getattr(self._detector, "detector_fingerprint", "")
+            or ""
+        )
+        ocr_fp = str(getattr(self._ocr_port, "ocr_fingerprint", "") or "")
+        regions = fuse_regions(detection.boxes, reading_direction=page.reading_direction)
+
+        cached_ocr = None
+        if self._ocr_cache is not None:
+            with _stage("lookup_ocr"):
+                cached_ocr = self._ocr_cache.get_ocr(
+                    page_hash,
+                    detector_fingerprint=det_fp,
+                    ocr_fingerprint=ocr_fp,
+                    source_language=page.source_language,
+                )
+
+        if cached_ocr is not None:
+            log_event(_LOG, "cache.ocr", cache_status="hit")
+            page_ocr = cached_ocr
+        else:
+            log_event(_LOG, "cache.ocr", cache_status="miss")
+            _check_cancelled(page)
+            with _stage("ocr"):
+                page_ocr = self._ocr_port.recognize_page(
+                    page.image_bytes,
+                    regions,
+                    page_hash=page_hash,
+                    source_language=page.source_language,
+                    reading_direction=page.reading_direction,
+                    is_cancelled=page.is_cancelled,
+                )
+            _check_cancelled(page)
+            if self._ocr_cache is not None:
+                with _stage("save_ocr"):
+                    self._ocr_cache.save_ocr(
+                        page_ocr,
+                        detector_fingerprint=det_fp,
+                        source_language=page.source_language,
+                    )
+
+        by_region_id = {r.region_id: r for r in page_ocr.regions}
+        items: list[OcrTranslationInput] = []
+        for det_box, reg in zip(detection.boxes, regions, strict=False):
+            ocr_reg = by_region_id.get(reg.region_id)
+            src_text = ocr_reg.raw_text.strip() if ocr_reg is not None else ""
+            items.append(
+                OcrTranslationInput(
+                    box_id=det_box.id,
+                    region_id=reg.region_id,
+                    src=src_text,
+                    box_type=det_box.box_type,
+                )
+            )
+
+        _check_cancelled(page)
+        with _stage("translate_gemini"):
+            return self._text_translator.translate_regions(
+                tuple(items),
+                context,
+                page_hash,
+                high_quality=high_quality,
+            )
+
     def execute(
         self,
         page: PageInput,
@@ -253,13 +376,16 @@ class TranslatePageUseCase:
         _check_cancelled(page)
         page_hash = page.resolved_hash()
         tier = "hq" if high_quality else "live"
+        backend = self._active_backend()
         log_event(
             _LOG, "pipeline.page.started", source_language=page.source_language,
-            reading_direction=page.reading_direction, model_tier=tier,
+            reading_direction=page.reading_direction, model_tier=tier, backend=backend,
         )
         cached = None
         if force_retranslate:
-            log_event(_LOG, "cache.translation", cache_status="bypassed", force=True)
+            log_event(
+                _LOG, "cache.translation", cache_status="bypassed", force=True, backend=backend
+            )
         else:
             cached = self._cached(page, high_quality)
         detection = self._detect(page)
@@ -269,6 +395,13 @@ class TranslatePageUseCase:
         if not detection.boxes:
             return self._no_text(page, detection, tier)
         context = self._context(page)
+
+        if backend == TranslationBackend.OCR_GEMINI_API.value:
+            raw = self._translate_via_ocr_gemini(
+                page, detection, context, high_quality=high_quality
+            )
+            return self._finish(page, detection, raw, tier)
+
         path = self._annotate(page, detection)
         try:
             _check_cancelled(page)
@@ -307,6 +440,10 @@ class TranslateBatchUseCase:
         translation_cache: TranslationCachePort,
         glossary_repo: GlossaryRepositoryPort,
         detection_cache: DetectionCachePort | None = None,
+        ocr_port: OcrPort | None = None,
+        ocr_cache: OcrCachePort | None = None,
+        text_translator: TextTranslatorPort | None = None,
+        backend_provider: Callable[[], str] | None = None,
     ) -> None:
         self._single = TranslatePageUseCase(
             detector=detector,
@@ -316,6 +453,10 @@ class TranslateBatchUseCase:
             translation_cache=translation_cache,
             glossary_repo=glossary_repo,
             detection_cache=detection_cache,
+            ocr_port=ocr_port,
+            ocr_cache=ocr_cache,
+            text_translator=text_translator,
+            backend_provider=backend_provider,
         )
 
     @classmethod
@@ -330,6 +471,10 @@ class TranslateBatchUseCase:
             translation_cache=single._translation_cache,
             glossary_repo=single._glossary_repo,
             detection_cache=single._detection_cache,
+            ocr_port=single._ocr_port,
+            ocr_cache=single._ocr_cache,
+            text_translator=single._text_translator,
+            backend_provider=single._backend_provider,
         )
 
     def _prepare_page(
@@ -409,6 +554,43 @@ class TranslateBatchUseCase:
         on_page_done: Callable[[int, TranslatedPageArtifact], None] | None = None,
     ) -> tuple[TranslatedPageArtifact, ...]:
         tier = "hq" if high_quality else "live"
+        if self._single._active_backend() == TranslationBackend.OCR_GEMINI_API.value:
+            seq_out: list[TranslatedPageArtifact] = []
+            recent_lines: list[str] = []
+            for page in pages:
+                with _page_diagnostics(page):
+                    _check_cancelled(page)
+                    enriched = (
+                        replace(page, recent_lines=tuple(recent_lines[-8:]))
+                        if recent_lines and not page.recent_lines
+                        else page
+                    )
+                    try:
+                        art = self._single.execute(
+                            enriched,
+                            force_retranslate=force_retranslate,
+                            high_quality=high_quality,
+                        )
+                    except CancelledError:
+                        raise
+                    except Exception:
+                        log_event(
+                            _LOG,
+                            "pipeline.page.failed",
+                            level=logging.WARNING,
+                            operation="ocr_gemini",
+                            exc_info=True,
+                        )
+                        art = self._failed_page(page, "translation")
+                    if art.translation.boxes:
+                        for tb in art.translation.boxes[-4:]:
+                            if tb.vi.strip():
+                                recent_lines.append(tb.vi.strip())
+                    seq_out.append(art)
+                    if on_page_done is not None:
+                        on_page_done(page.page_index, art)
+            return tuple(seq_out)
+
         artifacts: dict[int, TranslatedPageArtifact] = {}
         pending: list[_PreparedPage] = []
 
@@ -514,11 +696,13 @@ class EditBoxTranslationUseCase:
         renderer: PageRendererPort,
         translation_cache: TranslationCachePort,
         detection_cache: DetectionCachePort | None = None,
+        backend_provider: Callable[[], str] | None = None,
     ) -> None:
         self._detector = detector
         self._renderer = renderer
         self._translation_cache = translation_cache
         self._detection_cache = detection_cache
+        self._backend_provider = backend_provider
 
     def execute(
         self,
@@ -529,7 +713,12 @@ class EditBoxTranslationUseCase:
         new_vi_text: str,
         reading_direction: str | None = None,
     ) -> TranslatedPageArtifact:
-        existing = self._translation_cache.get_translation(page_hash)
+        backend = (
+            self._backend_provider()
+            if self._backend_provider is not None
+            else TranslationBackend.AGY_CLI.value
+        )
+        existing = _lookup_cached_translation(self._translation_cache, page_hash, backend)
         if existing is None:
             raise KeyError(f"Cannot edit box {box_id}: no cached translation for {page_hash}")
 

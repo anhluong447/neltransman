@@ -45,6 +45,7 @@ class AppSettings:
     theme_mode: ThemeMode = ThemeMode.DREAM
     default_reading_direction: str = "auto"
     reduce_motion: bool = False
+    translation_backend: str = "agy_cli"
 
 
 @dataclass(frozen=True)

@@ -32,7 +32,8 @@ _LOG = logging.getLogger(__name__)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS page_translations (
-    page_hash TEXT PRIMARY KEY,
+    page_hash TEXT NOT NULL,
+    backend TEXT NOT NULL DEFAULT 'agy_cli',
     boxes_json TEXT NOT NULL,
     summary TEXT NOT NULL,
     glossary_updates_json TEXT NOT NULL,
@@ -43,7 +44,8 @@ CREATE TABLE IF NOT EXISTS page_translations (
     source_language TEXT NOT NULL DEFAULT 'auto',
     reading_direction TEXT NOT NULL DEFAULT 'rtl',
     status TEXT NOT NULL DEFAULT 'complete',
-    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (page_hash, backend)
 );
 
 CREATE TABLE IF NOT EXISTS page_detections (
@@ -123,7 +125,7 @@ CREATE TABLE IF NOT EXISTS page_ocr_cache (
 );
 """
 
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 
 class SqliteMangaRepository:
@@ -252,14 +254,57 @@ class SqliteMangaRepository:
                     )
                     """
                 )
+            self._conn.execute("PRAGMA user_version = 5")
+            self._conn.commit()
+            version = 5
+
+        if version < 6:
+            with self._transaction("migration_v6"):
+                tr_cols = self._column_names("page_translations")
+                if "backend" not in tr_cols:
+                    updated_expr = "updated_at" if "updated_at" in tr_cols else "CURRENT_TIMESTAMP"
+                    self._conn.executescript(
+                        f"""
+                        CREATE TABLE page_translations_v6 (
+                            page_hash TEXT NOT NULL,
+                            backend TEXT NOT NULL DEFAULT 'agy_cli',
+                            boxes_json TEXT NOT NULL,
+                            summary TEXT NOT NULL,
+                            glossary_updates_json TEXT NOT NULL,
+                            model_used TEXT NOT NULL,
+                            warnings_json TEXT NOT NULL,
+                            pipeline_version INTEGER NOT NULL DEFAULT 1,
+                            model_tier TEXT NOT NULL DEFAULT 'live',
+                            source_language TEXT NOT NULL DEFAULT 'auto',
+                            reading_direction TEXT NOT NULL DEFAULT 'rtl',
+                            status TEXT NOT NULL DEFAULT 'complete',
+                            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                            PRIMARY KEY (page_hash, backend)
+                        );
+                        INSERT INTO page_translations_v6 (
+                            page_hash, backend, boxes_json, summary, glossary_updates_json,
+                            model_used, warnings_json, pipeline_version, model_tier,
+                            source_language, reading_direction, status, updated_at
+                        )
+                        SELECT
+                            page_hash, 'agy_cli', boxes_json, summary, glossary_updates_json,
+                            model_used, warnings_json, pipeline_version, model_tier,
+                            source_language, reading_direction, status, {updated_expr}
+                        FROM page_translations;
+                        DROP TABLE page_translations;
+                        ALTER TABLE page_translations_v6 RENAME TO page_translations;
+                        """
+                    )
             self._conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
             self._conn.commit()
 
-    def get_translation(self, page_hash: str) -> PageTranslationResult | None:
+    def get_translation(
+        self, page_hash: str, *, backend: str = "agy_cli"
+    ) -> PageTranslationResult | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM page_translations WHERE page_hash = ?",
-                (page_hash,),
+                "SELECT * FROM page_translations WHERE page_hash = ? AND backend = ?",
+                (page_hash, backend),
             ).fetchone()
 
         if row is None:
@@ -302,6 +347,7 @@ class SqliteMangaRepository:
                 str(row["reading_direction"]) if "reading_direction" in row_keys else "rtl"
             ),
             status=str(row["status"]) if "status" in row_keys else "complete",
+            backend=str(row["backend"]) if "backend" in row_keys else "agy_cli",
         )
 
     def save_translation(self, result: PageTranslationResult) -> None:
@@ -337,12 +383,12 @@ class SqliteMangaRepository:
                 self._conn.execute(
                     """
                     INSERT INTO page_translations (
-                        page_hash, boxes_json, summary, glossary_updates_json, model_used,
-                        warnings_json, pipeline_version, model_tier, source_language,
-                        reading_direction, status
+                        page_hash, backend, boxes_json, summary, glossary_updates_json,
+                        model_used, warnings_json, pipeline_version, model_tier,
+                        source_language, reading_direction, status
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(page_hash) DO UPDATE SET
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(page_hash, backend) DO UPDATE SET
                         boxes_json = excluded.boxes_json,
                         summary = excluded.summary,
                         glossary_updates_json = excluded.glossary_updates_json,
@@ -357,6 +403,7 @@ class SqliteMangaRepository:
                     """,
                     (
                         result.page_hash,
+                        result.backend or "agy_cli",
                         boxes_json,
                         result.summary,
                         glossary_json,
@@ -762,7 +809,7 @@ class SqliteMangaRepository:
         placeholders = ",".join("?" for _ in page_hashes)
         with self._lock:
             sql = (
-                "SELECT COUNT(*) AS cnt FROM page_translations "
+                "SELECT COUNT(DISTINCT page_hash) AS cnt FROM page_translations "
                 f"WHERE page_hash IN ({placeholders})"
             )
             row = self._conn.execute(sql, page_hashes).fetchone()
