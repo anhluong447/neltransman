@@ -197,16 +197,14 @@ def test_app_store_backend_switch_invokes_on_backend_changed_callback() -> None:
         on_backend_changed=switches.append,
     )
     try:
-        app.dispatch(
-            UpdateSettingsIntent(AppSettings(translation_backend="ocr_gemini_api"))
-        )
-        assert switches == ["ocr_gemini_api"]
-        # Re-saving the same backend does not spuriously cancel active work
-        app.dispatch(
-            UpdateSettingsIntent(AppSettings(translation_backend="ocr_gemini_api"))
-        )
-        assert switches == ["ocr_gemini_api"]
         app.dispatch(UpdateSettingsIntent(AppSettings(translation_backend="agy_cli")))
-        assert switches == ["ocr_gemini_api", "agy_cli"]
+        assert switches == ["agy_cli"]
+        # Re-saving the same backend does not spuriously cancel active work
+        app.dispatch(UpdateSettingsIntent(AppSettings(translation_backend="agy_cli")))
+        assert switches == ["agy_cli"]
+        app.dispatch(
+            UpdateSettingsIntent(AppSettings(translation_backend="ocr_gemini_api"))
+        )
+        assert switches == ["agy_cli", "ocr_gemini_api"]
     finally:
         app.shutdown()

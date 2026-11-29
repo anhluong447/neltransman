@@ -57,6 +57,7 @@ from nelmantrans.presentation.app.state import AppScreen, AppSettings, AppState
 from nelmantrans.presentation.mvi import Store
 from nelmantrans.presentation.reader.intents import (
     LoadChapterIntent,
+    SetBatchSizeIntent,
     SetPreferHighQualityIntent,
     SwitchModeIntent,
     UnloadChapterIntent,
@@ -85,6 +86,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         direction_getter: Callable[[str], str | None] | None = None,
         direction_saver: Callable[[str, str], None] | None = None,
         on_backend_changed: Callable[[str], None] | None = None,
+        on_ocr_batch_size_changed: Callable[[int], None] | None = None,
     ) -> None:
         super().__init__(
             initial_state=initial_state or AppState(),
@@ -101,7 +103,9 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         self._direction_getter = direction_getter
         self._direction_saver = direction_saver
         self._on_backend_changed = on_backend_changed
+        self._on_ocr_batch_size_changed = on_ocr_batch_size_changed
         self._last_backend = self.state.settings.translation_backend
+        self._last_ocr_batch_size = self.state.settings.ocr_gemini_batch_size
         self._executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="app_io")
         self._persistence_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="local_persistence"
@@ -351,9 +355,19 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     self._last_backend = settings_obj.translation_backend
                     if self._on_backend_changed is not None:
                         self._on_backend_changed(settings_obj.translation_backend)
+                if settings_obj.ocr_gemini_batch_size != self._last_ocr_batch_size:
+                    self._last_ocr_batch_size = settings_obj.ocr_gemini_batch_size
+                    if self._on_ocr_batch_size_changed is not None:
+                        self._on_ocr_batch_size_changed(settings_obj.ocr_gemini_batch_size)
+                effective_batch = (
+                    settings_obj.ocr_gemini_batch_size
+                    if settings_obj.translation_backend == "ocr_gemini_api"
+                    else 5
+                )
                 self._reader_store.dispatch(
                     SetPreferHighQualityIntent(settings_obj.prefer_high_quality)
                 )
+                self._reader_store.dispatch(SetBatchSizeIntent(effective_batch))
                 save_settings = self._settings_saver
                 if save_settings is not None:
                     self._submit(
@@ -385,6 +399,11 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                 reading_direction=direction,
             )
             src_lang = effect.chapter.language.strip() or effect.fallback_source_language or "auto"
+            effective_batch = (
+                self.state.settings.ocr_gemini_batch_size
+                if self.state.settings.translation_backend == "ocr_gemini_api"
+                else 5
+            )
             self._reader_store.dispatch(
                 LoadChapterIntent(
                     series_id=series_id,
@@ -399,6 +418,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     prefer_high_quality=effect.prefer_high_quality,
                     page_errors=effect.page_errors,
                     pre_translated=effect.pre_translated,
+                    batch_size=effective_batch,
                 )
             )
             try:

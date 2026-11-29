@@ -24,6 +24,7 @@ class LoadChapterIntent:
     prefer_high_quality: bool | None = None
     page_errors: tuple[tuple[int, str], ...] = ()
     pre_translated: tuple[tuple[int, TranslatedPageArtifact], ...] = ()
+    batch_size: int | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +98,11 @@ class SetPreferHighQualityIntent:
 
 
 @dataclass(frozen=True)
+class SetBatchSizeIntent:
+    batch_size: int
+
+
+@dataclass(frozen=True)
 class EditBoxIntent:
     page_index: int
     box_id: int
@@ -153,6 +159,7 @@ type ReaderIntent = (
     | RetranslateCurrentPageIntent
     | RetranslatePageIntent
     | SetPreferHighQualityIntent
+    | SetBatchSizeIntent
     | EditBoxIntent
     | UpsertGlossaryIntent
     | PageTranslationCompletedIntent

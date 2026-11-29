@@ -7,11 +7,12 @@ import logging
 import time
 from collections.abc import Callable
 from concurrent.futures import CancelledError
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import httpx
 
 from nelmantrans.domain.models import (
+    BatchOcrPageInput,
     GlossaryEntry,
     OcrTranslationInput,
     PageTranslationResult,
@@ -42,6 +43,20 @@ _SYSTEM_PROMPT = (
     '{"boxes": [{"id": <int>, "type": "dialogue"|"sfx"|"narration", '
     '"src": "<original>", "vi": "<Vietnamese>"}], '
     '"summary": "<1-2 concise Vietnamese sentences updating chapter plot>", '
+    '"glossary_updates": [{"src": "...", "vi": "...", '
+    '"category": "character"|"place"|"term"|"other", "note": "..."}]}.'
+)
+
+_BATCH_SYSTEM_PROMPT = (
+    "You are an expert Vietnamese manga/comic translator translating consecutive pages "
+    "as one coherent scene. Maintain consistent character pronouns (xưng hô), tone, names, "
+    "and dialogue continuity across all pages. "
+    "NEVER alter, invent, drop, merge, or renumber `page_index` or box `id`. "
+    "Preserve source meaning faithfully without adding commentary. "
+    "Return ONLY valid JSON with exact keys: "
+    '{"pages": [{"page_index": <int>, "boxes": [{"id": <int>, '
+    '"type": "dialogue"|"sfx"|"narration", "src": "<original>", "vi": "<Vietnamese>"}]}], '
+    '"summary": "<1-2 concise Vietnamese sentences updating chapter plot across these pages>", '
     '"glossary_updates": [{"src": "...", "vi": "...", '
     '"category": "character"|"place"|"term"|"other", "note": "..."}]}.'
 )
@@ -124,6 +139,44 @@ def _build_user_payload(
     )
 
 
+def _build_batch_user_payload(
+    pages: tuple[tuple[BatchOcrPageInput, tuple[OcrTranslationInput, ...]], ...],
+    context: TranslationContext,
+    max_glossary: int,
+) -> str:
+    all_items = tuple(it for _page, non_empty in pages for it in non_empty)
+    relevant_glossary = _filter_relevant_glossary(context.glossary, all_items, max_glossary)
+    payload = {
+        "series_title": context.series_title,
+        "chapter_label": context.chapter_label,
+        "source_language": context.source_language,
+        "target_language": "vi",
+        "reading_direction": context.reading_direction,
+        "chapter_summary": context.chapter_summary,
+        "recent_dialogues": list(context.recent_lines[-8:]),
+        "glossary": [
+            {"src": g.src, "vi": g.vi, "category": g.category.value, "note": g.note}
+            for g in relevant_glossary
+        ],
+        "pages": [
+            {
+                "page_index": page.page_index,
+                "regions": [
+                    {"id": it.box_id, "type": it.box_type.value, "src": it.src}
+                    for it in non_empty
+                ],
+            }
+            for page, non_empty in pages
+        ],
+    }
+    return (
+        "Translate every region of every page in `pages` into natural Vietnamese. "
+        "Keep every `page_index`, box `id`, and original `src` exact. "
+        "Return ONLY the JSON object.\n"
+        + json.dumps(payload, ensure_ascii=False)
+    )
+
+
 def _parse_retry_after(header_val: str | None) -> float | None:
     if not header_val:
         return None
@@ -197,14 +250,16 @@ class GeminiApiTranslator:
         model: str,
         user_content: str,
         *,
+        system_prompt: str = _SYSTEM_PROMPT,
         max_tokens: int | None = None,
+        timeout_seconds: float | None = None,
     ) -> str:
         body: dict[str, object] = {
             "model": model,
             "temperature": self._config.temperature,
             "response_format": {"type": "json_object"},
             "messages": [
-                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
             ],
         }
@@ -219,7 +274,7 @@ class GeminiApiTranslator:
                     "Content-Type": "application/json",
                 },
                 json=body,
-                timeout=self._config.timeout_seconds,
+                timeout=timeout_seconds or self._config.timeout_seconds,
             )
         except httpx.HTTPError as exc:
             raise RotatorCallError(
@@ -358,6 +413,179 @@ class GeminiApiTranslator:
             boxes=len(rot_result.value.boxes),
         )
         return rot_result.value
+
+    def translate_batch_regions(
+        self,
+        pages: tuple[BatchOcrPageInput, ...],
+        context: TranslationContext,
+        *,
+        high_quality: bool = False,
+    ) -> dict[int, PageTranslationResult]:
+        """Translate 2..5 consecutive OCR-extracted pages in one coherent Gemini request."""
+        if context.is_cancelled is not None and context.is_cancelled():
+            raise CancelledError("Gemini batch translation cancelled")
+        if not pages:
+            return {}
+
+        results: dict[int, PageTranslationResult] = {}
+        active_pages: list[tuple[BatchOcrPageInput, tuple[OcrTranslationInput, ...]]] = []
+        for page in pages:
+            non_empty = tuple(it for it in page.items if it.src.strip())
+            if not non_empty:
+                results[page.page_index] = PageTranslationResult(
+                    page_hash=page.page_hash,
+                    boxes=(),
+                    summary=context.chapter_summary,
+                    model_used="none",
+                    status="partial" if page.items else "complete",
+                    backend=TranslationBackend.OCR_GEMINI_API.value,
+                )
+            else:
+                active_pages.append((page, non_empty))
+
+        if not active_pages:
+            return results
+
+        if len(active_pages) == 1:
+            only_page, _ = active_pages[0]
+            single_ctx = replace(context, page_index=only_page.page_index)
+            results[only_page.page_index] = self.translate_regions(
+                only_page.items,
+                single_ctx,
+                only_page.page_hash,
+                high_quality=high_quality,
+            )
+            return results
+
+        active_tuple = tuple(active_pages)
+        user_prompt = _build_batch_user_payload(
+            active_tuple, context, self._config.max_glossary_entries
+        )
+        batch_timeout = max(self._config.timeout_seconds, 45.0)
+        last_active_idx = active_tuple[-1][0].page_index
+
+        def _attempt(api_key: str, model: str) -> dict[int, PageTranslationResult]:
+            raw_text = self._call_chat_completions(
+                api_key,
+                model,
+                user_prompt,
+                system_prompt=_BATCH_SYSTEM_PROMPT,
+                timeout_seconds=batch_timeout,
+            )
+            try:
+                parsed_json = extract_json_from_text(raw_text)
+            except Exception as exc:
+                raise RotatorCallError(
+                    f"Invalid JSON from model: {exc}",
+                    category="format",
+                    status_code=200,
+                ) from exc
+            if not isinstance(parsed_json, dict) or not isinstance(parsed_json.get("pages"), list):
+                raise RotatorCallError(
+                    "Model batch JSON missing 'pages' list",
+                    category="format",
+                    status_code=200,
+                )
+
+            raw_by_page: dict[int, list[object]] = {}
+            for entry in parsed_json["pages"]:
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    p_idx = int(entry.get("page_index"))
+                except (TypeError, ValueError):
+                    continue
+                boxes_list = entry.get("boxes")
+                if isinstance(boxes_list, list):
+                    raw_by_page[p_idx] = boxes_list
+
+            batch_summary = str(parsed_json.get("summary") or "").strip()
+            batch_glossary = parsed_json.get("glossary_updates")
+            if not isinstance(batch_glossary, list):
+                batch_glossary = []
+
+            parsed_pages: dict[int, PageTranslationResult] = {}
+            for page, non_empty in active_tuple:
+                raw_boxes = raw_by_page.get(page.page_index)
+                if not raw_boxes:
+                    continue
+                expected_ids = tuple(it.box_id for it in non_empty)
+                src_by_id = {it.box_id: it.src for it in non_empty}
+                type_by_id = {it.box_id: it.box_type for it in non_empty}
+                page_payload: dict[str, object] = {
+                    "boxes": raw_boxes,
+                    "summary": batch_summary if page.page_index == last_active_idx else "",
+                    "glossary_updates": (
+                        batch_glossary if page.page_index == last_active_idx else []
+                    ),
+                }
+                validated = parse_translation_payload(
+                    page_payload,
+                    expected_box_ids=expected_ids,
+                    page_hash=page.page_hash,
+                    model_used=model,
+                )
+                if not validated.boxes:
+                    continue
+                preserved_boxes = tuple(
+                    TranslatedBox(
+                        id=b.id,
+                        box_type=(
+                            b.box_type
+                            if b.box_type != TextBoxType.UNKNOWN
+                            else type_by_id.get(b.id, TextBoxType.DIALOGUE)
+                        ),
+                        src=src_by_id.get(b.id, b.src),
+                        vi=b.vi,
+                    )
+                    for b in validated.boxes
+                )
+                missing_ocr = len(page.items) - len(non_empty)
+                all_warnings = list(validated.warnings)
+                if missing_ocr > 0:
+                    all_warnings.append(f"OCR empty for {missing_ocr} region(s)")
+                status = (
+                    "partial"
+                    if missing_ocr > 0 or validated.status == "partial"
+                    else "complete"
+                )
+                parsed_pages[page.page_index] = PageTranslationResult(
+                    page_hash=page.page_hash,
+                    boxes=preserved_boxes,
+                    summary=validated.summary,
+                    glossary_updates=validated.glossary_updates,
+                    model_used=model,
+                    warnings=tuple(all_warnings),
+                    status=status,
+                    backend=TranslationBackend.OCR_GEMINI_API.value,
+                )
+
+            if not parsed_pages:
+                raise RotatorCallError(
+                    "Model batch returned zero valid translated pages",
+                    category="format",
+                    status_code=200,
+                )
+            return parsed_pages
+
+        rot_result = self._rotator.execute(
+            _attempt,
+            high_quality=high_quality,
+            is_cancelled=context.is_cancelled,
+        )
+        results.update(rot_result.value)
+        log_event(
+            _LOG,
+            "translator.gemini.batch_translated",
+            level=logging.INFO,
+            model=rot_result.model,
+            masked_key=rot_result.masked_key,
+            attempts=rot_result.attempts,
+            rotations=rot_result.rotations,
+            requested_pages=len(active_tuple),
+            translated_pages=len(rot_result.value),
+        )
+        return results
 
     def test_connection(self) -> tuple[KeyConnectionProbe, ...]:
         """Probe each configured Gemini API key across priority models without exposing raw keys."""

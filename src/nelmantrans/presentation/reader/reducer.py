@@ -29,6 +29,7 @@ from nelmantrans.presentation.reader.intents import (
     ReaderIntent,
     RetranslateCurrentPageIntent,
     RetranslatePageIntent,
+    SetBatchSizeIntent,
     SetDisplayDirectionIntent,
     SetPeekOriginalIntent,
     SetPreferHighQualityIntent,
@@ -123,13 +124,14 @@ def _make_batch_effect(
 def _schedule_visible_and_prefetch(
     state: ReaderState,
     *,
-    batch_size: int = BATCH_SIZE,
+    batch_size: int | None = None,
     promote_visible: bool = False,
 ) -> tuple[ReaderState, tuple[ReaderEffect, ...]]:
-    """Keep the current 5-page batch HIGH priority and quietly roll the next 5-page batch."""
+    """Keep the current batch HIGH priority and quietly roll the next batch."""
     if not state.pages:
         return state, ()
 
+    effective_batch = max(1, batch_size if batch_size is not None else state.batch_size)
     effects: list[ReaderEffect] = []
     pages = list(state.pages)
     total = len(pages)
@@ -146,10 +148,10 @@ def _schedule_visible_and_prefetch(
         if queued:
             effects.append(PromotePagesEffect(state.chapter_id, state.chapter_generation, queued))
 
-    high_batch_ids = sorted({idx // batch_size for idx in visible_indices})
+    high_batch_ids = sorted({idx // effective_batch for idx in visible_indices})
     for b_idx in high_batch_ids:
-        start = b_idx * batch_size
-        end = min(total, start + batch_size)
+        start = b_idx * effective_batch
+        end = min(total, start + effective_batch)
         to_run: list[PageViewModel] = []
         for idx in range(start, end):
             p = pages[idx]
@@ -165,12 +167,12 @@ def _schedule_visible_and_prefetch(
         if to_run:
             effects.append(_make_batch_effect(state, to_run, priority=JobPriority.HIGH))
 
-    # Quietly prefetch the next unfinished 5-page batch so user never hits a stall
+    # Quietly prefetch the next unfinished batch so user never hits a stall
     start_after = max(high_batch_ids) + 1
-    num_batches = (total + batch_size - 1) // batch_size
+    num_batches = (total + effective_batch - 1) // effective_batch
     for b_idx in range(start_after, num_batches):
-        start = b_idx * batch_size
-        end = min(total, start + batch_size)
+        start = b_idx * effective_batch
+        end = min(total, start + effective_batch)
         batch_slice = pages[start:end]
         if all(p.status == PageStatus.READY for p in batch_slice):
             continue
@@ -246,6 +248,7 @@ def reduce_reader(
         return ReaderState(
             chapter_generation=generation, prefer_high_quality=state.prefer_high_quality,
             mode=state.mode, sidebar_open=state.sidebar_open, fullscreen=state.fullscreen,
+            batch_size=state.batch_size,
         ), (SwitchChapterSchedulerEffect("", generation),)
 
     if isinstance(intent, LoadChapterIntent):
@@ -291,6 +294,11 @@ def reduce_reader(
             if intent.prefer_high_quality is None
             else intent.prefer_high_quality
         )
+        resolved_batch_size = (
+            max(1, min(5, intent.batch_size))
+            if intent.batch_size is not None
+            else state.batch_size
+        )
         next_state = replace(
             state,
             series_id=intent.series_id,
@@ -301,6 +309,7 @@ def reduce_reader(
             source_language=intent.source_language,
             reading_direction=intent.reading_direction,
             prefer_high_quality=prefer_hq,
+            batch_size=resolved_batch_size,
             pages=pages,
             current_index=idx,
             peek_original=False,
@@ -377,6 +386,12 @@ def reduce_reader(
         if state.prefer_high_quality == intent.prefer_high_quality:
             return state, ()
         return replace(state, prefer_high_quality=intent.prefer_high_quality), ()
+
+    if isinstance(intent, SetBatchSizeIntent):
+        clamped = max(1, min(5, int(intent.batch_size)))
+        if state.batch_size == clamped:
+            return state, ()
+        return replace(state, batch_size=clamped), ()
 
     if isinstance(intent, RetranslateCurrentPageIntent):
         return _schedule_page_retranslate(state, state.current_index)

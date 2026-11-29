@@ -74,6 +74,7 @@ class ReaderState:
     original_selected: bool = False
     display_direction: str | None = None
     focus_mode: bool = False
+    batch_size: int = 5
 
     @property
     def viewing_original(self) -> bool:
