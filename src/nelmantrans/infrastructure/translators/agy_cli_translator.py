@@ -11,7 +11,9 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from collections.abc import Callable
+from concurrent.futures import CancelledError
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -149,30 +151,51 @@ class _StreamWorker:
         return self._proc.poll() is None
 
     def send_turn(
-        self, prompt: str, *, timeout_seconds: float
+        self, prompt: str, *, timeout_seconds: float,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> tuple[dict[str, Any], dict[str, int], float, float]:
-        if not self.is_alive or self._proc.stdin is None:
+        if is_cancelled is not None and is_cancelled():
+            raise CancelledError()
+        stdin = self._proc.stdin
+        if not self.is_alive or stdin is None:
             raise RuntimeError("agy stream worker is not running")
 
-        payload = {"event": "user", "message": {"content": prompt}}
         t0 = time.perf_counter()
-        try:
-            self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
-            self._proc.stdin.flush()
-        except OSError as exc:
-            raise RuntimeError(f"Failed writing prompt to agy stdin: {exc}") from exc
-
         deadline = time.monotonic() + timeout_seconds
-        result_obj: dict[str, Any] | None = None
+
+        def receive[T](events: queue.Queue[T]) -> T:
+            while True:
+                if is_cancelled is not None and is_cancelled():
+                    raise CancelledError()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"agy turn timed out after {timeout_seconds:.1f}s")
+                try:
+                    return events.get(
+                        timeout=min(remaining, 0.1) if is_cancelled is not None else remaining
+                    )
+                except queue.Empty:
+                    continue
+
+        write_done: queue.Queue[Exception | None] = queue.Queue(maxsize=1)
+
+        def write_prompt() -> None:
+            try:
+                payload = {"event": "user", "message": {"content": prompt}}
+                stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                stdin.flush()
+            except Exception as exc:
+                write_done.put(exc)
+            else:
+                write_done.put(None)
+
+        threading.Thread(target=write_prompt, name="agy_prompt_writer", daemon=True).start()
+        write_error = receive(write_done)
+        if write_error is not None:
+            raise RuntimeError("Failed writing prompt to agy stdin") from write_error
 
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"agy turn timed out after {timeout_seconds:.1f}s")
-            try:
-                raw_line = self._line_queue.get(timeout=remaining)
-            except queue.Empty as exc:
-                raise TimeoutError(f"agy turn timed out after {timeout_seconds:.1f}s") from exc
+            raw_line = receive(self._line_queue)
 
             if raw_line is None:
                 raise RuntimeError(
@@ -210,7 +233,12 @@ class _StreamWorker:
         self.turns_completed += 1
         return result_obj, delta_usage, wall_seconds, delta_cli
 
-    def close(self) -> None:
+    def close(self, *, abort: bool = False) -> None:
+        if abort and self._proc.poll() is None:
+            try:
+                self._proc.kill()
+            except OSError:
+                pass
         try:
             if self._proc.stdin and not self._proc.stdin.closed:
                 self._proc.stdin.close()
@@ -422,11 +450,13 @@ class AgyCliTranslator:
 
         return worker, reset_triggered
 
-    def _drop_worker(self, model: str, effort: str, *, schema_mode: str = "single") -> None:
+    def _drop_worker(
+        self, model: str, effort: str, *, schema_mode: str = "single", abort: bool = False,
+    ) -> None:
         key = (model, effort, schema_mode)
         worker = self._workers.pop(key, None)
         if worker is not None:
-            worker.close()
+            worker.close(abort=abort)
 
     def translate_page(
         self,
@@ -439,6 +469,8 @@ class AgyCliTranslator:
     ) -> PageTranslationResult:
         model = self._config.hq_model if high_quality else self._config.live_model
         effort = self._config.hq_effort if high_quality else self._config.live_effort
+        is_cancelled = context.is_cancelled
+        page_ref = {"page_index": context.page_index, "generation": context.generation}
 
         if not boxes:
             return PageTranslationResult(
@@ -461,6 +493,8 @@ class AgyCliTranslator:
             with self._lock:
                 last_exc: Exception | None = None
                 for attempt in range(2):
+                    if is_cancelled is not None and is_cancelled():
+                        raise CancelledError()
                     started = time.perf_counter()
                     try:
                         worker, reset_triggered = self._get_or_reset_worker(
@@ -470,15 +504,17 @@ class AgyCliTranslator:
                         log_event(
                             _LOG, "agy.worker.start_failed", level=logging.ERROR,
                             model=model, effort=effort, attempt=attempt + 1, exc_info=True,
+                            **page_ref,
                         )
                         raise
                     log_event(
                         _LOG, "agy.turn.started", attempt=attempt + 1, model=model,
-                        effort=effort, session_reused=not reset_triggered,
+                        effort=effort, session_reused=not reset_triggered, **page_ref,
                     )
                     try:
                         result_obj, delta_usage, wall_s, cli_s = worker.send_turn(
-                            prompt, timeout_seconds=self._config.turn_timeout_seconds
+                            prompt, timeout_seconds=self._config.turn_timeout_seconds,
+                            is_cancelled=is_cancelled,
                         )
                         self.last_metrics = TurnMetrics(
                             model=model,
@@ -520,9 +556,15 @@ class AgyCliTranslator:
                             output_tokens=usage.output_tokens,
                             thinking_tokens=usage.thinking_tokens,
                             selection="structured" if structured else "text",
-                            **worker.diagnostics(),
+                            **worker.diagnostics(), **page_ref,
                         )
                         return result
+                    except CancelledError:
+                        self._drop_worker(model, effort, schema_mode="single", abort=True)
+                        log_event(
+                            _LOG, "agy.turn.cancelled", model=model, effort=effort, **page_ref,
+                        )
+                        raise
                     except (RuntimeError, TimeoutError) as exc:
                         log_event(
                             _LOG, "agy.turn.failed", level=logging.WARNING, exc_info=True,
@@ -530,10 +572,10 @@ class AgyCliTranslator:
                             outcome="retry" if not attempt else "fallback",
                             reason="timeout" if isinstance(exc, TimeoutError) else "stream_error",
                             duration_ms=round((time.perf_counter() - started) * 1000, 2),
-                            **worker.diagnostics(),
+                            **worker.diagnostics(), **page_ref,
                         )
                         last_exc = exc
-                        self._drop_worker(model, effort, schema_mode="single")
+                        self._drop_worker(model, effort, schema_mode="single", abort=True)
                         if attempt == 1:
                             break
 
@@ -565,7 +607,7 @@ class AgyCliTranslator:
                 it.page_index: self.translate_page(
                     it.annotated_image_path,
                     it.boxes,
-                    context,
+                    replace(context, page_index=it.page_index, generation=it.generation),
                     it.page_hash,
                     high_quality=high_quality,
                 )
@@ -573,6 +615,7 @@ class AgyCliTranslator:
 
         model = self._config.hq_model if high_quality else self._config.live_model
         effort = self._config.hq_effort if high_quality else self._config.live_effort
+        is_cancelled = context.is_cancelled
         staged_entries: list[tuple[int, Path, tuple[DetectedBox, ...]]] = []
         temp_copies: list[Path] = []
         for it in items:
@@ -594,6 +637,8 @@ class AgyCliTranslator:
         try:
             with self._lock:
                 for attempt in range(2):
+                    if is_cancelled is not None and is_cancelled():
+                        raise CancelledError()
                     started = time.perf_counter()
                     try:
                         worker, reset_triggered = self._get_or_reset_worker(
@@ -611,7 +656,7 @@ class AgyCliTranslator:
                     )
                     try:
                         result_obj, delta_usage, wall_s, cli_s = worker.send_turn(
-                            prompt, timeout_seconds=batch_timeout
+                            prompt, timeout_seconds=batch_timeout, is_cancelled=is_cancelled,
                         )
                         self.last_metrics = TurnMetrics(
                             model=model,
@@ -639,6 +684,13 @@ class AgyCliTranslator:
                             completed_pages=sum(1 for r in results.values() if r.boxes),
                         )
                         break
+                    except CancelledError:
+                        self._drop_worker(model, effort, schema_mode="batch", abort=True)
+                        log_event(
+                            _LOG, "agy.batch.cancelled", model=model, effort=effort,
+                            page_count=len(items),
+                        )
+                        raise
                     except (RuntimeError, TimeoutError) as exc:
                         log_event(
                             _LOG, "agy.batch.failed", level=logging.WARNING, exc_info=True,
@@ -646,7 +698,7 @@ class AgyCliTranslator:
                             duration_ms=round((time.perf_counter() - started) * 1000, 2),
                         )
                         last_exc = exc
-                        self._drop_worker(model, effort, schema_mode="batch")
+                        self._drop_worker(model, effort, schema_mode="batch", abort=True)
                         if attempt == 1:
                             break
         finally:
@@ -667,17 +719,31 @@ class AgyCliTranslator:
                 for it in items
             }
 
-        # Fallback single-page retry ONLY for pages inside the batch that returned 0 boxes
+        # Retry only pages with no valid translated boxes.
         for it in items:
             cur = results.get(it.page_index)
-            if cur is None or not cur.boxes:
+            if cur is not None and cur.boxes:
+                continue
+            try:
                 results[it.page_index] = self.translate_page(
                     it.annotated_image_path,
                     it.boxes,
-                    context,
+                    replace(context, page_index=it.page_index, generation=it.generation),
                     it.page_hash,
                     high_quality=high_quality,
                 )
+            except CancelledError:
+                raise
+            except Exception:
+                log_event(
+                    _LOG, "agy.batch.page_fallback_failed", level=logging.WARNING, exc_info=True,
+                    page_index=it.page_index, generation=it.generation, model=model, effort=effort,
+                )
+                if cur is None or not cur.warnings:
+                    results[it.page_index] = PageTranslationResult(
+                        it.page_hash, model_used=model,
+                        warnings=("Single-page translation fallback failed.",), status="partial",
+                    )
         return results
 
     def close(self) -> None:

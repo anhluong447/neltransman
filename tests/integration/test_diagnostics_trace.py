@@ -55,7 +55,8 @@ def test_reader_logs_failed_box_edit_at_info(tmp_path):
     with start_diagnostics(tmp_path, "INFO", context_provider=get_diagnostic_context) as rt:
         reader = ReaderStore(
             scheduler=SimpleNamespace(
-                set_active_chapter=lambda _: None, submit=lambda *args, **kwargs: Future(),
+                set_active_chapter=lambda _, **kwargs: None,
+                submit=lambda *args, **kwargs: Future(),
             ),
             edit_box_use_case=SimpleNamespace(execute=failed_edit),
             glossary_use_case=SimpleNamespace(get_glossary=lambda _: ()),

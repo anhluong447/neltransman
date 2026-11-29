@@ -27,6 +27,11 @@ class LoadChapterIntent:
 
 
 @dataclass(frozen=True)
+class UnloadChapterIntent:
+    pass
+
+
+@dataclass(frozen=True)
 class NavigateToPageIntent:
     page_index: int
 
@@ -94,6 +99,7 @@ class PageTranslationCompletedIntent:
     artifact: TranslatedPageArtifact
     chapter_id: str = ""
     generation: int = 0
+    chapter_generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -102,11 +108,13 @@ class PageTranslationFailedIntent:
     error: str
     chapter_id: str = ""
     generation: int = 0
+    chapter_generation: int = 0
 
 
 @dataclass(frozen=True)
 class GlossaryLoadedIntent:
     entries: tuple[GlossaryEntry, ...]
+    chapter_generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -116,6 +124,7 @@ class DismissToastIntent:
 
 type ReaderIntent = (
     LoadChapterIntent
+    | UnloadChapterIntent
     | NavigateToPageIntent
     | NextPageIntent
     | PrevPageIntent

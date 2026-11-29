@@ -3,9 +3,25 @@
 from __future__ import annotations
 
 import sys
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+from threading import Event
+from time import monotonic, sleep
+from types import SimpleNamespace
 
-from nelmantrans.domain.models import BoundingBox, DetectedBox, TextBoxType, TranslationContext
+import pytest
+
+from nelmantrans.domain.models import (
+    BatchTranslationItem,
+    BoundingBox,
+    DetectedBox,
+    PageTranslationResult,
+    TextBoxType,
+    TranslatedBox,
+    TranslationContext,
+)
+from nelmantrans.infrastructure.translators import agy_cli_translator
 from nelmantrans.infrastructure.translators.agy_cli_translator import (
     AgyCliTranslator,
     AgyTranslatorConfig,
@@ -26,6 +42,12 @@ if hasattr(sys.stdout, "reconfigure"):
 mode = os.environ.get("FAKE_AGY_MODE", "normal")
 pid = os.getpid()
 
+if mode == "no_stdin":
+    with open(os.environ["FAKE_AGY_MARKER"], "w", encoding="utf-8") as f:
+        f.write("started")
+    time.sleep(4.0)
+    sys.exit(0)
+
 print(json.dumps({"event": "init", "init": {"pid": pid}}), flush=True)
 
 turn = 0
@@ -41,6 +63,13 @@ for line in sys.stdin:
     turn += 1
     msg = json.loads(line)
     prompt = msg["message"]["content"]
+
+    if mode == "slow_turn":
+        with open(os.environ["FAKE_AGY_MARKER"], "a", encoding="utf-8") as f:
+            f.write("turn" + chr(10))
+        time.sleep(2.5)
+        print(json.dumps({"event": "result", "result": {"status": "SUCCESS"}}), flush=True)
+        continue
 
     if mode == "hang_first" and turn == 1:
         mode = "normal"
@@ -244,3 +273,106 @@ def test_text_fence_fallback_and_timeout_recovery(tmp_path: Path, monkeypatch) -
             for row in rows if row.event == "agy.turn.finished"
         )
         assert "RẦM" not in (runtime.session_dir / "nelmantrans.jsonl").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_cancelling_turn_discards_worker_without_retry(tmp_path: Path, monkeypatch, batch) -> None:
+    marker = tmp_path / "turns"
+    monkeypatch.setenv("FAKE_AGY_MODE", "slow_turn")
+    monkeypatch.setenv("FAKE_AGY_MARKER", str(marker))
+    fake_cli, img, boxes, ctx = _make_sample_inputs(tmp_path)
+    cfg = AgyTranslatorConfig(
+        work_dir=tmp_path, turn_timeout_seconds=30, command=(sys.executable, str(fake_cli)),
+    )
+    cancelled = Event()
+    cancel_ctx = replace(ctx, is_cancelled=cancelled.is_set)
+    with AgyCliTranslator(cfg) as translator, ThreadPoolExecutor(max_workers=1) as executor:
+        if batch:
+            items = tuple(BatchTranslationItem(i, f"hash{i}", str(img), boxes) for i in range(2))
+            future = executor.submit(translator.translate_batch, items, cancel_ctx)
+        else:
+            future = executor.submit(translator.translate_page, str(img), boxes, cancel_ctx, "hash")
+        deadline = monotonic() + 3
+        while not marker.exists() and monotonic() < deadline:
+            sleep(0.01)
+        assert marker.exists()
+        cancelled.set()
+        with pytest.raises(CancelledError):
+            future.result(timeout=2)
+        assert marker.read_text(encoding="utf-8").splitlines() == ["turn"]
+
+        monkeypatch.setenv("FAKE_AGY_MODE", "normal")
+        assert translator.translate_page(str(img), boxes, ctx, "next").boxes
+
+
+def test_batch_keeps_successes_when_one_single_page_fallback_raises(tmp_path, monkeypatch) -> None:
+    fake_cli, img, boxes, ctx = _make_sample_inputs(tmp_path)
+    cfg = AgyTranslatorConfig(work_dir=tmp_path, command=(sys.executable, str(fake_cli)))
+    items = tuple(BatchTranslationItem(i, f"hash{i}", str(img), boxes) for i in range(1, 4))
+    usage = dict.fromkeys(
+        ("input_tokens", "cache_read_tokens", "output_tokens", "thinking_tokens"), 0,
+    )
+    response = {
+        "structured_output": {
+            "pages": [{"page_index": 1, "boxes": [
+                {"id": 1, "type": "dialogue", "src": "a", "vi": "b"},
+            ]}],
+            "chapter_summary": "",
+            "glossary_updates": [],
+        },
+    }
+    worker = SimpleNamespace(
+        turns_completed=1, send_turn=lambda *args, **kwargs: (response, usage, 1.0, 1.0),
+    )
+    retried = []
+
+    def fallback(path, boxes, context, page_hash, **kwargs):
+        retried.append(context.page_index)
+        if context.page_index == 2:
+            raise RuntimeError("worker startup failed")
+        return PageTranslationResult(page_hash, (TranslatedBox(1, TextBoxType.DIALOGUE, "c", "d"),))
+
+    with AgyCliTranslator(cfg) as translator:
+        monkeypatch.setattr(
+            translator, "_get_or_reset_worker", lambda *args, **kwargs: (worker, True),
+        )
+        monkeypatch.setattr(translator, "translate_page", fallback)
+        results = translator.translate_batch(items, ctx)
+
+    assert retried == [2, 3]
+    assert results[1].boxes[0].vi == "b"
+    assert results[2].warnings and not results[2].boxes
+    assert results[3].boxes[0].vi == "d"
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_prompt_write_respects_turn_deadline_and_cancellation(
+    tmp_path, monkeypatch, cancel,
+) -> None:
+    marker = tmp_path / "worker_started"
+    monkeypatch.setenv("FAKE_AGY_MODE", "no_stdin")
+    monkeypatch.setenv("FAKE_AGY_MARKER", str(marker))
+    monkeypatch.setattr(
+        agy_cli_translator, "build_manga_translation_prompt", lambda **kw: "a" * 1_000_000,
+    )
+    fake_cli, img, boxes, ctx = _make_sample_inputs(tmp_path)
+    cfg = AgyTranslatorConfig(
+        work_dir=tmp_path, turn_timeout_seconds=20 if cancel else 0.4,
+        command=(sys.executable, str(fake_cli)),
+    )
+    cancelled = Event()
+    if cancel:
+        ctx = replace(ctx, is_cancelled=cancelled.is_set)
+    with AgyCliTranslator(cfg) as translator, ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(translator.translate_page, str(img), boxes, ctx, "hash")
+        if cancel:
+            deadline = monotonic() + 3
+            while not marker.exists() and monotonic() < deadline:
+                sleep(0.01)
+            assert marker.exists()
+            cancelled.set()
+            with pytest.raises(CancelledError):
+                future.result(timeout=2)
+        else:
+            result = future.result(timeout=3)
+            assert result.warnings and "timed out" in result.warnings[0]

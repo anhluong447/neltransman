@@ -16,6 +16,7 @@ from nelmantrans.presentation.app.effects import (
     RunSearchEffect,
     ShowInfoBannerEffect,
     ToggleBookmarkEffect,
+    UnloadReaderChapterEffect,
 )
 from nelmantrans.presentation.app.intents import (
     BackFromReaderIntent,
@@ -113,7 +114,8 @@ def test_search_detail_bookmark_and_chapter_open_transitions() -> None:
     assert any(isinstance(e, DownloadChapterEffect) and e.chapter == ch1 for e in fx_prev_ch)
 
     # Back from reader returns cleanly to DETAIL
-    s8, _ = reduce_app(s7, BackFromReaderIntent())
+    s8, back_effects = reduce_app(s7, BackFromReaderIntent())
+    assert any(isinstance(effect, UnloadReaderChapterEffect) for effect in back_effects)
     assert s8.screen == AppScreen.DETAIL
 
     # Opening a different series resets stale detail_language_filter from the previous series

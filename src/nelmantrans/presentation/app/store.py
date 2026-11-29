@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextvars import copy_context
 from time import perf_counter
 
 from nelmantrans.application.catalog_use_cases import (
     GetMangaDetailUseCase,
+    LoadedRemoteChapter,
     LoadRemoteChapterUseCase,
     ManageLibraryUseCase,
     SearchMangaUseCase,
@@ -19,7 +20,7 @@ from nelmantrans.application.diagnostic_context import (
     get_diagnostic_context,
     log_event,
 )
-from nelmantrans.application.dtos import PageInput
+from nelmantrans.application.dtos import PageInput, TranslatedPageArtifact
 from nelmantrans.application.use_cases import UpdateGlossaryUseCase
 from nelmantrans.domain.models import GlossaryEntry
 from nelmantrans.presentation.app.effects import (
@@ -35,6 +36,7 @@ from nelmantrans.presentation.app.effects import (
     SaveSettingsEffect,
     ShowInfoBannerEffect,
     ToggleBookmarkEffect,
+    UnloadReaderChapterEffect,
 )
 from nelmantrans.presentation.app.intents import (
     AppIntent,
@@ -55,6 +57,7 @@ from nelmantrans.presentation.reader.intents import (
     LoadChapterIntent,
     SetPreferHighQualityIntent,
     SwitchModeIntent,
+    UnloadChapterIntent,
 )
 from nelmantrans.presentation.reader.state import ReaderMode
 from nelmantrans.presentation.reader.store import ReaderStore
@@ -115,6 +118,8 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         self._ui_invoker(lambda: context.run(fn))
 
     def dispatch(self, intent: AppIntent) -> AppState:
+        if self._closed:
+            return self.state
         previous = self.state
         result = super().dispatch(intent)
         if previous.screen != result.screen:
@@ -261,9 +266,10 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
             return
 
         if isinstance(effect, DownloadChapterEffect):
+            self._reader_store.dispatch(UnloadChapterIntent())
+
             def _work_download() -> None:
-                if self._closed or effect.request_id != self.state.chapter_request_id:
-                    log_event(_LOG, "app.request.ignored", reason="stale_chapter")
+                if not self._chapter_request_is_active(effect):
                     return
                 try:
                     loaded = self._load_chapter_uc.execute(effect.chapter)
@@ -271,132 +277,24 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                     log_event(_LOG, "app.request.failed", level=logging.ERROR, exc_info=True)
                     msg = str(exc)
                     self._run_on_ui(
-                        lambda m=msg: self.dispatch(
-                            RemoteChapterFailedIntent(m, request_id=effect.request_id)
-                        )
+                        lambda: self.dispatch(RemoteChapterFailedIntent(msg, effect.request_id))
                     )
                     return
-                page_errors = tuple(sorted(getattr(loaded, "page_errors", {}).items()))
                 log_event(
                     _LOG, "app.chapter.downloaded", chapter_id=effect.chapter.chapter_id,
-                    page_count=len(loaded.page_images), missing_count=len(page_errors),
+                    page_count=len(loaded.page_images), missing_count=len(loaded.page_errors),
                 )
-                if self._closed or effect.request_id != self.state.chapter_request_id:
-                    log_event(_LOG, "app.request.ignored", reason="stale_chapter_after_download")
-                    return
-
-                # Batch-5 Gate: prepare initial 5-page batch before opening Reader
-                pre_translated: dict[int, object] = {}
-                total_imgs = len(loaded.page_images)
-                if total_imgs > 0:
-                    clamp_idx = max(0, min(total_imgs - 1, effect.initial_index))
-                    gate_start = (clamp_idx // 5) * 5
-                    gate_end = min(total_imgs, gate_start + 5)
-                    series = effect.series
-                    series_id = series.series_id if series else effect.chapter.series_id
-                    series_title = series.title if series else "MangaDex"
-                    direction = (
-                        self.state.series_direction_override
-                        or (
-                            series.default_reading_direction.value
-                            if series is not None
-                            else ("rtl" if effect.chapter.language == "ja" else "ltr")
-                        )
-                    )
-                    src_lang = effect.chapter.language.strip() or (
-                        self.state.settings.default_source_language
-                        if self.state.settings.default_source_language not in ("", "all")
-                        else "auto"
-                    )
-                    gate_trace = str(
-                        get_diagnostic_context().get("trace_id") or f"chapter-{effect.request_id}"
-                    )
-                    gate_pages = tuple(
-                        PageInput(
-                            series_id=series_id,
-                            series_title=series_title,
-                            chapter_id=effect.chapter.chapter_id,
-                            chapter_label=effect.chapter.display_label,
-                            page_index=i,
-                            image_bytes=loaded.page_images[i],
-                            source_language=src_lang,
-                            reading_direction=direction,
-                            trace_id=gate_trace,
-                        )
-                        for i in range(gate_start, gate_end)
-                        if loaded.page_images[i]
-                    )
-                    gate_total = len(gate_pages)
-                    if gate_total > 0:
-                        done_count = 0
-                        stage_txt = (
-                            f"Đang phân tích & dịch trang {gate_start + 1}–{gate_end} "
-                            f"(0/{gate_total})..."
-                        )
-                        self._run_on_ui(
-                            lambda st=stage_txt, tot=gate_total: self.dispatch(
-                                UpdateChapterLoadingIntent(
-                                    st, done=0, total=tot, request_id=effect.request_id
-                                )
-                            )
-                        )
-
-                        def _on_gate_page(p_idx: int, art: object) -> None:
-                            nonlocal done_count
-                            pre_translated[p_idx] = art
-                            done_count += 1
-                            if self._closed or effect.request_id != self.state.chapter_request_id:
-                                return
-                            st_msg = (
-                                f"Đang dịch & xóa chữ trang {gate_start + 1}–{gate_end} "
-                                f"({done_count}/{gate_total})..."
-                            )
-                            dc = done_count
-                            self._run_on_ui(
-                                lambda m=st_msg, d=dc, tot=gate_total: self.dispatch(
-                                    UpdateChapterLoadingIntent(
-                                        m, done=d, total=tot, request_id=effect.request_id
-                                    )
-                                )
-                            )
-
-                        try:
-                            fut = self._reader_store.submit_gate_batch(
-                                gate_pages,
-                                high_quality=self.state.settings.prefer_high_quality,
-                                on_page_done=_on_gate_page,
-                            )
-                            fut.result()
-                        except Exception:
-                            log_event(
-                                _LOG, "app.chapter.gate_fallback", level=logging.WARNING,
-                                exc_info=True,
-                            )
-
-                if self._closed or effect.request_id != self.state.chapter_request_id:
-                    log_event(_LOG, "app.request.ignored", reason="stale_chapter_after_gate")
-                    return
-
-                pre_tuple = tuple(sorted(pre_translated.items()))
-                self._run_on_ui(
-                    lambda res=loaded, pe=page_errors, pt=pre_tuple: self.dispatch(
-                        RemoteChapterLoadedIntent(
-                            chapter=res.chapter,
-                            page_images=res.page_images,
-                            initial_index=effect.initial_index,
-                            series=effect.series,
-                            request_id=effect.request_id,
-                            page_errors=pe,
-                            pre_translated=pt,
-                        )
-                    )
-                )
+                self._run_on_ui(lambda: self._start_chapter_gate(effect, loaded))
 
             self._submit(_work_download, "chapter", effect.request_id)
             return
 
         if isinstance(effect, CancelChapterPipelineEffect):
             self._reader_store.cancel_pending("")
+            return
+
+        if isinstance(effect, UnloadReaderChapterEffect):
+            self._reader_store.dispatch(UnloadChapterIntent())
             return
 
         if isinstance(effect, SaveReadingProgressEffect):
@@ -476,8 +374,120 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         if isinstance(effect, ShowInfoBannerEffect):
             return
 
+    def _chapter_request_is_active(self, effect: DownloadChapterEffect) -> bool:
+        state = self.state
+        return (
+            not self._closed and state.chapter_loading
+            and effect.request_id == state.chapter_request_id
+        )
+
+    def _start_chapter_gate(
+        self, effect: DownloadChapterEffect, loaded: LoadedRemoteChapter,
+    ) -> None:
+        if not self._chapter_request_is_active(effect):
+            log_event(_LOG, "app.request.ignored", reason="stale_chapter_after_download")
+            return
+
+        page_errors = dict(loaded.page_errors)
+        pre_translated: dict[int, TranslatedPageArtifact] = {}
+        total = len(loaded.page_images)
+        current = max(0, min(total - 1, effect.initial_index))
+        start = current // 5 * 5
+        end = min(total, start + 5)
+        series = effect.series
+        direction = self.state.series_direction_override or (
+            series.default_reading_direction.value
+            if series is not None else ("rtl" if effect.chapter.language == "ja" else "ltr")
+        )
+        source = effect.chapter.language.strip() or self.state.settings.default_source_language
+        trace = str(get_diagnostic_context().get("trace_id") or f"chapter-{effect.request_id}")
+        pages = tuple(
+            PageInput(
+                series_id=series.series_id if series else effect.chapter.series_id,
+                series_title=series.title if series else "MangaDex",
+                chapter_id=effect.chapter.chapter_id,
+                chapter_label=effect.chapter.display_label,
+                page_index=index,
+                image_bytes=loaded.page_images[index],
+                source_language=source if source not in ("", "all") else "auto",
+                reading_direction=direction,
+                trace_id=trace,
+                chapter_generation=-effect.request_id,
+            )
+            for index in range(start, end) if loaded.page_images[index]
+        )
+
+        def handoff() -> None:
+            if not self._chapter_request_is_active(effect):
+                log_event(_LOG, "app.request.ignored", reason="stale_chapter_after_gate")
+                return
+            self.dispatch(
+                RemoteChapterLoadedIntent(
+                    chapter=loaded.chapter, page_images=loaded.page_images,
+                    initial_index=effect.initial_index, series=series,
+                    request_id=effect.request_id,
+                    page_errors=tuple(sorted(page_errors.items())),
+                    pre_translated=tuple(sorted(pre_translated.items())),
+                )
+            )
+
+        if not pages:
+            handoff()
+            return
+
+        count = len(pages)
+
+        def report_progress(done: int) -> None:
+            message = f"Đang phân tích & dịch trang {start + 1}–{end} ({done}/{count})..."
+            self.dispatch(UpdateChapterLoadingIntent(message, done, count, effect.request_id))
+
+        def on_page(index: int, artifact: TranslatedPageArtifact) -> None:
+            if not self._chapter_request_is_active(effect) or index in pre_translated:
+                return
+            pre_translated[index] = artifact
+            done = len(pre_translated)
+            self._run_on_ui(lambda: report_progress(done))
+
+        def mark_missing() -> None:
+            for page in pages:
+                if page.page_index not in pre_translated:
+                    page_errors.setdefault(
+                        page.page_index, "Không dịch được trang. Hãy thử dịch lại.",
+                    )
+
+        def complete(future: Future[tuple[TranslatedPageArtifact, ...]]) -> None:
+            if not self._chapter_request_is_active(effect):
+                return
+            try:
+                artifacts = future.result()
+            except CancelledError:
+                log_event(_LOG, "app.chapter.gate_cancelled")
+            except Exception:
+                log_event(_LOG, "app.chapter.gate_fallback", level=logging.WARNING, exc_info=True)
+            else:
+                for page, artifact in zip(pages, artifacts, strict=False):
+                    pre_translated.setdefault(page.page_index, artifact)
+            mark_missing()
+            self._run_on_ui(handoff)
+
+        report_progress(0)
+        if not self._chapter_request_is_active(effect):
+            return
+        try:
+            future = self._reader_store.submit_gate_batch(
+                pages, high_quality=self.state.settings.prefer_high_quality, on_page_done=on_page,
+            )
+        except Exception:
+            log_event(_LOG, "app.chapter.gate_fallback", level=logging.WARNING, exc_info=True)
+            mark_missing()
+            handoff()
+        else:
+            context = copy_context()
+            future.add_done_callback(lambda done: context.run(complete, done))
+
     def shutdown(self, *, wait: bool = True) -> None:
         if self._closed:
             return
         self._closed = True
+        self._reader_store.cancel_pending("")
         self._executor.shutdown(wait=wait, cancel_futures=True)

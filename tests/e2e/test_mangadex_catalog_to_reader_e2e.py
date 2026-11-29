@@ -300,7 +300,9 @@ def test_mangadex_catalog_to_zen_reader_full_e2e(qtbot, tmp_path: Path, diagnost
         # Re-open chapter -> SQLite cache hit, 0 extra translator calls
         app_store.dispatch(OpenRemoteChapterIntent(ch))
         qtbot.waitUntil(
-            lambda: all(
+            lambda: app_store.state.screen == AppScreen.READER
+            and reader_store.state.total_pages == 2
+            and all(
                 p.status == PageStatus.READY and p.from_cache for p in reader_store.state.pages
             ),
             timeout=4000,

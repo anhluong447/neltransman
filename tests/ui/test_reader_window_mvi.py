@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 
@@ -26,15 +27,35 @@ from nelmantrans.domain.models import (
 )
 from nelmantrans.domain.ports import DetectionOutput
 from nelmantrans.presentation.reader.intents import LoadChapterIntent
-from nelmantrans.presentation.reader.state import PageStatus, ReaderMode
+from nelmantrans.presentation.reader.state import PageStatus, PageViewModel, ReaderMode
 from nelmantrans.presentation.reader.store import ReaderStore
-from nelmantrans.presentation.views.reader_window import QtUiInvoker, ReaderWindow
+from nelmantrans.presentation.views.reader_window import FadePageCanvas, QtUiInvoker, ReaderWindow
 
 
 def _make_png(color: tuple[int, int, int]) -> bytes:
     buf = BytesIO()
     Image.new("RGB", (200, 300), color=color).save(buf, format="PNG")
     return buf.getvalue()
+
+
+def test_peek_reuses_canvas_pixmap_until_new_page_result(qtbot) -> None:
+    reads = []
+    png = _make_png((200, 200, 200))
+
+    def resolve(page_hash: str, translated: bool) -> bytes:
+        reads.append((page_hash, translated))
+        return png
+
+    canvas = FadePageCanvas(image_resolver=resolve)
+    qtbot.addWidget(canvas)
+    page = PageViewModel(0, "page", has_translated=True, status=PageStatus.READY)
+    canvas.set_page(page, peek_original=False)
+    canvas.set_page(page, peek_original=True)
+    canvas.set_page(page, peek_original=False)
+    assert reads == [("page", False), ("page", True)]
+
+    canvas.set_page(replace(page, generation=1), peek_original=False)
+    assert reads == [("page", False), ("page", True), ("page", True)]
 
 
 class _UiDetector:
