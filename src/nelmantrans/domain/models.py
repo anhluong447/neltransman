@@ -179,3 +179,36 @@ class DetectedRegion:
         if self.bubble_bbox is not None:
             return self.bubble_bbox
         raise ValueError(f"DetectedRegion {self.region_id} has neither text_boxes nor bubble_bbox")
+
+
+@dataclass(frozen=True)
+class OcrSegment:
+    """Single OCR text line/word segment with pixel-space bounding box and angle."""
+
+    text: str
+    bbox: BoundingBox
+    rotation_rad: float = 0.0
+    writing_direction: int = 0  # 0=LTR, 1=RTL, 2=TTB (vertical)
+    confidence: float = 1.0
+
+
+@dataclass(frozen=True)
+class RegionOcrResult:
+    """OCR text assembled for a single DetectedRegion."""
+
+    region_id: str
+    raw_text: str
+    detected_language: str = ""
+    status: str = "ok"  # "ok" | "empty" | "failed"
+    segments: tuple[OcrSegment, ...] = ()
+
+
+@dataclass(frozen=True)
+class PageOcrResult:
+    """Complete OCR output for a manga page keyed to a detector + OCR fingerprint."""
+
+    page_hash: str
+    ocr_fingerprint: str
+    detected_language: str = ""
+    regions: tuple[RegionOcrResult, ...] = ()
+    raw_segments: tuple[OcrSegment, ...] = ()
