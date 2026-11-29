@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable, Iterator
-from concurrent.futures import CancelledError
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -13,10 +13,12 @@ from time import perf_counter
 from nelmantrans.application.diagnostic_context import bind_diagnostic_context, log_event
 from nelmantrans.application.dtos import PageInput, TranslatedPageArtifact
 from nelmantrans.domain.models import (
+    BatchOcrPageInput,
     BatchTranslationItem,
     DetectedBox,
     GlossaryEntry,
     OcrTranslationInput,
+    PageOcrResult,
     PageTranslationResult,
     TextBoxType,
     TranslationBackend,
@@ -41,6 +43,8 @@ from nelmantrans.domain.reading_order import resolve_reading_order
 from nelmantrans.domain.region_fusion import fuse_regions
 
 PIPELINE_VERSION = 4
+VALID_OCR_BATCH_SIZES = (1, 3, 5)
+DEFAULT_OCR_BATCH_SIZE = 3
 _LOG = logging.getLogger(__name__)
 
 
@@ -368,53 +372,97 @@ class TranslatePageUseCase:
         )
         return updated
 
-    def _translate_via_ocr_gemini(
+    def _prepare_ocr_items(
         self,
         page: PageInput,
-        detection: DetectionOutput,
-        context: TranslationContext,
         *,
-        high_quality: bool,
-    ) -> tuple[DetectionOutput, PageTranslationResult]:
-        if self._ocr_port is None or self._text_translator is None:
+        pre_detection: DetectionOutput | None = None,
+    ) -> tuple[DetectionOutput, tuple[OcrTranslationInput, ...]]:
+        """Detect text and run Lens OCR (overlapping both on cold cache), then map + rescue."""
+        if self._ocr_port is None:
             raise RuntimeError(
                 "Phương thức Google Lens OCR + Gemini API chưa được cấu hình sẵn sàng."
             )
+        _check_cancelled(page)
         page_hash = page.resolved_hash()
-        det_fp = str(
-            getattr(detection, "detector_fingerprint", "")
-            or getattr(self._detector, "detector_fingerprint", "")
-            or ""
-        )
         ocr_fp = str(getattr(self._ocr_port, "ocr_fingerprint", "") or "")
-        regions = fuse_regions(detection.boxes, reading_direction=page.reading_direction)
+        detector_fp = str(getattr(self._detector, "detector_fingerprint", "") or "")
 
+        cached_det = (
+            pre_detection
+            if pre_detection is not None
+            else _lookup_cached_detection(self._detection_cache, page_hash, self._detector)
+        )
+        det_fp_for_lookup = str(
+            (getattr(cached_det, "detector_fingerprint", "") if cached_det is not None else "")
+            or detector_fp
+        )
         cached_ocr = None
         if self._ocr_cache is not None:
             with _stage("lookup_ocr"):
                 cached_ocr = self._ocr_cache.get_ocr(
                     page_hash,
-                    detector_fingerprint=det_fp,
+                    detector_fingerprint=det_fp_for_lookup,
                     ocr_fingerprint=ocr_fp,
                     source_language=page.source_language,
                 )
 
-        if cached_ocr is not None:
-            log_event(_LOG, "cache.ocr", cache_status="hit")
-            page_ocr = cached_ocr
-        else:
+        scan_raw_fn = getattr(self._ocr_port, "scan_raw_segments", None)
+        assemble_fn = getattr(self._ocr_port, "assemble_page_ocr", None)
+
+        if cached_det is None and cached_ocr is None and callable(scan_raw_fn):
+            # Cold path: overlap local ONNX detection with network Lens HTTP round-trip
+            # (zero accuracy trade-off — Lens only needs raw PNG image bytes).
+            log_event(_LOG, "cache.detection", cache_status="miss")
             log_event(_LOG, "cache.ocr", cache_status="miss")
+
+            def _run_detect() -> DetectionOutput:
+                with _stage("detector"):
+                    return self._detector.detect(page.image_bytes)
+
+            def _run_scan() -> tuple[str, tuple]:
+                with _stage("ocr"):
+                    return scan_raw_fn(
+                        page.image_bytes,
+                        source_language=page.source_language,
+                        is_cancelled=page.is_cancelled,
+                    )
+
+            with ThreadPoolExecutor(max_workers=2, thread_name_prefix="det_ocr") as pool:
+                fut_det = pool.submit(_run_detect)
+                fut_ocr = pool.submit(_run_scan)
+                raw_det = fut_det.result()
+                detected_lang, raw_segments = fut_ocr.result()
+
             _check_cancelled(page)
-            with _stage("ocr"):
-                page_ocr = self._ocr_port.recognize_page(
-                    page.image_bytes,
+            if self._detection_cache is not None:
+                with _stage("save_detection"):
+                    self._detection_cache.save_detection(page_hash, raw_det)
+            detection = replace(
+                raw_det, boxes=resolve_reading_order(raw_det.boxes, page.reading_direction)
+            )
+            if not detection.boxes:
+                return detection, ()
+            det_fp = str(getattr(detection, "detector_fingerprint", "") or detector_fp)
+            regions = fuse_regions(detection.boxes, reading_direction=page.reading_direction)
+            if callable(assemble_fn):
+                page_ocr = assemble_fn(
                     regions,
+                    raw_segments,
                     page_hash=page_hash,
-                    source_language=page.source_language,
-                    reading_direction=page.reading_direction,
-                    is_cancelled=page.is_cancelled,
+                    detected_language=detected_lang,
                 )
-            _check_cancelled(page)
+            else:
+                mapped_regions = map_segments_to_regions(
+                    raw_segments, regions, detected_language=detected_lang
+                )
+                page_ocr = PageOcrResult(
+                    page_hash=page_hash,
+                    ocr_fingerprint=ocr_fp,
+                    detected_language=detected_lang,
+                    regions=mapped_regions,
+                    raw_segments=raw_segments,
+                )
             if self._ocr_cache is not None:
                 with _stage("save_ocr"):
                     self._ocr_cache.save_ocr(
@@ -422,6 +470,57 @@ class TranslatePageUseCase:
                         detector_fingerprint=det_fp,
                         source_language=page.source_language,
                     )
+        else:
+            if cached_det is not None:
+                if pre_detection is None:
+                    log_event(_LOG, "cache.detection", cache_status="hit")
+                detection = (
+                    cached_det
+                    if pre_detection is not None
+                    else replace(
+                        cached_det,
+                        boxes=resolve_reading_order(cached_det.boxes, page.reading_direction),
+                    )
+                )
+            else:
+                detection = self._detect(page)
+            if not detection.boxes:
+                return detection, ()
+            det_fp = str(getattr(detection, "detector_fingerprint", "") or detector_fp)
+            regions = fuse_regions(detection.boxes, reading_direction=page.reading_direction)
+
+            if cached_ocr is None and self._ocr_cache is not None and det_fp != det_fp_for_lookup:
+                with _stage("lookup_ocr"):
+                    cached_ocr = self._ocr_cache.get_ocr(
+                        page_hash,
+                        detector_fingerprint=det_fp,
+                        ocr_fingerprint=ocr_fp,
+                        source_language=page.source_language,
+                    )
+
+            if cached_ocr is not None:
+                log_event(_LOG, "cache.ocr", cache_status="hit")
+                page_ocr = cached_ocr
+            else:
+                log_event(_LOG, "cache.ocr", cache_status="miss")
+                _check_cancelled(page)
+                with _stage("ocr"):
+                    page_ocr = self._ocr_port.recognize_page(
+                        page.image_bytes,
+                        regions,
+                        page_hash=page_hash,
+                        source_language=page.source_language,
+                        reading_direction=page.reading_direction,
+                        is_cancelled=page.is_cancelled,
+                    )
+                _check_cancelled(page)
+                if self._ocr_cache is not None:
+                    with _stage("save_ocr"):
+                        self._ocr_cache.save_ocr(
+                            page_ocr,
+                            detector_fingerprint=det_fp,
+                            source_language=page.source_language,
+                        )
 
         # Layer 2 Rescue: if Lens OCR found clean text inside an undetected closed bubble,
         # promote it into detection.boxes and remap segments across the updated regions.
@@ -452,11 +551,34 @@ class TranslatePageUseCase:
                     box_type=det_box.box_type,
                 )
             )
+        return detection, tuple(items)
 
+    def _translate_via_ocr_gemini(
+        self,
+        page: PageInput,
+        detection: DetectionOutput | None,
+        context: TranslationContext,
+        *,
+        high_quality: bool,
+    ) -> tuple[DetectionOutput, PageTranslationResult]:
+        if self._ocr_port is None or self._text_translator is None:
+            raise RuntimeError(
+                "Phương thức Google Lens OCR + Gemini API chưa được cấu hình sẵn sàng."
+            )
+        page_hash = page.resolved_hash()
+        detection, items = self._prepare_ocr_items(page, pre_detection=detection)
+        if not detection.boxes:
+            return detection, PageTranslationResult(
+                page_hash=page_hash,
+                summary=context.chapter_summary,
+                model_used="none",
+                status="complete",
+                backend=TranslationBackend.OCR_GEMINI_API.value,
+            )
         _check_cancelled(page)
         with _stage("translate_gemini"):
             translated = self._text_translator.translate_regions(
-                tuple(items),
+                items,
                 context,
                 page_hash,
                 high_quality=high_quality,
@@ -485,20 +607,35 @@ class TranslatePageUseCase:
             )
         else:
             cached = self._cached(page, high_quality)
-        detection = self._detect(page)
+
         if cached is not None:
+            detection = self._detect(page)
             rendered = self._render(page, detection, cached)
             return TranslatedPageArtifact(page_hash, rendered, detection, cached, from_cache=True)
+
+        if backend == TranslationBackend.OCR_GEMINI_API.value:
+            if self._ocr_port is None or self._text_translator is None:
+                raise RuntimeError(
+                    "Phương thức Google Lens OCR + Gemini API chưa được cấu hình sẵn sàng."
+                )
+            detection, items = self._prepare_ocr_items(page)
+            if not detection.boxes:
+                return self._no_text(page, detection, tier)
+            context = self._context(page)
+            _check_cancelled(page)
+            with _stage("translate_gemini"):
+                raw = self._text_translator.translate_regions(
+                    items,
+                    context,
+                    page_hash,
+                    high_quality=high_quality,
+                )
+            return self._finish(page, detection, raw, tier)
+
+        detection = self._detect(page)
         if not detection.boxes:
             return self._no_text(page, detection, tier)
         context = self._context(page)
-
-        if backend == TranslationBackend.OCR_GEMINI_API.value:
-            detection, raw = self._translate_via_ocr_gemini(
-                page, detection, context, high_quality=high_quality
-            )
-            return self._finish(page, detection, raw, tier)
-
         path = self._annotate(page, detection)
         try:
             _check_cancelled(page)
@@ -524,8 +661,15 @@ class _PreparedPage:
         )
 
 
+@dataclass(frozen=True)
+class _PreparedOcrPage:
+    page: PageInput
+    detection: DetectionOutput
+    items: tuple[OcrTranslationInput, ...]
+
+
 class TranslateBatchUseCase:
-    """Process a batch of 1..5 pages: skip cover/0-box pages, run one batch agy call, render all."""
+    """Process a batch of 1..5 pages for AGY CLI or OCR+Gemini Text-Batch."""
 
     def __init__(
         self,
@@ -542,7 +686,9 @@ class TranslateBatchUseCase:
         text_translator: TextTranslatorPort | None = None,
         backend_provider: Callable[[], str] | None = None,
         bubble_detector: BubbleDetectorPort | None = None,
+        ocr_batch_size_provider: Callable[[], int] | None = None,
     ) -> None:
+        self._ocr_batch_size_provider = ocr_batch_size_provider
         self._single = TranslatePageUseCase(
             detector=detector,
             som_annotator=som_annotator,
@@ -558,8 +704,22 @@ class TranslateBatchUseCase:
             bubble_detector=bubble_detector,
         )
 
+    def _ocr_batch_size(self) -> int:
+        if self._ocr_batch_size_provider is None:
+            return DEFAULT_OCR_BATCH_SIZE
+        try:
+            val = int(self._ocr_batch_size_provider())
+        except (TypeError, ValueError):
+            return DEFAULT_OCR_BATCH_SIZE
+        return val if val in VALID_OCR_BATCH_SIZES else DEFAULT_OCR_BATCH_SIZE
+
     @classmethod
-    def from_single_use_case(cls, single: TranslatePageUseCase) -> TranslateBatchUseCase:
+    def from_single_use_case(
+        cls,
+        single: TranslatePageUseCase,
+        *,
+        ocr_batch_size_provider: Callable[[], int] | None = None,
+    ) -> TranslateBatchUseCase:
         if not hasattr(single, "_detector"):
             return _SequentialBatchFallback(single)  # type: ignore[return-value]
         return cls(
@@ -575,6 +735,7 @@ class TranslateBatchUseCase:
             text_translator=single._text_translator,
             backend_provider=single._backend_provider,
             bubble_detector=single._bubble_detector,
+            ocr_batch_size_provider=ocr_batch_size_provider,
         )
 
     def _prepare_page(
@@ -645,19 +806,59 @@ class TranslateBatchUseCase:
                     continue
         return results
 
-    def execute(
+    def _prepare_ocr_page(
+        self, page: PageInput, force: bool, high_quality: bool, tier: str,
+    ) -> TranslatedPageArtifact | _PreparedOcrPage:
+        page_hash = page.resolved_hash()
+        if page.source_language.strip().lower() == "vi":
+            translation = PageTranslationResult(
+                page_hash=page_hash, model_used="passthrough-vi", pipeline_version=PIPELINE_VERSION,
+                model_tier=tier, source_language=page.source_language,
+                reading_direction=page.reading_direction, status="complete",
+                backend=TranslationBackend.OCR_GEMINI_API.value,
+            )
+            return TranslatedPageArtifact(
+                page_hash, page.image_bytes, DetectionOutput(boxes=()), translation,
+            )
+        cached = None if force else self._single._cached(page, high_quality)
+        if cached is not None:
+            detection = self._single._detect(page)
+            rendered = self._single._render(page, detection, cached)
+            return TranslatedPageArtifact(page_hash, rendered, detection, cached, from_cache=True)
+        detection, items = self._single._prepare_ocr_items(page)
+        if not detection.boxes:
+            return self._single._no_text(page, detection, tier)
+        return _PreparedOcrPage(page, detection, items)
+
+    def _execute_ocr_gemini_batch(
         self,
         pages: tuple[PageInput, ...],
         *,
-        force_retranslate: bool = False,
-        high_quality: bool = False,
-        on_page_done: Callable[[int, TranslatedPageArtifact], None] | None = None,
+        force_retranslate: bool,
+        high_quality: bool,
+        tier: str,
+        on_page_done: Callable[[int, TranslatedPageArtifact], None] | None,
     ) -> tuple[TranslatedPageArtifact, ...]:
-        tier = "hq" if high_quality else "live"
-        if self._single._active_backend() == TranslationBackend.OCR_GEMINI_API.value:
-            seq_out: list[TranslatedPageArtifact] = []
-            recent_lines: list[str] = []
-            for page in pages:
+        if not pages:
+            return ()
+        chunk_size = self._ocr_batch_size()
+        artifacts: dict[int, TranslatedPageArtifact] = {}
+        recent_lines: list[str] = []
+
+        def emit(page: PageInput, artifact: TranslatedPageArtifact) -> None:
+            _check_cancelled(page)
+            artifacts[page.page_index] = artifact
+            if artifact.translation.boxes:
+                for tb in artifact.translation.boxes[-4:]:
+                    if tb.vi.strip():
+                        recent_lines.append(tb.vi.strip())
+            if on_page_done is not None:
+                on_page_done(page.page_index, artifact)
+
+        for chunk_start in range(0, len(pages), chunk_size):
+            chunk = pages[chunk_start : chunk_start + chunk_size]
+            if len(chunk) == 1:
+                page = chunk[0]
                 with _page_diagnostics(page):
                     _check_cancelled(page)
                     enriched = (
@@ -682,14 +883,164 @@ class TranslateBatchUseCase:
                             exc_info=True,
                         )
                         art = self._failed_page(page, "translation")
-                    if art.translation.boxes:
-                        for tb in art.translation.boxes[-4:]:
-                            if tb.vi.strip():
-                                recent_lines.append(tb.vi.strip())
-                    seq_out.append(art)
-                    if on_page_done is not None:
-                        on_page_done(page.page_index, art)
-            return tuple(seq_out)
+                    emit(page, art)
+                continue
+
+            # Phase 1: Prepare chunk pages concurrently (ONNX lock-serialized + Lens HTTP parallel)
+            def _prep_one(p: PageInput) -> TranslatedPageArtifact | _PreparedOcrPage:
+                with _page_diagnostics(p):
+                    _check_cancelled(p)
+                    try:
+                        return self._prepare_ocr_page(p, force_retranslate, high_quality, tier)
+                    except CancelledError:
+                        raise
+                    except Exception:
+                        log_event(
+                            _LOG,
+                            "pipeline.page.failed",
+                            level=logging.WARNING,
+                            operation="ocr_preparation",
+                            exc_info=True,
+                        )
+                        return self._failed_page(p, "preparation")
+
+            prep_workers = min(len(chunk), 3)
+            with ThreadPoolExecutor(
+                max_workers=prep_workers, thread_name_prefix="ocr_prep"
+            ) as pool:
+                futs = [(p, pool.submit(_prep_one, p)) for p in chunk]
+                prepared_list = [(p, fut.result()) for p, fut in futs]
+
+            pending: list[_PreparedOcrPage] = []
+            for p, prepared in prepared_list:
+                if isinstance(prepared, _PreparedOcrPage):
+                    pending.append(prepared)
+                else:
+                    emit(p, prepared)
+
+            if not pending:
+                continue
+
+            # Phase 2: One coherent multi-page Text-Batch Gemini call
+            text_translator = self._single._text_translator
+            if text_translator is None:
+                for item in pending:
+                    emit(item.page, self._failed_page(item.page, "translation", item.detection))
+                continue
+
+            lead_page = pending[0].page
+            enriched_lead = (
+                replace(lead_page, recent_lines=tuple(recent_lines[-8:]))
+                if recent_lines and not lead_page.recent_lines
+                else lead_page
+            )
+            batch_context = self._single._context(enriched_lead)
+            translate_batch_fn = getattr(text_translator, "translate_batch_regions", None)
+            raw_results: dict[int, PageTranslationResult] = {}
+
+            if callable(translate_batch_fn) and len(pending) > 1:
+                batch_inputs = tuple(
+                    BatchOcrPageInput(
+                        page_index=item.page.page_index,
+                        page_hash=item.page.resolved_hash(),
+                        items=item.items,
+                    )
+                    for item in pending
+                )
+                try:
+                    with _stage("translate_gemini_batch"):
+                        raw_results = translate_batch_fn(
+                            batch_inputs, batch_context, high_quality=high_quality
+                        )
+                except CancelledError:
+                    raise
+                except Exception:
+                    log_event(
+                        _LOG,
+                        "pipeline.gemini_batch.failed",
+                        level=logging.WARNING,
+                        page_count=len(pending),
+                        exc_info=True,
+                    )
+                    raw_results = {}
+
+            # Phase 3: Per-page validation, smart partial fallback, render, cache, emit
+            for item in pending:
+                page = item.page
+                with _page_diagnostics(page):
+                    _check_cancelled(page)
+                    raw = raw_results.get(page.page_index)
+                    non_empty_count = sum(1 for it in item.items if it.src.strip())
+                    needs_fallback = raw is None or (
+                        non_empty_count > 0
+                        and (not raw.boxes or len(raw.boxes) < non_empty_count)
+                    )
+                    if needs_fallback:
+                        enriched_page = (
+                            replace(page, recent_lines=tuple(recent_lines[-8:]))
+                            if recent_lines and not page.recent_lines
+                            else page
+                        )
+                        try:
+                            page_ctx = self._single._context(enriched_page)
+                            with _stage("translate_gemini"):
+                                fallback_raw = text_translator.translate_regions(
+                                    item.items,
+                                    page_ctx,
+                                    page.resolved_hash(),
+                                    high_quality=high_quality,
+                                )
+                        except CancelledError:
+                            raise
+                        except Exception:
+                            log_event(
+                                _LOG,
+                                "pipeline.page.failed",
+                                level=logging.WARNING,
+                                operation="ocr_gemini_fallback",
+                                exc_info=True,
+                            )
+                        else:
+                            if raw is None or len(fallback_raw.boxes) > len(raw.boxes):
+                                raw = fallback_raw
+
+                    if raw is None:
+                        artifact = self._failed_page(page, "translation", item.detection)
+                    else:
+                        try:
+                            artifact = self._single._finish(page, item.detection, raw, tier)
+                        except CancelledError:
+                            raise
+                        except Exception:
+                            log_event(
+                                _LOG,
+                                "pipeline.page.failed",
+                                level=logging.WARNING,
+                                operation="finalization",
+                                exc_info=True,
+                            )
+                            artifact = self._failed_page(page, "finalization", item.detection)
+                    emit(page, artifact)
+
+        return tuple(artifacts[page.page_index] for page in pages)
+
+    def execute(
+        self,
+        pages: tuple[PageInput, ...],
+        *,
+        force_retranslate: bool = False,
+        high_quality: bool = False,
+        on_page_done: Callable[[int, TranslatedPageArtifact], None] | None = None,
+    ) -> tuple[TranslatedPageArtifact, ...]:
+        tier = "hq" if high_quality else "live"
+        if self._single._active_backend() == TranslationBackend.OCR_GEMINI_API.value:
+            return self._execute_ocr_gemini_batch(
+                pages,
+                force_retranslate=force_retranslate,
+                high_quality=high_quality,
+                tier=tier,
+                on_page_done=on_page_done,
+            )
 
         artifacts: dict[int, TranslatedPageArtifact] = {}
         pending: list[_PreparedPage] = []

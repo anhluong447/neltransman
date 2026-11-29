@@ -45,8 +45,9 @@ class AppSettings:
     theme_mode: ThemeMode = ThemeMode.DREAM
     default_reading_direction: str = "auto"
     reduce_motion: bool = False
-    translation_backend: str = "agy_cli"
+    translation_backend: str = "ocr_gemini_api"
     reader_gate_size: int = 1
+    ocr_gemini_batch_size: int = 3
 
 
 @dataclass(frozen=True)

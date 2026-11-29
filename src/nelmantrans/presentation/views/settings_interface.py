@@ -80,7 +80,7 @@ class SettingsInterface(ScrollArea):
         self.setObjectName("settingsInterface")
         self.viewport().setObjectName("settingsViewport")
         self._store = app_store
-        self._form_settings: tuple[str, str, bool, str, bool, str, int] | None = None
+        self._form_settings: tuple[str, str, bool, str, bool, str, int, int] | None = None
 
         container = QWidget(self)
         container.setObjectName("settingsCanvas")
@@ -143,13 +143,26 @@ class SettingsInterface(ScrollArea):
 
         translation, translation_layout = _settings_panel(container, "Dịch")
         self.backend_combo = ComboBox(translation)
-        self.backend_combo.addItem("Antigravity CLI (Mặc định)", userData="agy_cli")
-        self.backend_combo.addItem("Google Lens OCR + Gemini API", userData="ocr_gemini_api")
+        self.backend_combo.addItem(
+            "Google Lens OCR + Gemini API (Mặc định)", userData="ocr_gemini_api"
+        )
+        self.backend_combo.addItem("Antigravity CLI", userData="agy_cli")
         _setting_row(
             translation_layout,
             "Phương thức dịch",
-            "Chọn AGY CLI mặc định hoặc Chrome Lens OCR kết hợp Gemini API xoay key.",
+            "Mặc định dùng Chrome Lens OCR + Gemini API xoay key, hoặc chọn AGY CLI.",
             self.backend_combo,
+        )
+
+        self.ocr_batch_combo = ComboBox(translation)
+        self.ocr_batch_combo.addItem("1 trang / lượt (Nhanh trang đầu)", userData=1)
+        self.ocr_batch_combo.addItem("3 trang / lượt (Mặc định · Cân bằng)", userData=3)
+        self.ocr_batch_combo.addItem("5 trang / lượt (Ngữ cảnh rộng)", userData=5)
+        _setting_row(
+            translation_layout,
+            "Gộp trang Text-Batch (Gemini API)",
+            "Số trang gom chung vào 1 lượt gọi Gemini API (giữ ảnh gốc PNG & mạch thoại).",
+            self.ocr_batch_combo,
         )
 
         self._gemini_test_action: Callable[[], None] | None = None
@@ -278,11 +291,18 @@ class SettingsInterface(ScrollArea):
                     default_reader_mode=str(self.mode_combo.currentData() or "single"),
                     default_reading_direction=str(self.direction_combo.currentData() or "auto"),
                     reduce_motion=self.reduce_motion_switch.isChecked(),
-                    translation_backend=str(self.backend_combo.currentData() or "agy_cli"),
+                    translation_backend=str(
+                        self.backend_combo.currentData() or "ocr_gemini_api"
+                    ),
                     reader_gate_size=(
                         int(self.gate_combo.currentData())
                         if self.gate_combo.currentData() is not None
                         else 1
+                    ),
+                    ocr_gemini_batch_size=(
+                        int(self.ocr_batch_combo.currentData())
+                        if self.ocr_batch_combo.currentData() is not None
+                        else 3
                     ),
                 )
             )
@@ -368,6 +388,7 @@ class SettingsInterface(ScrollArea):
             settings.reduce_motion,
             settings.translation_backend,
             settings.reader_gate_size,
+            settings.ocr_gemini_batch_size,
         )
         if form_settings == self._form_settings:
             return
@@ -378,6 +399,7 @@ class SettingsInterface(ScrollArea):
             (self.direction_combo, settings.default_reading_direction),
             (self.backend_combo, settings.translation_backend),
             (self.gate_combo, settings.reader_gate_size),
+            (self.ocr_batch_combo, settings.ocr_gemini_batch_size),
         ):
             index = combo.findData(value)
             with QSignalBlocker(combo):

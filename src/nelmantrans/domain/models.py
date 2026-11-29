@@ -141,6 +141,15 @@ class OcrTranslationInput:
 
 
 @dataclass(frozen=True)
+class BatchOcrPageInput:
+    """Single page of OCR-extracted regions bundled into a multi-page text-batch call."""
+
+    page_index: int
+    page_hash: str
+    items: tuple[OcrTranslationInput, ...]
+
+
+@dataclass(frozen=True)
 class BatchTranslationItem:
     """Single page entry bundled into a multi-page batch translation command."""
 

@@ -127,6 +127,46 @@ def load_comic_font(
     return ImageFont.load_default()
 
 
+@lru_cache(maxsize=16384)
+def _cached_textbbox(
+    text: str,
+    size: int,
+    candidates: tuple[str, ...],
+    variation: str | None,
+    stroke_width: int = 0,
+) -> tuple[int, int, int, int]:
+    """Thread-safe cached single-line text bounding box matching ImageDraw.textbbox((0,0), ...)."""
+    font = load_comic_font(size, candidates, variation)
+    try:
+        tb = font.getbbox(text, stroke_width=stroke_width)
+    except TypeError:
+        probe = Image.new("RGB", (1, 1))
+        tb = ImageDraw.Draw(probe).textbbox((0, 0), text, font=font, stroke_width=stroke_width)
+    return (int(tb[0]), int(tb[1]), int(tb[2]), int(tb[3]))
+
+
+def _cached_text_width(
+    text: str,
+    size: int,
+    candidates: tuple[str, ...],
+    variation: str | None,
+    stroke_width: int = 0,
+) -> int:
+    tb = _cached_textbbox(text, size, candidates, variation, stroke_width)
+    return tb[2] - tb[0]
+
+
+@lru_cache(maxsize=512)
+def _cached_glyph_height(
+    size: int,
+    candidates: tuple[str, ...],
+    variation: str | None,
+    stroke_width: int = 0,
+) -> int:
+    tb = _cached_textbbox(_VI_GLYPH_PROBE, size, candidates, variation, stroke_width)
+    return max(size, tb[3] - tb[1])
+
+
 def _split_hyphen_word(word: str) -> list[str] | None:
     """Split an internal hyphenated compound (e.g. 'ITONAGA-KUN?') keeping hyphens on prefixes."""
     if "-" not in word or len(word) < 6:
@@ -210,29 +250,24 @@ def fit_vietnamese_text(
 
     safe_w = max(16, max_width)
     safe_h = max(16, max_height)
-    probe = Image.new("RGB", (1, 1))
-    draw = ImageDraw.Draw(probe)
 
     fallback: FittedTextLayout | None = None
     for allow_split in (False, True):
         for size in range(max_font_size, min_font_size - 1, -1):
-            font = load_comic_font(size, font_candidates, font_variation)
             stroke_w = max(2, int(round(size * stroke_ratio))) if stroke_ratio > 0 else 0
 
             def _measure(
                 s: str,
-                f: ImageFont.FreeTypeFont | ImageFont.ImageFont = font,
+                sz: int = size,
                 sw: int = stroke_w,
             ) -> int:
-                bbox = draw.textbbox((0, 0), s, font=f, stroke_width=sw)
-                return int(bbox[2] - bbox[0])
+                return _cached_text_width(s, sz, font_candidates, font_variation, sw)
 
             lines = _wrap_words_to_width(clean, safe_w, _measure, allow_word_split=allow_split)
             if not lines:
                 continue
 
-            sample_bbox = draw.textbbox((0, 0), _VI_GLYPH_PROBE, font=font, stroke_width=stroke_w)
-            glyph_h = max(size, int(sample_bbox[3] - sample_bbox[1]))
+            glyph_h = _cached_glyph_height(size, font_candidates, font_variation, stroke_w)
             line_h = max(glyph_h + 2, int(round(glyph_h * line_spacing_ratio)))
             total_h = line_h * len(lines)
             max_lw = max(_measure(line) for line in lines)
@@ -326,12 +361,25 @@ def _verify_glyph_pixels_inside_mask(
     return True, int(ys[0]), int(ys[-1]) + 1
 
 
+def _is_cjk_or_kana(code: int) -> bool:
+    return (
+        0x3000 <= code <= 0x30FF
+        or 0x3400 <= code <= 0x4DBF
+        or 0x4E00 <= code <= 0x9FFF
+        or 0xAC00 <= code <= 0xD7AF
+    )
+
+
 def _sanitize_render_text(
     text: str,
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
 ) -> str:
     """Normalize punctuation and strip stray non-Latin characters missing glyphs (no tofu boxes)."""
     normalized = text.replace("\u2026", "...")
+    has_cjk = any(_is_cjk_or_kana(ord(ch)) for ch in normalized)
+    if not has_cjk:
+        cleaned = " ".join(normalized.split()).strip()
+        return cleaned
     notdef_bytes: bytes | None = None
     try:
         notdef_bytes = bytes(font.getmask("\u0378"))
@@ -342,14 +390,7 @@ def _sanitize_render_text(
         if ch.isspace():
             out_chars.append(" ")
             continue
-        code = ord(ch)
-        is_cjk_or_kana = (
-            0x3000 <= code <= 0x30FF
-            or 0x3400 <= code <= 0x4DBF
-            or 0x4E00 <= code <= 0x9FFF
-            or 0xAC00 <= code <= 0xD7AF
-        )
-        if is_cjk_or_kana:
+        if _is_cjk_or_kana(ord(ch)):
             try:
                 mask = font.getmask(ch)
                 if mask.getbbox() is None or (
@@ -361,6 +402,16 @@ def _sanitize_render_text(
         out_chars.append(ch)
     cleaned = " ".join("".join(out_chars).split()).strip()
     return cleaned or " ".join(normalized.split()).strip()
+
+
+@lru_cache(maxsize=4096)
+def _cached_sanitize_render_text(
+    text: str,
+    size: int,
+    candidates: tuple[str, ...],
+    variation: str | None,
+) -> str:
+    return _sanitize_render_text(text, load_comic_font(size, candidates, variation))
 
 
 def _optical_center(safe_mask: np.ndarray) -> tuple[float, float]:
@@ -512,9 +563,6 @@ def fit_text_in_mask(
             status="unsafe_geometry",
         )
 
-    probe = Image.new("RGB", (1, 1))
-    probe_draw = ImageDraw.Draw(probe)
-
     for margin_px in border_margins:
         safe_mask = _erode_safe_interior(ownership_mask, margin_px)
         if int(safe_mask.sum()) < 48:
@@ -533,24 +581,23 @@ def fit_text_in_mask(
 
         for allow_split in (False, True):
             for size in range(max_font_size, min_font_size - 1, -1):
-                font = load_comic_font(size, font_candidates, font_variation)
-                clean = _sanitize_render_text(raw_clean, font)
+                clean = _cached_sanitize_render_text(
+                    raw_clean, size, font_candidates, font_variation
+                )
                 words = clean.split()
                 if not words:
                     return MaskAwareLayout(
                         placements=(), font_size=size, line_height=size, status="fits"
                     )
-                sample_tb = probe_draw.textbbox((0, 0), _VI_GLYPH_PROBE, font=font)
-                glyph_h = max(size, int(sample_tb[3] - sample_tb[1]))
+                glyph_h = _cached_glyph_height(size, font_candidates, font_variation)
                 line_h = max(glyph_h + 1, int(round(glyph_h * line_spacing_ratio)))
                 if line_h > avail_h:
                     continue
 
-                def _measure(
-                    s: str, f: ImageFont.FreeTypeFont | ImageFont.ImageFont = font
-                ) -> int:
-                    tb = probe_draw.textbbox((0, 0), s, font=f)
-                    return int(tb[2] - tb[0])
+                font = load_comic_font(size, font_candidates, font_variation)
+
+                def _measure(s: str, sz: int = size) -> int:
+                    return _cached_text_width(s, sz, font_candidates, font_variation)
 
                 max_lines = max(1, avail_h // line_h)
                 mid_y = int(round(opt_cy))
@@ -628,7 +675,7 @@ def fit_text_in_mask(
                             zip(wrapped, bands, strict=True)
                         ):
                             ly = start_y + idx_l * line_h
-                            tb = probe_draw.textbbox((0, 0), line_txt, font=font)
+                            tb = _cached_textbbox(line_txt, size, font_candidates, font_variation)
                             lw = int(tb[2] - tb[0])
                             # Place centered on shared axis_x, clamped strictly inside [bl, br]
                             desired_left = int(round(axis_x - lw / 2.0))

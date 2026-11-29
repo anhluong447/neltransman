@@ -59,7 +59,7 @@ class ChromeLensOcrConfig:
     max_aspect_ratio: float = 2.5
     slice_overlap_px: int = 160
     timeout_seconds: float = 25.0
-    max_concurrency: int = 2
+    max_concurrency: int = 3
     max_retries: int = 2
     base_backoff_seconds: float = 0.8
     max_backoff_seconds: float = 6.0
@@ -362,6 +362,29 @@ class ChromeLensOcrAdapter:
 
         return detected_lang, _dedup_slice_segments(all_segments)
 
+    def assemble_page_ocr(
+        self,
+        regions: tuple[DetectedRegion, ...],
+        raw_segments: tuple[OcrSegment, ...],
+        *,
+        page_hash: str,
+        detected_language: str = "",
+    ) -> PageOcrResult:
+        """Map pre-scanned raw OCR segments onto DetectedRegions without extra network I/O."""
+        region_results = map_segments_to_regions(
+            raw_segments,
+            regions,
+            detected_language=detected_language,
+            margin_px=self._config.region_margin_px,
+        )
+        return PageOcrResult(
+            page_hash=page_hash,
+            ocr_fingerprint=self._fingerprint,
+            detected_language=detected_language,
+            regions=region_results,
+            raw_segments=raw_segments,
+        )
+
     def recognize_page(
         self,
         image_bytes: bytes,
@@ -389,16 +412,9 @@ class ChromeLensOcrAdapter:
             source_language=source_language,
             is_cancelled=is_cancelled,
         )
-        region_results = map_segments_to_regions(
-            raw_segments,
+        return self.assemble_page_ocr(
             regions,
-            detected_language=detected_lang,
-            margin_px=self._config.region_margin_px,
-        )
-        return PageOcrResult(
+            raw_segments,
             page_hash=resolved_hash,
-            ocr_fingerprint=self._fingerprint,
             detected_language=detected_lang,
-            regions=region_results,
-            raw_segments=raw_segments,
         )

@@ -129,10 +129,18 @@ class AppContainer:
         )
         saved_raw = self.repository.get_app_settings()
         reading_direction = saved_raw.get("default_reading_direction", "auto")
-        saved_backend = saved_raw.get("translation_backend", "agy_cli")
+        saved_backend = saved_raw.get("translation_backend", "ocr_gemini_api")
         if saved_backend not in ("agy_cli", "ocr_gemini_api"):
-            saved_backend = "agy_cli"
+            saved_backend = "ocr_gemini_api"
         self._active_backend = saved_backend
+
+        try:
+            saved_ocr_batch = int(saved_raw.get("ocr_gemini_batch_size", "3"))
+        except ValueError:
+            saved_ocr_batch = 3
+        if saved_ocr_batch not in (1, 3, 5):
+            saved_ocr_batch = 3
+        self._ocr_gemini_batch_size = saved_ocr_batch
 
         self.custom_fonts_dir = self.config.db_path.parent / "fonts"
         saved_font = saved_raw.get("render_font", DEFAULT_FONT_ID)
@@ -169,6 +177,7 @@ class AppContainer:
             text_translator=self.gemini_translator,
             backend_provider=self.get_active_backend,
             bubble_detector=self.bubble_detector,
+            ocr_batch_size_provider=self.get_ocr_gemini_batch_size,
         )
         self.retranslate_use_case = RetranslatePageUseCase(self.translate_use_case)
         self.edit_box_use_case = EditBoxTranslationUseCase(
@@ -202,18 +211,23 @@ class AppContainer:
             reduce_motion=saved_raw.get("reduce_motion", "0") == "1",
             translation_backend=saved_backend,
             reader_gate_size=saved_gate,
+            ocr_gemini_batch_size=saved_ocr_batch,
         )
 
         self.scheduler = PrefetchScheduler(
             self.translate_use_case,
             batch_use_case=self.translate_batch_use_case,
         )
+        initial_reader_batch = saved_ocr_batch if saved_backend == "ocr_gemini_api" else 5
         self.reader_store = ReaderStore(
             scheduler=self.scheduler,
             edit_box_use_case=self.edit_box_use_case,
             glossary_use_case=self.glossary_use_case,
             ui_invoker=ui_invoker,
-            initial_state=ReaderState(prefer_high_quality=initial_settings.prefer_high_quality),
+            initial_state=ReaderState(
+                prefer_high_quality=initial_settings.prefer_high_quality,
+                batch_size=initial_reader_batch,
+            ),
         )
 
         def _on_backend_changed(new_backend: str) -> None:
@@ -239,12 +253,14 @@ class AppContainer:
                     "reduce_motion": "1" if s.reduce_motion else "0",
                     "translation_backend": s.translation_backend,
                     "reader_gate_size": str(s.reader_gate_size),
+                    "ocr_gemini_batch_size": str(s.ocr_gemini_batch_size),
                     "render_font": self._active_font_id,
                 }
             ),
             direction_getter=self.repository.get_series_reading_direction,
             direction_saver=self.repository.save_series_reading_direction,
             on_backend_changed=_on_backend_changed,
+            on_ocr_batch_size_changed=self.set_ocr_gemini_batch_size,
         )
         self._closed = False
 
@@ -255,6 +271,12 @@ class AppContainer:
         self._active_backend = (
             "ocr_gemini_api" if backend == "ocr_gemini_api" else "agy_cli"
         )
+
+    def get_ocr_gemini_batch_size(self) -> int:
+        return self._ocr_gemini_batch_size
+
+    def set_ocr_gemini_batch_size(self, batch_size: int) -> None:
+        self._ocr_gemini_batch_size = batch_size if batch_size in (1, 3, 5) else 3
 
     @property
     def active_font_id(self) -> str:
