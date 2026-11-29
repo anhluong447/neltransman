@@ -23,7 +23,8 @@ _TEXT_FIELDS = frozenset({
     "related_trace_id",
 })
 _NUMBER_FIELDS = frozenset({
-    "page_index", "generation", "duration_ms", "queue_wait_ms", "attempt", "status_code",
+    "page_index", "generation", "chapter_generation", "duration_ms", "queue_wait_ms",
+    "attempt", "status_code",
     "retry_delay_ms", "limit", "offset", "total", "page_count", "bytes_count", "box_count",
     "slice_count", "width", "height", "input_tokens", "cached_tokens", "output_tokens",
     "thinking_tokens", "stdout_lines", "stderr_lines", "exit_code", "schema_from", "schema_to",

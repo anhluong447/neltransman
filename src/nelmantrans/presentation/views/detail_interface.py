@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QSize, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QFrame,
     QHBoxLayout,
+    QHeaderView,
     QLabel,
     QSizePolicy,
     QStackedWidget,
@@ -18,9 +21,9 @@ from PySide6.QtWidgets import (
 from qfluentwidgets import (
     BodyLabel,
     CaptionLabel,
-    CardWidget,
     ComboBox,
     IndeterminateProgressRing,
+    LargeTitleLabel,
     LineEdit,
     Pivot,
     PrimaryPushButton,
@@ -28,10 +31,9 @@ from qfluentwidgets import (
     ScrollArea,
     StrongBodyLabel,
     TableWidget,
-    TitleLabel,
 )
 
-from nelmantrans.domain.catalog_models import ChapterInfo
+from nelmantrans.domain.catalog_models import ChapterInfo, MangaSeries, ReadingProgress
 from nelmantrans.domain.chapter_order import (
     ChapterVariantGroup,
     format_chapter_variant_label,
@@ -47,7 +49,7 @@ from nelmantrans.presentation.app.intents import (
 )
 from nelmantrans.presentation.app.state import AppScreen, AppState
 from nelmantrans.presentation.app.store import AppStore
-from nelmantrans.presentation.theme import PALETTE
+from nelmantrans.presentation.theme import ThemePalette, set_secondary_text, style_with_palette
 from nelmantrans.presentation.views.widgets.cover_loader import AsyncCoverLoader
 
 _CHAPTER_PAGE_SIZE = 60
@@ -85,6 +87,36 @@ _LANG_LABELS: dict[str, str] = {
     "de": "Tiếng Đức (de)",
     "it": "Tiếng Ý (it)",
 }
+_GLOSSARY_LABELS = {
+    GlossaryCategory.TERM: "Thuật ngữ",
+    GlossaryCategory.CHARACTER: "Nhân vật",
+    GlossaryCategory.PLACE: "Địa danh",
+    GlossaryCategory.OTHER: "Khác",
+}
+
+
+def _surface_style(palette: ThemePalette) -> str:
+    return (
+        f"#detailInterface, #detailViewport, #detailCanvas {{ "
+        f"background: {palette.canvas_bg}; border: 0; }}"
+        f"#detailHero {{ background: qlineargradient(x1:0, y1:0, x2:1, y2:0, "
+        f"stop:0 {palette.card_bg}, stop:1 {palette.elevated_bg}); "
+        f"border: 1px solid {palette.border_subtle}; border-radius: 18px; }}"
+        f"#chapterRow, #glossaryPanel {{ background: {palette.card_bg}; "
+        f"border: 1px solid {palette.border_subtle}; border-radius: 12px; }}"
+    )
+
+
+class _DetailTabs(QStackedWidget):
+    """Use the visible tab's scroll height."""
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        page = self.currentWidget()
+        return page.sizeHint() if page is not None else super().sizeHint()
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        page = self.currentWidget()
+        return page.minimumSizeHint() if page is not None else super().minimumSizeHint()
 
 
 class MangaDetailInterface(ScrollArea):
@@ -97,31 +129,39 @@ class MangaDetailInterface(ScrollArea):
         on_add_glossary: Callable[[str, GlossaryEntry], tuple[GlossaryEntry, ...]],
         get_glossary: Callable[[str], tuple[GlossaryEntry, ...]],
         parent=None,
+        *,
+        on_resume: Callable[[ReadingProgress], None] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setObjectName("detailInterface")
+        self.viewport().setObjectName("detailViewport")
         self._store = app_store
         self._cover_loader = cover_loader
         self._on_add_glossary = on_add_glossary
         self._get_glossary = get_glossary
+        self._on_resume = on_resume
         self._cover_url = ""
         self._chapter_buttons: list[PushButton] = []
         self._chapter_combos: list[ComboBox] = []
-        self._last_chapter_sig: tuple[object, ...] | None = None
+        self._last_chapter_sig: tuple[str, tuple[ChapterInfo, ...]] | None = None
         self._last_lang_options: tuple[str, ...] = ()
         self._all_chapters: tuple[ChapterInfo, ...] = ()
         self._all_groups: tuple[ChapterVariantGroup, ...] = ()
         self._rendered_chapter_count: int = 0
         self._current_series = None
         self._current_series_id = ""
+        self._progress: ReadingProgress | None = None
+        self._chapter_meta_labels: list[CaptionLabel] = []
+        self._glossary_entries: tuple[GlossaryEntry, ...] | None = None
 
         self._container = QWidget(self)
+        self._container.setObjectName("detailCanvas")
         self._root = QVBoxLayout(self._container)
         self._root.setContentsMargins(28, 20, 28, 24)
         self._root.setSpacing(14)
 
         top_bar = QHBoxLayout()
-        self.back_btn = PushButton("◀ Quay lại", self._container)
+        self.back_btn = PushButton("‹ Khám phá", self._container)
         self.back_btn.clicked.connect(
             lambda: self._store.dispatch(NavigateScreenIntent(AppScreen.EXPLORE))
         )
@@ -134,49 +174,64 @@ class MangaDetailInterface(ScrollArea):
         self._root.addLayout(top_bar)
 
         # Hero metadata card
-        hero = CardWidget(self._container)
+        hero = QFrame(self._container)
+        hero.setObjectName("detailHero")
         hero_layout = QHBoxLayout(hero)
         hero_layout.setContentsMargins(18, 18, 18, 18)
         hero_layout.setSpacing(18)
 
-        self.cover_label = QLabel(hero)
-        self.cover_label.setFixedSize(160, 226)
+        self.cover_label = QLabel("Ảnh bìa", hero)
+        self.cover_label.setFixedSize(138, 196)
         self.cover_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.cover_label.setStyleSheet(
-            f"background-color: {PALETTE.elevated_bg}; border-radius: 8px;"
+        style_with_palette(
+            self.cover_label, lambda palette: (
+                f"QLabel {{ color: {palette.text_secondary}; background: {palette.elevated_bg}; "
+                f"border: 1px solid {palette.border_subtle}; border-radius: 12px; }}"
+            ),
         )
         hero_layout.addWidget(self.cover_label)
 
         info_col = QVBoxLayout()
         info_col.setSpacing(8)
-        self.title_label = TitleLabel("Chọn một bộ truyện", hero)
+        self.title_label = LargeTitleLabel("Đang mở truyện…", hero)
         self.title_label.setWordWrap(True)
+        self.title_label.setTextFormat(Qt.TextFormat.PlainText)
         self.meta_label = CaptionLabel("", hero)
-        self.meta_label.setStyleSheet(f"color: {PALETTE.text_secondary};")
+        self.meta_label.setWordWrap(True)
+        self.meta_label.setTextFormat(Qt.TextFormat.PlainText)
+        set_secondary_text(self.meta_label)
         self.tags_label = CaptionLabel("", hero)
         self.tags_label.setWordWrap(True)
-        self.tags_label.setStyleSheet(f"color: {PALETTE.accent};")
+        self.tags_label.setTextFormat(Qt.TextFormat.PlainText)
+        style_with_palette(
+            self.tags_label, lambda palette: f"QLabel {{ color: {palette.accent}; }}",
+        )
         self.desc_label = BodyLabel("", hero)
         self.desc_label.setWordWrap(True)
+        self.desc_label.setTextFormat(Qt.TextFormat.PlainText)
+        set_secondary_text(self.desc_label)
 
         cta_row = QHBoxLayout()
         self.read_cta_btn = PrimaryPushButton("Đọc từ đầu", hero)
         self.bookmark_btn = PushButton("Lưu tủ truyện", hero)
+        self.read_cta_btn.setEnabled(False)
+        self.bookmark_btn.setEnabled(False)
         cta_row.addWidget(self.read_cta_btn)
         cta_row.addWidget(self.bookmark_btn)
         cta_row.addStretch(1)
 
+        info_col.addWidget(self.tags_label)
         info_col.addWidget(self.title_label)
         info_col.addWidget(self.meta_label)
-        info_col.addWidget(self.tags_label)
-        info_col.addWidget(self.desc_label, 1)
+        info_col.addWidget(self.desc_label)
         info_col.addLayout(cta_row)
         hero_layout.addLayout(info_col, 1)
         self._root.addWidget(hero)
 
         # Pivot tabs: Chapters vs Series Glossary
         self.pivot = Pivot(self._container)
-        self.tab_stack = QStackedWidget(self._container)
+        self.tab_stack = _DetailTabs(self._container)
+        self.tab_stack.currentChanged.connect(self._sync_chapter_container_geometry)
 
         # Tab 1: Chapter list
         chapters_tab = QWidget(self.tab_stack)
@@ -185,12 +240,14 @@ class MangaDetailInterface(ScrollArea):
         ch_layout.setSpacing(8)
 
         lang_row = QHBoxLayout()
-        lang_row.addWidget(StrongBodyLabel("Ngôn ngữ chương:", chapters_tab))
+        lang_row.addWidget(StrongBodyLabel("Ngôn ngữ chương", chapters_tab))
         self.lang_filter_combo = ComboBox(chapters_tab)
+        self.lang_filter_combo.setAccessibleName("Ngôn ngữ chương")
         lang_row.addWidget(self.lang_filter_combo)
         lang_row.addSpacing(14)
-        lang_row.addWidget(StrongBodyLabel("Chiều đọc:", chapters_tab))
+        lang_row.addWidget(StrongBodyLabel("Chiều đọc", chapters_tab))
         self.dir_combo = ComboBox(chapters_tab)
+        self.dir_combo.setAccessibleName("Chiều đọc của truyện")
         self.dir_combo.addItem("Theo bộ truyện", userData="")
         self.dir_combo.addItem("RTL (Phải → Trái)", userData="rtl")
         self.dir_combo.addItem("LTR (Trái → Phải)", userData="ltr")
@@ -200,7 +257,7 @@ class MangaDetailInterface(ScrollArea):
 
         self.chapters_status_label = CaptionLabel("", chapters_tab)
         self.chapters_status_label.setWordWrap(True)
-        self.chapters_status_label.setStyleSheet(f"color: {PALETTE.text_secondary};")
+        set_secondary_text(self.chapters_status_label)
         ch_layout.addWidget(self.chapters_status_label)
 
         self.chapters_host = QWidget(chapters_tab)
@@ -218,25 +275,42 @@ class MangaDetailInterface(ScrollArea):
         self._sync_language_filter_options((), "")
 
         # Tab 2: Series Glossary
-        glossary_tab = QWidget(self.tab_stack)
+        glossary_tab = QFrame(self.tab_stack)
+        glossary_tab.setObjectName("glossaryPanel")
         gl_layout = QVBoxLayout(glossary_tab)
-        gl_layout.setContentsMargins(0, 8, 0, 0)
+        gl_layout.setContentsMargins(14, 14, 14, 14)
         gl_layout.setSpacing(8)
 
         self.glossary_table = TableWidget(glossary_tab)
         self.glossary_table.setColumnCount(3)
-        self.glossary_table.setHorizontalHeaderLabels(["Thuật ngữ gốc", "Tiếng Việt", "Loại"])
+        self.glossary_table.setHorizontalHeaderLabels(["Nguyên văn", "Tiếng Việt", "Loại"])
+        self.glossary_table.setAccessibleName("Từ điển truyện")
+        self.glossary_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        glossary_header = self.glossary_table.horizontalHeader()
+        glossary_header.setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        glossary_header.setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
+        self.glossary_table.verticalHeader().hide()
         self.glossary_table.setMinimumHeight(220)
         gl_layout.addWidget(self.glossary_table)
+        self.glossary_empty_label = CaptionLabel("Chưa có mục từ.", glossary_tab)
+        set_secondary_text(self.glossary_empty_label)
+        gl_layout.addWidget(self.glossary_empty_label)
 
         add_gl_row = QHBoxLayout()
         self.gl_src = LineEdit(glossary_tab)
-        self.gl_src.setPlaceholderText("Tên/thuật ngữ gốc...")
+        self.gl_src.setPlaceholderText("Nguyên văn")
+        self.gl_src.setAccessibleName("Nguyên văn")
         self.gl_vi = LineEdit(glossary_tab)
-        self.gl_vi.setPlaceholderText("Dịch sang tiếng Việt...")
-        self.gl_add_btn = PrimaryPushButton("Thêm Glossary", glossary_tab)
+        self.gl_vi.setPlaceholderText("Nghĩa tiếng Việt")
+        self.gl_vi.setAccessibleName("Nghĩa tiếng Việt")
+        self.gl_kind = ComboBox(glossary_tab)
+        self.gl_kind.setAccessibleName("Loại từ")
+        for category, label in _GLOSSARY_LABELS.items():
+            self.gl_kind.addItem(label, userData=category)
+        self.gl_add_btn = PrimaryPushButton("Lưu mục từ", glossary_tab)
         add_gl_row.addWidget(self.gl_src, 1)
         add_gl_row.addWidget(self.gl_vi, 1)
+        add_gl_row.addWidget(self.gl_kind)
         add_gl_row.addWidget(self.gl_add_btn)
         gl_layout.addLayout(add_gl_row)
 
@@ -249,7 +323,7 @@ class MangaDetailInterface(ScrollArea):
         )
         self.pivot.addItem(
             routeKey="glossary",
-            text="Glossary bộ truyện",
+            text="Từ điển",
             onClick=lambda: self.tab_stack.setCurrentWidget(glossary_tab),
         )
         self.pivot.setCurrentItem("chapters")
@@ -260,7 +334,7 @@ class MangaDetailInterface(ScrollArea):
         self.setWidget(self._container)
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.enableTransparentBackground()
+        style_with_palette(self, _surface_style)
 
         self._cover_loader.cover_loaded.connect(self._on_cover_loaded)
         self.lang_filter_combo.currentIndexChanged.connect(self._on_lang_filter_changed)
@@ -268,6 +342,7 @@ class MangaDetailInterface(ScrollArea):
         self.bookmark_btn.clicked.connect(self._on_bookmark_clicked)
         self.read_cta_btn.clicked.connect(self._on_read_cta_clicked)
         self.gl_add_btn.clicked.connect(self._on_add_glossary_clicked)
+        self.gl_vi.returnPressed.connect(self._on_add_glossary_clicked)
 
     def _on_dir_changed(self, _idx: int) -> None:
         if not self._current_series_id:
@@ -287,7 +362,10 @@ class MangaDetailInterface(ScrollArea):
             Qt.AspectRatioMode.KeepAspectRatioByExpanding,
             Qt.TransformationMode.SmoothTransformation,
         )
-        self.cover_label.setPixmap(scaled)
+        width, height = self.cover_label.width(), self.cover_label.height()
+        x = (scaled.width() - width) // 2
+        y = (scaled.height() - height) // 2
+        self.cover_label.setPixmap(scaled.copy(x, y, width, height))
 
     def _on_lang_filter_changed(self, _idx: int) -> None:
         lang = str(self.lang_filter_combo.currentData() or "")
@@ -300,9 +378,9 @@ class MangaDetailInterface(ScrollArea):
 
     def _on_read_cta_clicked(self) -> None:
         detail = self._store.state.selected_detail
-        if detail is None:
+        if detail is None or self._store.state.detail_loading:
             return
-        readable = [c for c in detail.chapters if c.is_readable]
+        readable = [v for group in self._all_groups for v in group.variants if v.is_readable]
         if detail.progress is not None:
             for ch in readable:
                 if ch.chapter_id == detail.progress.chapter_id:
@@ -314,8 +392,10 @@ class MangaDetailInterface(ScrollArea):
                         )
                     )
                     return
+            if self._on_resume is not None:
+                self._on_resume(detail.progress)
+                return
             if self._store.state.detail_language_filter:
-                # Progress chapter hidden by language filter: clear filter so user sees it clearly.
                 self._store.dispatch(FilterDetailLanguageIntent(""))
                 return
         if not readable:
@@ -331,22 +411,26 @@ class MangaDetailInterface(ScrollArea):
         vi = self.gl_vi.text().strip()
         if not src or not vi:
             return
-        self.gl_src.clear()
-        self.gl_vi.clear()
         entries = self._on_add_glossary(
             self._current_series_id,
             GlossaryEntry(
-                src=src, vi=vi, category=GlossaryCategory.TERM, origin="user"
+                src=src, vi=vi, category=GlossaryCategory(self.gl_kind.currentData()), origin="user"
             ),
         )
+        self.gl_src.clear()
+        self.gl_vi.clear()
         self._populate_glossary_table(entries)
 
     def _populate_glossary_table(self, entries: tuple[GlossaryEntry, ...]) -> None:
+        if entries == self._glossary_entries:
+            return
+        self._glossary_entries = entries
+        self.glossary_empty_label.setVisible(not entries)
         self.glossary_table.setRowCount(len(entries))
         for row, entry in enumerate(entries):
             self.glossary_table.setItem(row, 0, QTableWidgetItem(entry.src))
             self.glossary_table.setItem(row, 1, QTableWidgetItem(entry.vi))
-            self.glossary_table.setItem(row, 2, QTableWidgetItem(entry.category.value))
+            self.glossary_table.setItem(row, 2, QTableWidgetItem(_GLOSSARY_LABELS[entry.category]))
 
     def render_state(self, state: AppState) -> None:
         if state.detail_loading or state.chapter_loading:
@@ -356,32 +440,57 @@ class MangaDetailInterface(ScrollArea):
 
         detail = state.selected_detail
         if detail is None:
+            if state.screen == AppScreen.DETAIL:
+                self.title_label.setText(
+                    "Đang mở truyện…" if state.detail_loading else "Chi tiết truyện"
+                )
             return
 
         series = detail.series
+        changed_series = series.series_id != self._current_series_id
+        if changed_series:
+            self.pivot.setCurrentItem("chapters")
+            self.tab_stack.setCurrentIndex(0)
+            self.verticalScrollBar().setValue(0)
+            self.gl_src.clear()
+            self.gl_vi.clear()
         self._current_series_id = series.series_id
         self.title_label.setText(series.title)
-        author_txt = series.author or "Không rõ tác giả"
-        status_txt = series.status.capitalize() if series.status else ""
-        langs_txt = ", ".join(series.available_languages[:8])
+        language = series.original_language
+        language_label = _LANG_LABELS.get(language, language.upper())
+        facts = (series.author, str(series.year or ""), language_label)
         self.meta_label.setText(
-            f"{author_txt} • {series.original_language.upper()} • {status_txt} • "
-            f"Ngôn ngữ: {langs_txt}"
+            "  ·  ".join(part for part in facts if part)
         )
-        self.tags_label.setText("  |  ".join(series.tags[:8]))
-        self.desc_label.setText(series.description[:420] if series.description else "")
-        self.bookmark_btn.setText("Đã lưu ★" if detail.is_bookmarked else "Lưu tủ truyện")
+        self.tags_label.setText("  ·  ".join(series.tags[:5]))
+        self.tags_label.setVisible(bool(series.tags))
+        description = series.description.strip()
+        self.desc_label.setText(
+            description[:320].rstrip() + "…" if len(description) > 320 else description
+        )
+        self.desc_label.setToolTip(description if len(description) > 320 else "")
+        self.desc_label.setVisible(bool(description))
+        self.bookmark_btn.setText("♥ Đã lưu" if detail.is_bookmarked else "♡ Lưu tủ truyện")
+        self.bookmark_btn.setEnabled(not state.detail_loading)
 
-        if detail.progress is not None:
+        progress = detail.progress
+        can_resume = progress is not None and (
+            any(c.is_readable and c.chapter_id == progress.chapter_id for c in detail.chapters)
+            or self._on_resume is not None
+            or bool(state.detail_language_filter)
+        )
+        if can_resume:
             self.read_cta_btn.setText(
-                f"Đọc tiếp {detail.progress.chapter_label} (Trang {detail.progress.page_index + 1})"
+                f"Đọc tiếp · Trang {progress.page_index + 1}"
             )
+            self.read_cta_btn.setToolTip(progress.chapter_label)
         else:
             self.read_cta_btn.setText("Đọc từ đầu")
+            self.read_cta_btn.setToolTip("")
 
         if series.cover_url != self._cover_url:
             self._cover_url = series.cover_url
-            self.cover_label.clear()
+            self.cover_label.setText("Ảnh bìa")
             if series.cover_url:
                 cached = self._cover_loader.get_or_fetch(series.cover_url)
                 if cached is not None:
@@ -390,7 +499,11 @@ class MangaDetailInterface(ScrollArea):
         self._sync_language_filter_options(
             series.available_languages, state.detail_language_filter
         )
-        self.read_cta_btn.setEnabled(any(c.is_readable for c in detail.chapters))
+        self.read_cta_btn.setEnabled(
+            not state.detail_loading and (can_resume or any(c.is_readable for c in detail.chapters))
+        )
+        self.chapters_host.setEnabled(not state.detail_loading)
+        self.gl_add_btn.setEnabled(not state.detail_loading)
 
         dir_idx = self.dir_combo.findData(state.series_direction_override)
         if dir_idx >= 0 and self.dir_combo.currentIndex() != dir_idx:
@@ -398,8 +511,14 @@ class MangaDetailInterface(ScrollArea):
             self.dir_combo.setCurrentIndex(dir_idx)
             self.dir_combo.blockSignals(False)
 
-        self._populate_glossary_table(self._get_glossary(series.series_id))
+        if changed_series or state.screen == AppScreen.DETAIL:
+            self._populate_glossary_table(self._get_glossary(series.series_id))
+        refresh_metadata = progress != self._progress
+        self._progress = progress
         self._render_chapters(detail.chapters, series=series)
+        if refresh_metadata:
+            for combo, label in zip(self._chapter_combos, self._chapter_meta_labels, strict=True):
+                self._update_chapter_metadata(combo, label)
 
     def _sync_language_filter_options(
         self, available_languages: tuple[str, ...], active_filter: str
@@ -437,21 +556,19 @@ class MangaDetailInterface(ScrollArea):
             self.lang_filter_combo.setCurrentIndex(lang_idx)
             self.lang_filter_combo.blockSignals(False)
 
-    def _render_chapters(self, chapters: tuple[ChapterInfo, ...], *, series=None) -> None:
-        groups = group_chapters_with_variants(chapters)
-        sig = tuple(
-            (g.chapter_number, tuple((v.chapter_id, v.is_readable) for v in g.variants))
-            for g in groups
-        )
+    def _render_chapters(self, chapters: tuple[ChapterInfo, ...], *, series: MangaSeries) -> None:
+        sig = (series.series_id, chapters)
         if sig == self._last_chapter_sig:
             return
         self._last_chapter_sig = sig
         self._all_chapters = chapters
+        groups = group_chapters_with_variants(chapters)
         self._all_groups = groups
         self._current_series = series
         self._rendered_chapter_count = 0
         self._chapter_buttons.clear()
         self._chapter_combos.clear()
+        self._chapter_meta_labels.clear()
 
         while self.chapters_list_layout.count():
             item = self.chapters_list_layout.takeAt(0)
@@ -469,37 +586,65 @@ class MangaDetailInterface(ScrollArea):
         self.tab_stack.updateGeometry()
         self._container.adjustSize()
 
+    def _update_chapter_metadata(self, combo: ComboBox, label: CaptionLabel) -> None:
+        variant = combo.currentData()
+        if not isinstance(variant, ChapterInfo):
+            return
+        if variant.external_url:
+            pages = "Ngoài MangaDex"
+        elif variant.pages_count > 0:
+            pages = f"{variant.pages_count} trang"
+        else:
+            pages = "Chưa có trang"
+        variants = f"{combo.count()} phiên bản" if combo.count() > 1 else ""
+        position = ""
+        if self._progress is not None and self._progress.chapter_id == variant.chapter_id:
+            position = f"Đã đọc đến trang {self._progress.page_index + 1}"
+        label.setText(" · ".join(part for part in (pages, variants, position) if part))
+
+    @staticmethod
+    def _set_chapter_action(button: PushButton, chapter: ChapterInfo) -> None:
+        text = "Đọc"
+        if not chapter.is_readable:
+            text = "Ngoài MangaDex" if chapter.external_url else "Chưa có trang"
+        button.setText(text)
+        button.setEnabled(chapter.is_readable)
+        button.setToolTip(chapter.external_url)
+
     def _append_chapter_cards(self, start: int, end: int) -> None:
         series = self._current_series
         for group in self._all_groups[start:end]:
-            card = CardWidget(self.chapters_host)
-            card.setMinimumHeight(60)
+            card = QFrame(self.chapters_host)
+            card.setObjectName("chapterRow")
+            card.setMinimumHeight(64)
             card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             row = QHBoxLayout(card)
             row.setContentsMargins(14, 10, 14, 10)
             row.setSpacing(10)
 
             title_lbl = StrongBodyLabel(group.display_label, card)
-            variant_count = len(group.variants)
-            initial_ch = group.variants[0]
-
-            def _meta_text(ch: ChapterInfo, total_v: int = variant_count) -> str:
-                grp = ch.scanlation_group or "MangaDex"
-                return (
-                    f"[{ch.language.upper()}] • {grp} • {ch.pages_count} trang"
-                    f" • {total_v} bản dịch"
-                )
-
-            meta_lbl = CaptionLabel(_meta_text(initial_ch), card)
-            meta_lbl.setStyleSheet(f"color: {PALETTE.text_secondary};")
+            title_lbl.setTextFormat(Qt.TextFormat.PlainText)
+            title_lbl.setWordWrap(True)
+            meta_lbl = CaptionLabel("", card)
+            meta_lbl.setWordWrap(True)
+            set_secondary_text(meta_lbl)
 
             variant_combo = ComboBox(card)
-            variant_combo.setMinimumWidth(210)
+            variant_combo.setAccessibleName(f"Phiên bản {group.display_label}")
+            variant_combo.setFixedWidth(184)
             for v in group.variants:
                 variant_combo.addItem(format_chapter_variant_label(v), userData=v)
+            if self._progress is not None:
+                for i, variant in enumerate(group.variants):
+                    if variant.chapter_id == self._progress.chapter_id:
+                        variant_combo.setCurrentIndex(i)
+                        break
 
-            btn = PushButton("Đọc" if initial_ch.is_readable else "Ngoài MangaDex", card)
-            btn.setEnabled(initial_ch.is_readable)
+            initial_ch = variant_combo.currentData()
+            btn = PrimaryPushButton("Đọc", card)
+            btn.setAccessibleDescription(group.display_label)
+            self._set_chapter_action(btn, initial_ch)
+            self._update_chapter_metadata(variant_combo, meta_lbl)
 
             def _on_variant_changed(
                 _idx: int,
@@ -510,9 +655,8 @@ class MangaDetailInterface(ScrollArea):
                 chosen = combo.currentData()
                 if not isinstance(chosen, ChapterInfo):
                     return
-                m_lbl.setText(_meta_text(chosen))
-                read_btn.setText("Đọc" if chosen.is_readable else "Ngoài MangaDex")
-                read_btn.setEnabled(chosen.is_readable)
+                self._update_chapter_metadata(combo, m_lbl)
+                self._set_chapter_action(read_btn, chosen)
 
             def _on_read_clicked(
                 _checked: bool = False,
@@ -529,6 +673,7 @@ class MangaDetailInterface(ScrollArea):
             btn.clicked.connect(_on_read_clicked)
             self._chapter_combos.append(variant_combo)
             self._chapter_buttons.append(btn)
+            self._chapter_meta_labels.append(meta_lbl)
 
             col = QVBoxLayout()
             col.setSpacing(2)
@@ -552,12 +697,12 @@ class MangaDetailInterface(ScrollArea):
             return
 
         self.chapters_status_label.setText(
-            f"Hiển thị {self._rendered_chapter_count} / {total} tập ({total_variants} bản dịch)"
+            f"Hiển thị {self._rendered_chapter_count} / {total} chương · {total_variants} phiên bản"
         )
         remaining = total - self._rendered_chapter_count
         if remaining > 0:
             self.load_more_btn.setText(
-                f"Tải thêm tập ({self._rendered_chapter_count}/{total})"
+                f"Tải thêm chương ({self._rendered_chapter_count}/{total})"
             )
             self.load_more_btn.show()
         else:

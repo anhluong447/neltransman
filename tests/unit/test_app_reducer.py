@@ -16,6 +16,7 @@ from nelmantrans.presentation.app.effects import (
     RunSearchEffect,
     ShowInfoBannerEffect,
     ToggleBookmarkEffect,
+    UnloadReaderChapterEffect,
 )
 from nelmantrans.presentation.app.intents import (
     BackFromReaderIntent,
@@ -113,7 +114,8 @@ def test_search_detail_bookmark_and_chapter_open_transitions() -> None:
     assert any(isinstance(e, DownloadChapterEffect) and e.chapter == ch1 for e in fx_prev_ch)
 
     # Back from reader returns cleanly to DETAIL
-    s8, _ = reduce_app(s7, BackFromReaderIntent())
+    s8, back_effects = reduce_app(s7, BackFromReaderIntent())
+    assert any(isinstance(effect, UnloadReaderChapterEffect) for effect in back_effects)
     assert s8.screen == AppScreen.DETAIL
 
     # Opening a different series resets stale detail_language_filter from the previous series
@@ -354,3 +356,13 @@ def test_stale_request_ids_screen_escape_cross_series_and_grouped_next_chapter()
         app_store.shutdown()
         r_store.shutdown()
         sched.shutdown(wait=True)
+def test_theme_update_keeps_other_settings_and_emits_one_save() -> None:
+    from nelmantrans.presentation.app import AppSettings, SetThemeModeIntent, ThemeMode
+    from nelmantrans.presentation.app.effects import SaveSettingsEffect
+
+    initial = AppState(settings=AppSettings("ko", True, "double"), screen=AppScreen.READER)
+    night, effects = reduce_app(initial, SetThemeModeIntent(ThemeMode.NIGHT))
+    assert night.screen is AppScreen.READER
+    assert night.settings == AppSettings("ko", True, "double", ThemeMode.NIGHT)
+    assert effects == (SaveSettingsEffect(night.settings),)
+    assert reduce_app(night, SetThemeModeIntent(ThemeMode.NIGHT)) == (night, ())

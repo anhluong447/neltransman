@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 
@@ -100,6 +101,8 @@ class TranslationContext:
     glossary: tuple[GlossaryEntry, ...] = ()
     chapter_summary: str = ""
     recent_lines: tuple[str, ...] = ()
+    is_cancelled: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
+    generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -127,3 +130,4 @@ class BatchTranslationItem:
     page_hash: str
     annotated_image_path: str
     boxes: tuple[DetectedBox, ...]
+    generation: int = 0

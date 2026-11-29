@@ -27,6 +27,11 @@ class LoadChapterIntent:
 
 
 @dataclass(frozen=True)
+class UnloadChapterIntent:
+    pass
+
+
+@dataclass(frozen=True)
 class NavigateToPageIntent:
     page_index: int
 
@@ -44,6 +49,21 @@ class PrevPageIntent:
 @dataclass(frozen=True)
 class SetPeekOriginalIntent:
     peeking: bool
+
+
+@dataclass(frozen=True)
+class ToggleOriginalIntent:
+    pass
+
+
+@dataclass(frozen=True)
+class SetDisplayDirectionIntent:
+    direction: str
+
+
+@dataclass(frozen=True)
+class ToggleFocusModeIntent:
+    pass
 
 
 @dataclass(frozen=True)
@@ -94,6 +114,7 @@ class PageTranslationCompletedIntent:
     artifact: TranslatedPageArtifact
     chapter_id: str = ""
     generation: int = 0
+    chapter_generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -102,11 +123,13 @@ class PageTranslationFailedIntent:
     error: str
     chapter_id: str = ""
     generation: int = 0
+    chapter_generation: int = 0
 
 
 @dataclass(frozen=True)
 class GlossaryLoadedIntent:
     entries: tuple[GlossaryEntry, ...]
+    chapter_generation: int = 0
 
 
 @dataclass(frozen=True)
@@ -116,10 +139,14 @@ class DismissToastIntent:
 
 type ReaderIntent = (
     LoadChapterIntent
+    | UnloadChapterIntent
     | NavigateToPageIntent
     | NextPageIntent
     | PrevPageIntent
     | SetPeekOriginalIntent
+    | ToggleOriginalIntent
+    | SetDisplayDirectionIntent
+    | ToggleFocusModeIntent
     | ToggleSidebarIntent
     | ToggleFullscreenIntent
     | SwitchModeIntent

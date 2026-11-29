@@ -326,6 +326,94 @@ Mọi milestone tuân thủ nghiêm ngặt **Clean Architecture** (`domain` ← 
   đã xóa bong bóng & điền tiếng Việt kèm HUD, tua nhanh hiện `corner_loading_pill`
   và tự biến mất + fade-in khi batch 2 hoàn tất).
 
+## Giai đoạn 6 — Ổn định pipeline đọc M13
+
+Nhánh `m13-reader-pipeline-hardening` bắt đầu từ `develop@e252ad0`.
+[Checklist M13](superpowers/plans/2026-11-29-m13-reader-pipeline-hardening.md)
+và [thiết kế](superpowers/specs/2026-11-29-m13-reader-pipeline-hardening-design.md)
+ghi lại các trường hợp tái hiện và tiêu chí nghiệm thu.
+
+- Trang lỗi giữ ảnh gốc và chờ lệnh dịch lại. Một trang lỗi không làm batch mất
+  kết quả đã có. Khi lật trang, scheduler tăng độ ưu tiên của batch hiện hữu.
+- Reader kiểm tra phiên chương và thế hệ trang trước khi cập nhật state hoặc
+  lưu ảnh đã render. Bộ đệm ảnh có vùng tạm trên đĩa cho ảnh vượt giới hạn RAM.
+  Quay lại khỏi Reader, đổi chương và đóng ứng dụng giải phóng vùng tạm.
+- Hủy cổng mở chương giải phóng luồng điều phối. AGY áp dụng timeout và hủy
+  cho cả lúc gửi prompt lẫn lúc chờ phản hồi. Log ghi cùng mã job cho batch
+  và gắn đúng chỉ số, thế hệ trang cho từng thao tác.
+
+### Kiểm chứng hậu milestone M13
+
+- Suite đầy đủ bằng venv dự án đạt **118 passed, 1 skipped**. Ruff và ba test
+  ranh giới Clean Architecture/MVI đều đạt. Test chạy detector ONNX với ảnh
+  manga thật, SQLite qua luồng mở lại chương, Qt offscreen và AGY subprocess giả.
+- Review độc lập kiểm tra thoát Reader, chỉnh ô thoại ở thế hệ 0, lỗi dịch dự
+  phòng, hủy khi kẹt ghi stdin và đọc lại ảnh khi dùng Space. Các đường lỗi
+  này có test tự động.
+- Lần chạy MangaDex live dừng do socket Windows `WinError 10013`. AGY thật
+  chưa được kiểm chứng trong phiên này. Kết nối GitHub cổng 443 thất bại khi
+  push nhánh, nên bước mở PR vào `develop` còn chờ kết nối.
+- Hướng kiểm chứng cho M14 là đo RSS và độ trễ cuộn Long Strip trên chương dài.
+  Bộ đệm 128 MiB áp dụng cho ảnh mã hóa trong Reader. Ảnh giải mã trong Qt và
+  dữ liệu giữ trong hàng đợi có vòng đời riêng. Detector và renderer native
+  nhận hủy giữa các bước, còn HTTP đang chạy chịu timeout của adapter.
+
+## M14 — Vườn Mơ và Đêm Sao
+
+Nhánh `m14-reader-theme` tách từ `develop@e252ad0`. Cài đặt và nút trong HUD
+của Reader dùng chung một giá trị. Vườn Mơ là mặc định, Đêm Sao là chế độ tối.
+Đổi chế độ áp dụng ngay. Tùy chọn được ghi theo thứ tự người dùng chọn và hoàn
+tất khi đóng ứng dụng. Thiết lập thiếu hoặc lạ được đọc thành Vườn Mơ.
+
+### Kiểm chứng hậu milestone M14
+
+- Mock HTML offline chạy qua Edge với hai chế độ. Đã thử giữ vị trí cuộn,
+  focus bàn phím, đổi khi đang dịch lại, cửa sổ hẹp, khởi động lại và dữ liệu
+  Tiệm Mèo lưu từ mock cũ.
+- App Qt qua **104 test, 1 test live bỏ qua mặc định** với venv dự án. Ruff
+  và các test ranh giới Clean Architecture/MVI đạt. Kiểm tra ảnh Qt thật ở
+  Cài đặt và Reader cho cả hai bảng màu, dùng một trang manga fixture.
+- Review độc lập xác nhận bảo toàn ảnh, trang và cuộn khi đổi màu. Các test hồi quy
+  kiểm tra stylesheet ổn định qua nhiều lần chuyển, màu chữ phụ áp dụng đúng,
+  focus nhìn thấy và màn chi tiết ẩn không đọc lại từ điển khi chỉ chuyển theme.
+- Qt dùng chuyển nền Fluent 170 ms khi hiệu ứng được bật, hoặc 0 ms khi Windows
+  tắt ảnh động vùng nội dung. Nút HUD có nhãn trợ năng cố định. Tab vào nút đổi
+  giao diện, G mở từ điển và Space giữ chức năng xem ảnh gốc trong khung đọc.
+  [Tùy chọn ảnh động Windows](https://learn.microsoft.com/en-us/windows/win32/winauto/client-area-animation)
+- Khi cập nhật QFluentWidgets ở milestone sau, chạy lại test chuyển theme
+  liên tiếp. Phiên bản đang dùng có thể lồng quy tắc QSS ở API refresh mặc định.
+
+## M15 — Giao diện Qt theo mock đã duyệt
+
+Nhánh `m15-native-ui` kết hợp M13 và M14 trên nền `develop@e252ad0`. Các màn Khám phá,
+Chi tiết, Tủ truyện, Lịch sử, Reader, Cài đặt và Chẩn đoán dùng giao diện PySide6. Vườn Mơ
+và Đêm Sao đồng bộ giữa Cài đặt và Reader. Bố cục, chiều đọc và giảm chuyển động có tùy
+chọn riêng. Bộ lọc thể loại áp dụng trên kết quả hiện tại của Khám phá.
+
+### Kiểm chứng hậu milestone M15
+
+- Suite cuối trên Windows với venv dự án đạt **145 passed, 1 skipped**. Ruff và
+  `git diff --check` đạt. Suite ghi hai cảnh báo từ Starlette TestClient và QFluentWidgets.
+- Test Qt bao phủ tìm truyện bằng bàn phím, lưu truyện, mở lại vị trí đọc chính xác, tải
+  chương lỗi rồi thử lại, hủy tải trước khi dữ liệu chi tiết về, tải muộn giữa hai truyện,
+  chiều đọc, bố cục, chế độ tập trung, đổi giao diện và mở lại với cài đặt đã lưu.
+- Review độc lập bổ sung lấy metadata theo ID của bản chương đã lưu nếu feed thiếu bản
+  đó. Cover cache được kiểm tra riêng để xác nhận xóa ảnh bìa giữ được cache trang và
+  các tệp khác. Bridge và xuất chẩn đoán có test tích hợp.
+- Kiểm tra trực quan từ app Qt với dữ liệu fixture ở cả hai bảng màu. Chuyển cột Cài
+  đặt ra khỏi sự kiện đổi kích thước và giữ ngăn từ điển trong cùng một layout để xử lý
+  lỗi native khi thu hẹp cửa sổ.
+- Smoke test khởi động đường dẫn desktop với ảnh manga cục bộ. Detector ONNX tìm 15
+  vùng chữ. Tiến trình AGY nhận lượt và được hủy khi app đóng. Kiểm thử kết quả dịch
+  từ model thật còn chờ đăng nhập AGY.
+- Kiểm chứng bổ sung trên máy Windows chính (ngoài sandbox) trước khi mở PR:
+  `ruff check src tests benchmarks` đạt, `pytest -v` đạt **145 passed, 1 skipped**,
+  đã sửa lỗi `MangaDexApiClient.get_chapter_feed(..., include_external=True)`
+  gửi `includeExternalUrl=1` (làm MangaDex trả 0 chương thường) bằng cách bỏ tham số
+  này khi muốn lấy đủ cả chương thường và chương ngoài, giúp test MangaDex live
+  (`NELMANTRANS_LIVE_TEST=1`) đạt **1 passed** (cùng `test_mangadex_client.py`: **5 passed
+  in 10.03s**), và đã chụp kiểm tra giao diện thật ở cả **Vườn Mơ** và **Đêm Sao**.
+
 ## Phụ lục: Kết quả Phase 0 Benchmark (M0)
 
 Đã chạy thực tế trên `benchmarks/data/sample_page_01_som.jpg` (6 box) và `sample_page_02_som.jpg` (4 box) bằng `benchmarks/bench_agy_manga.py` với `gemini-3.8-flash-low` (`--effort low`, `--disable-slash-commands`, `--json-schema`, `--add-dir`).

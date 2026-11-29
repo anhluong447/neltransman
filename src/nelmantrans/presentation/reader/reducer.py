@@ -8,6 +8,7 @@ from nelmantrans.application.dtos import JobPriority
 from nelmantrans.presentation.reader.effects import (
     EditBoxEffect,
     LoadGlossaryEffect,
+    PromotePagesEffect,
     ReaderEffect,
     ShowToastEffect,
     SwitchChapterSchedulerEffect,
@@ -28,11 +29,15 @@ from nelmantrans.presentation.reader.intents import (
     ReaderIntent,
     RetranslateCurrentPageIntent,
     RetranslatePageIntent,
+    SetDisplayDirectionIntent,
     SetPeekOriginalIntent,
     SetPreferHighQualityIntent,
     SwitchModeIntent,
+    ToggleFocusModeIntent,
     ToggleFullscreenIntent,
+    ToggleOriginalIntent,
     ToggleSidebarIntent,
+    UnloadChapterIntent,
     UpsertGlossaryIntent,
 )
 from nelmantrans.presentation.reader.state import (
@@ -82,6 +87,7 @@ def _make_translate_effect(
         generation=page.generation,
         force_retranslate=force_retranslate,
         high_quality=use_hq,
+        chapter_generation=state.chapter_generation,
     )
 
 
@@ -110,6 +116,7 @@ def _make_batch_effect(
         priority=priority,
         force_retranslate=force_retranslate,
         high_quality=use_hq,
+        chapter_generation=state.chapter_generation,
     )
 
 
@@ -117,6 +124,7 @@ def _schedule_visible_and_prefetch(
     state: ReaderState,
     *,
     batch_size: int = BATCH_SIZE,
+    promote_visible: bool = False,
 ) -> tuple[ReaderState, tuple[ReaderEffect, ...]]:
     """Keep the current 5-page batch HIGH priority and quietly roll the next 5-page batch."""
     if not state.pages:
@@ -130,6 +138,14 @@ def _schedule_visible_and_prefetch(
     if state.mode == ReaderMode.DOUBLE and state.current_index + 1 < total:
         visible_indices.append(state.current_index + 1)
 
+    if promote_visible:
+        queued = tuple(
+            (idx, pages[idx].generation)
+            for idx in visible_indices if pages[idx].status == PageStatus.TRANSLATING
+        )
+        if queued:
+            effects.append(PromotePagesEffect(state.chapter_id, state.chapter_generation, queued))
+
     high_batch_ids = sorted({idx // batch_size for idx in visible_indices})
     for b_idx in high_batch_ids:
         start = b_idx * batch_size
@@ -137,7 +153,7 @@ def _schedule_visible_and_prefetch(
         to_run: list[PageViewModel] = []
         for idx in range(start, end):
             p = pages[idx]
-            if p.status in (PageStatus.IDLE, PageStatus.ERROR):
+            if p.status == PageStatus.IDLE:
                 updated = replace(
                     p,
                     status=PageStatus.TRANSLATING,
@@ -148,17 +164,6 @@ def _schedule_visible_and_prefetch(
                 to_run.append(updated)
         if to_run:
             effects.append(_make_batch_effect(state, to_run, priority=JobPriority.HIGH))
-        else:
-            # Upgrade any already-queued pages in this batch that are still visible
-            visible_translating = [
-                pages[idx]
-                for idx in visible_indices
-                if idx // batch_size == b_idx and pages[idx].status == PageStatus.TRANSLATING
-            ]
-            if visible_translating:
-                effects.append(
-                    _make_batch_effect(state, visible_translating, priority=JobPriority.HIGH)
-                )
 
     # Quietly prefetch the next unfinished 5-page batch so user never hits a stall
     start_after = max(high_batch_ids) + 1
@@ -212,23 +217,51 @@ def _schedule_page_retranslate(
     )
 
 
+def accepts_page_result(
+    state: ReaderState,
+    intent: PageTranslationCompletedIntent | PageTranslationFailedIntent,
+) -> bool:
+    if intent.chapter_id and intent.chapter_id != state.chapter_id:
+        return False
+    if intent.chapter_generation and intent.chapter_generation != state.chapter_generation:
+        return False
+    if not 0 <= intent.page_index < state.total_pages:
+        return False
+    page = state.pages[intent.page_index]
+    if (intent.chapter_generation or intent.generation) and intent.generation != page.generation:
+        return False
+    return (
+        isinstance(intent, PageTranslationFailedIntent)
+        or page.page_hash == intent.artifact.page_hash
+    )
+
+
 def reduce_reader(
     state: ReaderState,
     intent: ReaderIntent,
 ) -> tuple[ReaderState, tuple[ReaderEffect, ...]]:
     """Pure state transition function for the manga reader MVI loop."""
+    if isinstance(intent, UnloadChapterIntent):
+        generation = state.chapter_generation + 1
+        return ReaderState(
+            chapter_generation=generation, prefer_high_quality=state.prefer_high_quality,
+            mode=state.mode, sidebar_open=state.sidebar_open, fullscreen=state.fullscreen,
+        ), (SwitchChapterSchedulerEffect("", generation),)
+
     if isinstance(intent, LoadChapterIntent):
         err_map = dict(intent.page_errors)
         pre_map = dict(intent.pre_translated)
+        summary = intent.chapter_summary
         raw_pages: list[PageViewModel] = []
         for idx, raw in enumerate(intent.page_images):
             vm = PageViewModel.from_raw(idx, raw)
-            if idx in pre_map:
-                art = pre_map[idx]
+            art = pre_map.get(idx)
+            if raw and art is not None and art.page_hash == vm.page_hash:
                 tr = art.translation
                 det = art.detection
                 has_total_failure = not tr.boxes and bool(tr.warnings)
                 if not has_total_failure:
+                    summary = tr.summary or summary
                     vm = replace(
                         vm,
                         has_translated=bool(art.rendered_image_bytes),
@@ -238,6 +271,11 @@ def reduce_reader(
                         status=PageStatus.READY,
                         from_cache=art.from_cache,
                         warnings=tr.warnings,
+                    )
+                else:
+                    vm = replace(
+                        vm, status=PageStatus.ERROR, warnings=tr.warnings,
+                        error_message="; ".join(tr.warnings),
                     )
             if vm.status != PageStatus.READY and (idx in err_map or not raw):
                 vm = replace(
@@ -253,10 +291,6 @@ def reduce_reader(
             if intent.prefer_high_quality is None
             else intent.prefer_high_quality
         )
-        summary = intent.chapter_summary
-        for pre_art in pre_map.values():
-            if pre_art.translation.summary:
-                summary = pre_art.translation.summary
         next_state = replace(
             state,
             series_id=intent.series_id,
@@ -275,8 +309,8 @@ def reduce_reader(
             toast_message="",
         )
         effects: list[ReaderEffect] = [
-            SwitchChapterSchedulerEffect(chapter_id=intent.chapter_id),
-            LoadGlossaryEffect(series_id=intent.series_id),
+            SwitchChapterSchedulerEffect(intent.chapter_id, next_state.chapter_generation),
+            LoadGlossaryEffect(intent.series_id, next_state.chapter_generation),
         ]
         scheduled_state, sched_effects = _schedule_visible_and_prefetch(next_state)
         effects.extend(sched_effects)
@@ -289,7 +323,7 @@ def reduce_reader(
         if target == state.current_index:
             return state, ()
         next_state = replace(state, current_index=target, peek_original=False)
-        return _schedule_visible_and_prefetch(next_state)
+        return _schedule_visible_and_prefetch(next_state, promote_visible=True)
 
     if isinstance(intent, NextPageIntent):
         if not state.pages:
@@ -299,7 +333,7 @@ def reduce_reader(
         if target == state.current_index:
             return state, (ShowToastEffect("Đã ở trang cuối của chương"),)
         next_state = replace(state, current_index=target, peek_original=False)
-        return _schedule_visible_and_prefetch(next_state)
+        return _schedule_visible_and_prefetch(next_state, promote_visible=True)
 
     if isinstance(intent, PrevPageIntent):
         if not state.pages:
@@ -309,12 +343,23 @@ def reduce_reader(
         if target == state.current_index:
             return state, (ShowToastEffect("Đã ở trang đầu của chương"),)
         next_state = replace(state, current_index=target, peek_original=False)
-        return _schedule_visible_and_prefetch(next_state)
+        return _schedule_visible_and_prefetch(next_state, promote_visible=True)
 
     if isinstance(intent, SetPeekOriginalIntent):
         if state.peek_original == intent.peeking:
             return state, ()
         return replace(state, peek_original=intent.peeking), ()
+
+    if isinstance(intent, ToggleOriginalIntent):
+        return replace(state, original_selected=not state.original_selected), ()
+
+    if isinstance(intent, SetDisplayDirectionIntent):
+        if intent.direction not in ("ltr", "rtl") or state.display_direction == intent.direction:
+            return state, ()
+        return replace(state, display_direction=intent.direction), ()
+
+    if isinstance(intent, ToggleFocusModeIntent):
+        return replace(state, focus_mode=not state.focus_mode), ()
 
     if isinstance(intent, ToggleSidebarIntent):
         return replace(state, sidebar_open=not state.sidebar_open), ()
@@ -326,7 +371,7 @@ def reduce_reader(
         if state.mode == intent.mode:
             return state, ()
         next_state = replace(state, mode=intent.mode)
-        return _schedule_visible_and_prefetch(next_state)
+        return _schedule_visible_and_prefetch(next_state, promote_visible=True)
 
     if isinstance(intent, SetPreferHighQualityIntent):
         if state.prefer_high_quality == intent.prefer_high_quality:
@@ -352,25 +397,20 @@ def reduce_reader(
                 reading_direction=state.reading_direction,
                 chapter_id=state.chapter_id,
                 generation=page.generation,
+                chapter_generation=state.chapter_generation,
             ),
         )
 
     if isinstance(intent, UpsertGlossaryIntent):
         return state, (
-            UpsertGlossaryEffect(series_id=state.series_id, entry=intent.entry),
+            UpsertGlossaryEffect(state.series_id, intent.entry, state.chapter_generation),
         )
 
     if isinstance(intent, PageTranslationCompletedIntent):
-        if intent.chapter_id and intent.chapter_id != state.chapter_id:
+        if not accepts_page_result(state, intent):
             return state, ()
         idx = intent.page_index
-        if not (0 <= idx < state.total_pages):
-            return state, ()
         page = state.pages[idx]
-        if page.page_hash != intent.artifact.page_hash:
-            return state, ()
-        if intent.generation and intent.generation != page.generation:
-            return state, ()
 
         tr = intent.artifact.translation
         det = intent.artifact.detection
@@ -392,7 +432,7 @@ def reduce_reader(
 
         effects: list[ReaderEffect] = []
         if tr.glossary_updates and state.series_id:
-            effects.append(LoadGlossaryEffect(series_id=state.series_id))
+            effects.append(LoadGlossaryEffect(state.series_id, state.chapter_generation))
         if has_total_failure and idx == state.current_index:
             effects.append(ShowToastEffect(f"Lỗi dịch trang {idx + 1}: {updated.error_message}"))
         next_state, sched_fx = _schedule_visible_and_prefetch(next_state)
@@ -400,21 +440,19 @@ def reduce_reader(
         return next_state, tuple(effects)
 
     if isinstance(intent, PageTranslationFailedIntent):
-        if intent.chapter_id and intent.chapter_id != state.chapter_id:
+        if not accepts_page_result(state, intent):
             return state, ()
         idx = intent.page_index
-        if not (0 <= idx < state.total_pages):
-            return state, ()
         page = state.pages[idx]
-        if intent.generation and intent.generation != page.generation:
-            return state, ()
         updated = replace(page, status=PageStatus.ERROR, error_message=intent.error)
-        next_state = state.with_page(idx, updated)
+        next_state, effects = _schedule_visible_and_prefetch(state.with_page(idx, updated))
         if idx == state.current_index:
-            return next_state, (ShowToastEffect(f"Lỗi dịch trang {idx + 1}: {intent.error}"),)
-        return next_state, ()
+            effects += (ShowToastEffect(f"Lỗi dịch trang {idx + 1}: {intent.error}"),)
+        return next_state, effects
 
     if isinstance(intent, GlossaryLoadedIntent):
+        if intent.chapter_generation and intent.chapter_generation != state.chapter_generation:
+            return state, ()
         return replace(state, glossary=intent.entries), ()
 
     if isinstance(intent, DismissToastIntent):

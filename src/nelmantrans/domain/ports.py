@@ -117,7 +117,10 @@ class MangaCatalogPort(Protocol):
         languages: tuple[str, ...] = (),
         limit: int = 100,
         offset: int = 0,
+        include_external: bool = False,
     ) -> tuple[ChapterInfo, ...]: ...
+
+    def get_chapter_info(self, series_id: str, chapter_id: str) -> ChapterInfo: ...
 
     def get_chapter_page_urls(self, chapter_id: str) -> tuple[str, ...]: ...
 

@@ -38,13 +38,14 @@ from nelmantrans.presentation.app.intents import (
     SearchMangaIntent,
     SeriesDirectionLoadedIntent,
     SetSeriesReadingDirectionIntent,
+    SetThemeModeIntent,
     SyncBridgeChapterIntent,
     ToggleBookmarkIntent,
     UpdateChapterLoadingIntent,
     UpdateSettingsIntent,
 )
 from nelmantrans.presentation.app.reducer import reduce_app
-from nelmantrans.presentation.app.state import AppScreen, AppSettings, AppState
+from nelmantrans.presentation.app.state import AppScreen, AppSettings, AppState, ThemeMode
 from nelmantrans.presentation.app.store import AppStore
 
 __all__ = [
@@ -85,8 +86,10 @@ __all__ = [
     "SearchMangaIntent",
     "SeriesDirectionLoadedIntent",
     "SetSeriesReadingDirectionIntent",
+    "SetThemeModeIntent",
     "ShowInfoBannerEffect",
     "SyncBridgeChapterIntent",
+    "ThemeMode",
     "ToggleBookmarkEffect",
     "ToggleBookmarkIntent",
     "UpdateChapterLoadingIntent",

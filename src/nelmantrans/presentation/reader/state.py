@@ -71,6 +71,17 @@ class ReaderState:
     glossary: tuple[GlossaryEntry, ...] = ()
     chapter_summary: str = ""
     toast_message: str = ""
+    original_selected: bool = False
+    display_direction: str | None = None
+    focus_mode: bool = False
+
+    @property
+    def viewing_original(self) -> bool:
+        return self.original_selected or self.peek_original
+
+    @property
+    def page_direction(self) -> str:
+        return self.display_direction or self.reading_direction.strip().lower()
 
     @property
     def total_pages(self) -> int:

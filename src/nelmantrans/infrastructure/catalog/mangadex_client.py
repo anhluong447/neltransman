@@ -144,6 +144,7 @@ class MangaDexApiClient:
         self._last_request_ts = 0.0
         self._image_sem = threading.Semaphore(max(1, self._config.max_image_concurrency))
         self._mem_lock = threading.Lock()
+        self._cover_disk_lock = threading.Lock()
         self._cover_mem_images: OrderedDict[str, bytes] = OrderedDict()
         self._page_mem_images: OrderedDict[str, bytes] = OrderedDict()
         self._page_mem_bytes = 0
@@ -290,10 +291,11 @@ class MangaDexApiClient:
                 ("order[volume]", "asc"),
                 ("order[chapter]", "asc"),
                 ("includes[]", "scanlation_group"),
-                ("includeExternalUrl", "1" if include_external else "0"),
             ]
             if not include_external:
-                params.append(("includeEmptyPages", "0"))
+                # MangaDex treats includeExternalUrl=1 as external-only;
+                # omit both flags when fetching all chapters.
+                params.extend([("includeExternalUrl", "0"), ("includeEmptyPages", "0")])
             for lang in languages:
                 params.append(("translatedLanguage[]", lang))
 
@@ -307,29 +309,7 @@ class MangaDexApiClient:
                 _LOG, "catalog.feed.batch", offset=cur_offset, limit=batch_limit,
                 page_count=len(raw_items), total=payload.get("total"),
             )
-            for item in raw_items:
-                attrs = item.get("attributes") or {}
-                rels = item.get("relationships") or ()
-                group_name = ""
-                for rel in rels:
-                    if isinstance(rel, dict) and rel.get("type") == "scanlation_group":
-                        group_name = str((rel.get("attributes") or {}).get("name") or "").strip()
-                        break
-
-                chapters.append(
-                    ChapterInfo(
-                        chapter_id=str(item.get("id") or ""),
-                        series_id=series_id,
-                        chapter_number=str(attrs.get("chapter") or ""),
-                        title=str(attrs.get("title") or ""),
-                        volume=str(attrs.get("volume") or ""),
-                        language=str(attrs.get("translatedLanguage") or ""),
-                        scanlation_group=group_name,
-                        pages_count=int(attrs.get("pages") or 0),
-                        published_at=str(attrs.get("publishAt") or ""),
-                        external_url=str(attrs.get("externalUrl") or ""),
-                    )
-                )
+            chapters.extend(self._parse_chapter_item(series_id, item) for item in raw_items)
 
             raw_total = payload.get("total")
             if raw_total is None or not raw_items:
@@ -344,6 +324,41 @@ class MangaDexApiClient:
                 "MangaDex chapter feed for %s reached max_feed_chapters cap (%d)", series_id, cap
             )
         return tuple(chapters)
+
+    def get_chapter_info(self, series_id: str, chapter_id: str) -> ChapterInfo:
+        response = self._request_with_retry(
+            f"{self._config.base_url.rstrip('/')}/chapter/{chapter_id}",
+            params=[("includes[]", "scanlation_group")],
+        )
+        item = response.json().get("data") or {}
+        relationships = item.get("relationships") or ()
+        if item.get("id") != chapter_id or not any(
+            relation.get("type") == "manga" and relation.get("id") == series_id
+            for relation in relationships if isinstance(relation, dict)
+        ):
+            raise ValueError(f"MangaDex chapter {chapter_id} does not belong to series {series_id}")
+        return self._parse_chapter_item(series_id, item)
+
+    @staticmethod
+    def _parse_chapter_item(series_id: str, item: dict[str, Any]) -> ChapterInfo:
+        attrs = item.get("attributes") or {}
+        group_name = ""
+        for relation in item.get("relationships") or ():
+            if isinstance(relation, dict) and relation.get("type") == "scanlation_group":
+                group_name = str((relation.get("attributes") or {}).get("name") or "").strip()
+                break
+        return ChapterInfo(
+            chapter_id=str(item.get("id") or ""),
+            series_id=series_id,
+            chapter_number=str(attrs.get("chapter") or ""),
+            title=str(attrs.get("title") or ""),
+            volume=str(attrs.get("volume") or ""),
+            language=str(attrs.get("translatedLanguage") or ""),
+            scanlation_group=group_name,
+            pages_count=int(attrs.get("pages") or 0),
+            published_at=str(attrs.get("publishAt") or ""),
+            external_url=str(attrs.get("externalUrl") or ""),
+        )
 
     def get_chapter_page_urls(self, chapter_id: str) -> tuple[str, ...]:
         resp = self._request_with_retry(
@@ -442,21 +457,43 @@ class MangaDexApiClient:
             return
         key = hashlib.sha256(url.encode("utf-8")).hexdigest()
         target = self._cover_dir / f"{key}.bin"
-        try:
-            fd, tmp_name = tempfile.mkstemp(prefix="cov_", suffix=".tmp", dir=self._cover_dir)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-            os.replace(tmp_name, target)
-            self._evict_cover_disk_cache(preserve=target)
-        except OSError as exc:
-            _LOG.warning("Failed writing cover cache for %s: %s", url, exc)
+        with self._cover_disk_lock:
+            try:
+                fd, tmp_name = tempfile.mkstemp(prefix="cov_", suffix=".tmp", dir=self._cover_dir)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                os.replace(tmp_name, target)
+                self._evict_cover_disk_cache(preserve=target)
+            except OSError as exc:
+                _LOG.warning("Failed writing cover cache for %s: %s", url, exc)
+
+    def _cover_cache_files(self) -> tuple[Path, ...]:
+        if self._cover_dir is None:
+            return ()
+        return tuple(
+            path for path in self._cover_dir.glob("*.bin")
+            if len(path.stem) == 64 and all(ch in "0123456789abcdef" for ch in path.stem)
+            and not path.is_symlink() and path.is_file()
+        )
+
+    def cover_cache_bytes(self) -> int:
+        """Size of disposable cover files on disk."""
+        with self._cover_disk_lock:
+            return sum(path.stat().st_size for path in self._cover_cache_files())
+
+    def clear_cover_cache(self) -> None:
+        """Remove cover bytes while leaving chapter images and other files alone."""
+        with self._cover_disk_lock, self._mem_lock:
+            self._cover_mem_images.clear()
+            for path in self._cover_cache_files():
+                path.unlink(missing_ok=True)
 
     def _evict_cover_disk_cache(self, *, preserve: Path | None = None) -> None:
         if self._cover_dir is None:
             return
         cap = max(0, int(self._config.max_cover_cache_bytes))
         files = sorted(
-            (p for p in self._cover_dir.glob("*.bin") if p.is_file()),
+            self._cover_cache_files(),
             key=lambda p: p.stat().st_mtime,
         )
         total = sum(p.stat().st_size for p in files)
@@ -500,10 +537,15 @@ class MangaDexApiClient:
             if self._cover_dir is not None:
                 key = hashlib.sha256(url.encode("utf-8")).hexdigest()
                 cache_file = self._cover_dir / f"{key}.bin"
-                if cache_file.exists():
-                    data = cache_file.read_bytes()
-                    with self._mem_lock:
-                        self._cover_mem_images[url] = data
+                with self._cover_disk_lock:
+                    try:
+                        data = cache_file.read_bytes()
+                    except FileNotFoundError:
+                        data = None
+                    if data is not None:
+                        with self._mem_lock:
+                            self._cover_mem_images[url] = data
+                if data is not None:
                     log_event(_LOG, "catalog.image.cache", target="cover", cache_status="disk_hit")
                     return data
         else:

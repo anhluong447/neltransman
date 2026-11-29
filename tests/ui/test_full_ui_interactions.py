@@ -120,6 +120,7 @@ class _InteractiveFakeCatalog:
         languages: tuple[str, ...] = (),
         limit: int = 100,
         offset: int = 0,
+        include_external: bool = False,
     ) -> tuple[ChapterInfo, ...]:
         if series_id == "s-empty":
             return ()

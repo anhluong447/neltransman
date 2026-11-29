@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from enum import IntEnum
 
 from nelmantrans.domain.models import PageTranslationResult
@@ -33,6 +34,8 @@ class PageInput:
     recent_lines: tuple[str, ...] = ()
     trace_id: str = ""
     generation: int = 0
+    chapter_generation: int = 0
+    is_cancelled: Callable[[], bool] | None = field(default=None, repr=False, compare=False)
 
     def resolved_hash(self) -> str:
         return self.page_hash or hashlib.sha256(self.image_bytes).hexdigest()

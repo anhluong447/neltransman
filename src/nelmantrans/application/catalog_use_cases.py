@@ -6,7 +6,7 @@ import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from nelmantrans.application.diagnostic_context import bind_diagnostic_context, log_event
 from nelmantrans.domain.catalog_models import (
@@ -61,7 +61,9 @@ class GetMangaDetailUseCase:
         languages: tuple[str, ...] = (),
     ) -> MangaDetailResult:
         series = self._catalog.get_manga_detail(series_id)
-        chapters = self._catalog.get_chapter_feed(series_id, languages=languages)
+        chapters = self._catalog.get_chapter_feed(
+            series_id, languages=languages, include_external=True,
+        )
         is_bookmarked = self._library_repo.is_bookmarked(series_id)
         progress = self._library_repo.get_reading_progress(series_id)
         return MangaDetailResult(
@@ -70,6 +72,13 @@ class GetMangaDetailUseCase:
             is_bookmarked=is_bookmarked,
             progress=progress,
         )
+
+    def execute_for_resume(self, progress: ReadingProgress) -> MangaDetailResult:
+        detail = self.execute(progress.series_id)
+        if any(chapter.chapter_id == progress.chapter_id for chapter in detail.chapters):
+            return detail
+        chapter = self._catalog.get_chapter_info(progress.series_id, progress.chapter_id)
+        return replace(detail, chapters=(*detail.chapters, chapter))
 
 
 _LOG = logging.getLogger(__name__)

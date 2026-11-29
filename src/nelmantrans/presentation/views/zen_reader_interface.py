@@ -1,17 +1,39 @@
-"""Zen Manga Reader interface with easy-to-wake HUD, arrow key navigation, and corner loader."""
+"""Native manga reader with responsive controls and a distraction-free canvas."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QEvent, QObject, Qt, QTimer
-from PySide6.QtGui import QFocusEvent, QKeyEvent, QMouseEvent
+from PySide6.QtCore import (
+    Property,
+    QAbstractAnimation,
+    QEasingCurve,
+    QEvent,
+    QObject,
+    QPropertyAnimation,
+    QRectF,
+    QSize,
+    Qt,
+    QTimer,
+    Signal,
+)
+from PySide6.QtGui import (
+    QColor,
+    QFocusEvent,
+    QKeyEvent,
+    QKeySequence,
+    QMouseEvent,
+    QPainter,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
+    QHeaderView,
+    QLabel,
     QLineEdit,
     QScrollArea,
-    QSlider,
+    QSizePolicy,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -26,19 +48,27 @@ from qfluentwidgets import (
     LineEdit,
     PrimaryPushButton,
     PushButton,
+    Slider,
     StrongBodyLabel,
     TableWidget,
+    isDarkTheme,
 )
 
 from nelmantrans.domain.models import GlossaryCategory, GlossaryEntry
+from nelmantrans.presentation.app.state import ThemeMode
 from nelmantrans.presentation.reader.effects import ReaderEffect, ShowToastEffect
 from nelmantrans.presentation.reader.intents import (
     NavigateToPageIntent,
     NextPageIntent,
     PrevPageIntent,
     RetranslateCurrentPageIntent,
+    RetranslatePageIntent,
+    SetDisplayDirectionIntent,
     SetPeekOriginalIntent,
     SwitchModeIntent,
+    ToggleFocusModeIntent,
+    ToggleOriginalIntent,
+    ToggleSidebarIntent,
     UpsertGlossaryIntent,
 )
 from nelmantrans.presentation.reader.state import (
@@ -48,8 +78,60 @@ from nelmantrans.presentation.reader.state import (
     ReaderState,
 )
 from nelmantrans.presentation.reader.store import ReaderStore
-from nelmantrans.presentation.theme import PALETTE
+from nelmantrans.presentation.theme import ThemePalette, palette_for, style_with_palette
 from nelmantrans.presentation.views.reader_window import FadePageCanvas
+
+
+def _reader_style(palette: ThemePalette) -> str:
+    return (
+        f"#zenReaderInterface {{ background: {palette.canvas_bg}; }}"
+        "#zenReaderViewport, #zenReaderPages, #readerPageRow { background: transparent; }"
+        f"#readerTitle {{ color: {palette.text_primary}; "
+        "font-family: Georgia; font-size: 21px; font-weight: 700; }"
+        "QLabel { border: none; }"
+        "#readerChapter, #readerHint { "
+        f"color: {palette.text_secondary}; font-size: 12px; }}"
+        "#readerTools QPushButton, #readerPaging QPushButton, #readerHeader QPushButton { "
+        f"background: {palette.card_bg}; color: {palette.text_primary}; "
+        f"border: 1px solid {palette.border_subtle}; border-radius: 8px; padding: 5px 9px; }}"
+        "#readerTools QPushButton:hover, #readerPaging QPushButton:hover, "
+        "#readerHeader QPushButton:hover, QPushButton:checked { "
+        f"background: {palette.elevated_bg}; color: {palette.text_primary}; }}"
+        "QPushButton:focus { "
+        f"border: 2px solid {palette.accent}; padding: 4px 8px; }}"
+        f"QPushButton:disabled {{ color: {palette.text_muted}; }}"
+        "#readerStatusPill, #readerPrefetch, #readerWarning, #readerGlossary { "
+        f"background: {palette.card_bg}; border: 1px solid {palette.border_subtle}; "
+        "border-radius: 11px; }"
+        "#readerPrefetch { padding: 3px 8px; "
+        f"color: {palette.text_secondary}; }}"
+        "#readerWarning { border-color: #B46950; }"
+    )
+
+
+class _ReaderBackdrop(QWidget):
+    """Rounded reader surface that transitions between the shared palettes."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        mode = ThemeMode.NIGHT if isDarkTheme() else ThemeMode.DREAM
+        self._background = QColor(palette_for(mode).zen_bg)
+
+    @Property(QColor)
+    def backgroundColor(self) -> QColor:  # noqa: N802
+        return self._background
+
+    @backgroundColor.setter
+    def backgroundColor(self, color: QColor) -> None:  # noqa: N802
+        self._background = color
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(self._background)
+        painter.drawRoundedRect(QRectF(self.rect()), 18, 18)
 
 
 class ZenFadeCanvas(FadePageCanvas):
@@ -62,6 +144,7 @@ class ZenFadeCanvas(FadePageCanvas):
         image_resolver: Callable[[str, bool], bytes | None] | None = None,
     ) -> None:
         super().__init__(parent, image_resolver=image_resolver)
+        self.base_label.setStyleSheet("background: transparent;")
         self._page_vm: PageViewModel | None = None
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -69,6 +152,23 @@ class ZenFadeCanvas(FadePageCanvas):
     def set_page(self, page: PageViewModel, *, peek_original: bool) -> None:
         self._page_vm = page
         super().set_page(page, peek_original=peek_original)
+        if self._orig_pixmap.isNull():
+            self.base_label.setText(f"Không có ảnh cho trang {page.page_index + 1}")
+
+    def fit_page(self, width: int, height: int | None) -> bool:
+        natural = self._orig_pixmap.size()
+        if natural.isEmpty():
+            natural = QSize(2, 3)
+        width = max(1, width)
+        if height is None:
+            target = QSize(width, max(1, round(width * natural.height() / natural.width())))
+        else:
+            target = natural.scaled(width, max(1, height), Qt.AspectRatioMode.KeepAspectRatio)
+        target = target.expandedTo(QSize(1, 1))
+        if self.minimumSize() != target or self.maximumSize() != target:
+            self.setFixedSize(target)
+            return True
+        return False
 
 
 class _ReaderScrollArea(QScrollArea):
@@ -99,6 +199,8 @@ class _ReaderScrollArea(QScrollArea):
 class ZenReaderInterface(QWidget):
     """Distraction-free Zen Manga Reader with responsive HUD, arrow nav, and corner loader."""
 
+    focus_mode_changed = Signal(bool)
+
     def __init__(
         self,
         store: ReaderStore,
@@ -106,6 +208,9 @@ class ZenReaderInterface(QWidget):
         on_back: Callable[[], None],
         on_next_chapter: Callable[[], None],
         on_prev_chapter: Callable[[], None],
+        on_toggle_theme: Callable[[], None] | None = None,
+        on_open_diagnostics: Callable[[], None] | None = None,
+        on_retry_chapter: Callable[[], None] | None = None,
         hud_idle_ms: int = 3200,
         parent: QWidget | None = None,
     ) -> None:
@@ -115,45 +220,75 @@ class ZenReaderInterface(QWidget):
         self._on_back = on_back
         self._on_next_chapter = on_next_chapter
         self._on_prev_chapter = on_prev_chapter
+        self._on_retry_chapter = on_retry_chapter
         self._hud_idle_ms = hud_idle_ms
         self._drawer_open = False
+        self._focus_mode = False
+        self._reduce_motion = False
+        self._failed_page: PageViewModel | None = None
+        self._chapter_navigation = (True, True)
         self._last_glossary: tuple[GlossaryEntry, ...] = ()
         self._syncing_scroll = False
         self._scrolling_from_user = False
         self._last_rendered_index = -1
         self._last_rendered_mode: ReaderMode | None = None
+        self._compact_hud: tuple[bool, bool] | None = None
+        self._last_chapter_generation = -1
+        self._strip_anchor: tuple[int, float] | None = None
 
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setStyleSheet(f"background-color: {PALETTE.zen_bg};")
+        style_with_palette(self, _reader_style)
 
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
+        self._outer_layout = QHBoxLayout(self)
+        self._outer_layout.setContentsMargins(22, 69, 22, 34)
+        self._outer_layout.setSpacing(12)
+        self.canvas_panel = _ReaderBackdrop(self)
+        self._outer_layout.addWidget(self.canvas_panel, 1)
+        self._canvas_layout = QVBoxLayout(self.canvas_panel)
+        self._canvas_layout.setContentsMargins(13, 52, 13, 57)
+        self._canvas_layout.setSpacing(0)
+        self._background_anim = QPropertyAnimation(self.canvas_panel, b"backgroundColor", self)
+        self._background_anim.setDuration(170)
+        self._background_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
-        # Scrollable manga viewport
-        self.scroll_area = _ReaderScrollArea(self)
+        self.scroll_area = _ReaderScrollArea(self.canvas_panel)
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll_area.viewport().setObjectName("zenReaderViewport")
+        self.scroll_area.viewport().setAutoFillBackground(False)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll_area.setAlignment(Qt.AlignmentFlag.AlignHCenter)
 
         self.viewport_container = QWidget(self.scroll_area)
+        self.viewport_container.setObjectName("zenReaderPages")
         self.viewport_container.setMouseTracking(True)
         self.viewport_container.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.viewport_container.setAutoFillBackground(False)
         self.viewport_layout = QVBoxLayout(self.viewport_container)
-        self.viewport_layout.setContentsMargins(0, 0, 0, 0)
-        self.viewport_layout.setSpacing(6)
+        self.viewport_layout.setContentsMargins(6, 5, 6, 5)
+        self.viewport_layout.setSpacing(11)
 
         self._canvases: list[ZenFadeCanvas] = []
         self._page_row_widget = QWidget(self.viewport_container)
+        self._page_row_widget.setObjectName("readerPageRow")
         self._page_row_widget.setMouseTracking(True)
         self._page_row_widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._page_row_layout = QHBoxLayout(self._page_row_widget)
         self._page_row_layout.setContentsMargins(0, 0, 0, 0)
-        self._page_row_layout.setSpacing(6)
+        self._page_row_layout.setSpacing(11)
+        self._page_row_layout.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.viewport_layout.addWidget(self._page_row_widget, 1)
 
         self.scroll_area.setWidget(self.viewport_container)
-        outer.addWidget(self.scroll_area, 1)
+        self._canvas_layout.addWidget(self.scroll_area)
+        self._canvas_fit_timer = QTimer(self)
+        self._canvas_fit_timer.setSingleShot(True)
+        self._canvas_fit_timer.timeout.connect(self._fit_canvases)
+        self._scroll_sync_timer = QTimer(self)
+        self._scroll_sync_timer.setSingleShot(True)
+        self._scroll_sync_timer.timeout.connect(self._settle_scroll)
+        self._pending_scroll: tuple[int, float] | None = None
 
         # Install eventFilter on viewport & containers so mouse/click/key events never get lost
         for watched in (
@@ -166,23 +301,34 @@ class ZenReaderInterface(QWidget):
 
         # Optional collapsible Glossary / Info Drawer
         self.drawer_panel = QFrame(self)
-        self.drawer_panel.setFixedWidth(340)
-        self.drawer_panel.setStyleSheet(
-            f"background-color: {PALETTE.card_bg}; border-left: 1px solid {PALETTE.border_subtle};"
-        )
+        self.drawer_panel.setObjectName("readerGlossary")
+        self.drawer_panel.setFixedWidth(316)
         dr_layout = QVBoxLayout(self.drawer_panel)
-        dr_layout.setContentsMargins(12, 56, 12, 12)
-        dr_layout.setSpacing(8)
-        dr_layout.addWidget(StrongBodyLabel("Glossary bộ truyện", self.drawer_panel))
+        dr_layout.setContentsMargins(12, 12, 12, 12)
+        dr_layout.setSpacing(10)
+        drawer_header = QHBoxLayout()
+        drawer_header.addWidget(StrongBodyLabel("Từ điển truyện", self.drawer_panel), 1)
+        drawer_close = PushButton("×", self.drawer_panel)
+        drawer_close.setAccessibleName("Đóng từ điển")
+        drawer_close.setFixedWidth(32)
+        drawer_close.clicked.connect(self._toggle_drawer)
+        drawer_header.addWidget(drawer_close)
+        dr_layout.addLayout(drawer_header)
+        self.glossary_empty_label = CaptionLabel("Chưa có mục từ.", self.drawer_panel)
+        dr_layout.addWidget(self.glossary_empty_label)
         self.glossary_table = TableWidget(self.drawer_panel)
         self.glossary_table.setColumnCount(3)
         self.glossary_table.setHorizontalHeaderLabels(["Gốc", "Tiếng Việt", "Loại"])
+        self.glossary_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.glossary_table.verticalHeader().hide()
         dr_layout.addWidget(self.glossary_table, 1)
 
         add_row = QHBoxLayout()
         self.gloss_src_input = LineEdit(self.drawer_panel)
+        self.gloss_src_input.setMinimumWidth(0)
         self.gloss_src_input.setPlaceholderText("Từ gốc...")
         self.gloss_vi_input = LineEdit(self.drawer_panel)
+        self.gloss_vi_input.setMinimumWidth(0)
         self.gloss_vi_input.setPlaceholderText("Nghĩa Việt...")
         self.gloss_add_btn = PrimaryPushButton("Thêm", self.drawer_panel)
         self.gloss_add_btn.clicked.connect(self._on_add_glossary)
@@ -191,89 +337,166 @@ class ZenReaderInterface(QWidget):
         add_row.addWidget(self.gloss_add_btn)
         dr_layout.addLayout(add_row)
         self.drawer_panel.hide()
-        outer.addWidget(self.drawer_panel)
 
-        # Floating Top HUD Overlay (parented directly to self)
+        # Chapter heading, canvas controls, and paging share the auto-hiding HUD.
         self.top_hud = QFrame(self)
+        self.top_hud.setObjectName("readerHeader")
         self.top_hud.setMouseTracking(True)
-        self.top_hud.setStyleSheet(
-            "QFrame { background-color: rgba(24, 26, 32, 232); "
-            f"border: 1px solid {PALETTE.border_subtle}; border-radius: 10px; }}"
-        )
         top_l = QHBoxLayout(self.top_hud)
-        top_l.setContentsMargins(12, 8, 12, 8)
-        top_l.setSpacing(8)
+        top_l.setContentsMargins(0, 0, 0, 0)
+        top_l.setSpacing(9)
 
-        self.back_btn = PushButton("◀ Quay lại", self.top_hud)
-        self.title_label = BodyLabel("NelManTrans", self.top_hud)
-        self.prev_chapter_btn = PushButton("◀ Ch. trước", self.top_hud)
-        self.next_chapter_btn = PushButton("Ch. sau ▶", self.top_hud)
-        self.mode_combo = ComboBox(self.top_hud)
-        self.mode_combo.addItem("Single", userData=ReaderMode.SINGLE.value)
-        self.mode_combo.addItem("Double", userData=ReaderMode.DOUBLE.value)
-        self.mode_combo.addItem("Long Strip", userData=ReaderMode.LONG_STRIP.value)
-        self.retranslate_btn = PushButton("Dịch lại Pro (R)", self.top_hud)
-        self.drawer_btn = PushButton("Glossary", self.top_hud)
-
-        for w in (
-            self.back_btn,
-            self.prev_chapter_btn,
-            self.next_chapter_btn,
-            self.mode_combo,
-            self.retranslate_btn,
-            self.drawer_btn,
-        ):
-            w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
-        top_l.addWidget(self.back_btn)
-        top_l.addWidget(self.title_label, 1)
-        top_l.addWidget(self.prev_chapter_btn)
-        top_l.addWidget(self.next_chapter_btn)
-        top_l.addWidget(self.mode_combo)
-        top_l.addWidget(self.retranslate_btn)
-        top_l.addWidget(self.drawer_btn)
-
-        # Floating Bottom HUD Overlay
-        self.bottom_hud = QFrame(self)
-        self.bottom_hud.setMouseTracking(True)
-        self.bottom_hud.setStyleSheet(
-            "QFrame { background-color: rgba(24, 26, 32, 232); "
-            f"border: 1px solid {PALETTE.border_subtle}; border-radius: 10px; }}"
+        self.back_btn = PushButton("‹ Truyện", self.top_hud)
+        self.back_btn.setToolTip("Quay lại trang truyện")
+        self.back_btn.setAccessibleName("Quay lại trang truyện")
+        heading = QVBoxLayout()
+        heading.setSpacing(1)
+        self.title_label = QLabel("NelManTrans", self.top_hud)
+        self.title_label.setObjectName("readerTitle")
+        self.title_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.chapter_label = QLabel(self.top_hud)
+        self.chapter_label.setObjectName("readerChapter")
+        self.chapter_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        heading.addWidget(self.title_label)
+        heading.addWidget(self.chapter_label)
+        self.focus_btn = PushButton("Tập trung", self.top_hud)
+        self.focus_btn.setCheckable(True)
+        self.focus_btn.setAccessibleName("Chế độ tập trung")
+        self.theme_btn = PushButton("☀", self.top_hud)
+        self.theme_btn.setFixedWidth(38)
+        self.theme_btn.setCheckable(True)
+        style_with_palette(
+            self.theme_btn, lambda palette: (
+                f"QPushButton:focus {{ border: 2px solid {palette.accent}; }}"
+            ),
         )
-        bot_l = QHBoxLayout(self.bottom_hud)
-        bot_l.setContentsMargins(14, 8, 14, 8)
-        bot_l.setSpacing(10)
+        self.theme_btn.setAccessibleName("Chế độ Đêm Sao")
+        self.theme_btn.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.theme_btn.setVisible(on_toggle_theme is not None)
+        if on_toggle_theme is not None:
+            self.theme_btn.clicked.connect(on_toggle_theme)
+            self._theme_enter = QShortcut(QKeySequence(Qt.Key.Key_Return), self.theme_btn)
+            self._theme_enter.setKeys([
+                QKeySequence(Qt.Key.Key_Return), QKeySequence(Qt.Key.Key_Enter),
+            ])
+            self._theme_enter.setContext(Qt.ShortcutContext.WidgetShortcut)
+            self._theme_enter.activated.connect(self.theme_btn.click)
+        self.diagnostics_btn = PushButton("≋", self.top_hud)
+        self.diagnostics_btn.setFixedWidth(38)
+        self.diagnostics_btn.setAccessibleName("Chẩn đoán")
+        self.diagnostics_btn.setToolTip("Chẩn đoán (Ctrl+Shift+L)")
+        self.diagnostics_btn.setVisible(on_open_diagnostics is not None)
+        if on_open_diagnostics is not None:
+            self.diagnostics_btn.clicked.connect(on_open_diagnostics)
+        top_l.addWidget(self.back_btn)
+        top_l.addLayout(heading, 1)
+        top_l.addWidget(self.focus_btn)
+        top_l.addWidget(self.theme_btn)
+        top_l.addWidget(self.diagnostics_btn)
 
-        self.prev_page_btn = PushButton("◀", self.bottom_hud)
-        self.page_slider = QSlider(Qt.Orientation.Horizontal, self.bottom_hud)
+        self.canvas_hud = QFrame(self.canvas_panel)
+        self.canvas_hud.setObjectName("readerTools")
+        self.canvas_hud.setMouseTracking(True)
+        tools = QHBoxLayout(self.canvas_hud)
+        tools.setContentsMargins(0, 0, 0, 0)
+        tools.setSpacing(7)
+        self.mode_combo = ComboBox(self.canvas_hud)
+        self.mode_combo.setAccessibleName("Bố cục đọc")
+        self.mode_combo.addItem("Một trang", userData=ReaderMode.SINGLE.value)
+        self.mode_combo.addItem("Hai trang", userData=ReaderMode.DOUBLE.value)
+        self.mode_combo.addItem("Cuộn dọc", userData=ReaderMode.LONG_STRIP.value)
+        self.direction_btn = PushButton("Phải → trái", self.canvas_hud)
+        self.direction_btn.setAccessibleName("Đổi hướng đọc")
+        self.original_btn = PushButton("Ảnh gốc", self.canvas_hud)
+        self.original_btn.setAccessibleName("Hiện ảnh gốc")
+        self.original_btn.setToolTip("Bật hoặc tắt ảnh gốc · giữ Space để xem tạm")
+        self.original_btn.setCheckable(True)
+        self.drawer_btn = PushButton("Từ điển", self.canvas_hud)
+        self.drawer_btn.setAccessibleName("Từ điển truyện")
+        self.drawer_btn.setToolTip("Từ điển truyện (G)")
+        self.drawer_btn.setCheckable(True)
+        self.retranslate_btn = PushButton("Dịch lại", self.canvas_hud)
+        self.retranslate_btn.setAccessibleName("Dịch lại trang")
+        self.retranslate_btn.setToolTip("Dịch lại bằng chế độ chất lượng cao (R)")
+        tools.addWidget(self.mode_combo)
+        tools.addWidget(self.direction_btn)
+        tools.addWidget(self.original_btn)
+        tools.addStretch(1)
+        tools.addWidget(self.drawer_btn)
+        tools.addWidget(self.retranslate_btn)
+
+        self.bottom_hud = QFrame(self.canvas_panel)
+        self.bottom_hud.setObjectName("readerPaging")
+        self.bottom_hud.setMouseTracking(True)
+        bot_l = QHBoxLayout(self.bottom_hud)
+        bot_l.setContentsMargins(0, 0, 0, 0)
+        bot_l.setSpacing(7)
+
+        self.prev_chapter_btn = PushButton("‹ Chương", self.bottom_hud)
+        self.next_chapter_btn = PushButton("Chương ›", self.bottom_hud)
+        self.prev_chapter_btn.setToolTip("Chương trước")
+        self.prev_chapter_btn.setAccessibleName("Chương trước")
+        self.next_chapter_btn.setToolTip("Chương sau")
+        self.next_chapter_btn.setAccessibleName("Chương sau")
+        self.prev_page_btn = PushButton("‹ Trang", self.bottom_hud)
+        self.prev_page_btn.setToolTip("Trang trước")
+        self.prev_page_btn.setAccessibleName("Trang trước")
+        self.page_slider = Slider(Qt.Orientation.Horizontal, self.bottom_hud)
+        self.page_slider.setThemeColor(
+            palette_for(ThemeMode.DREAM).accent, palette_for(ThemeMode.NIGHT).accent,
+        )
+        self.page_slider.setAccessibleName("Tới trang")
         self.page_slider.setMinimum(0)
         self.page_slider.setMaximum(0)
-        self.next_page_btn = PushButton("▶", self.bottom_hud)
+        self.next_page_btn = PushButton("Trang ›", self.bottom_hud)
+        self.next_page_btn.setToolTip("Trang sau")
+        self.next_page_btn.setAccessibleName("Trang sau")
         self.status_label = CaptionLabel("0 / 0", self.bottom_hud)
-        for w in (self.prev_page_btn, self.page_slider, self.next_page_btn):
-            w.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_label.setMinimumWidth(62)
+        bot_l.addWidget(self.prev_chapter_btn)
         bot_l.addWidget(self.prev_page_btn)
         bot_l.addWidget(self.page_slider, 1)
-        bot_l.addWidget(self.next_page_btn)
         bot_l.addWidget(self.status_label)
+        bot_l.addWidget(self.next_page_btn)
+        bot_l.addWidget(self.next_chapter_btn)
 
-        # Corner Loading Pill (shown when user flips ahead to an untranslated page)
-        self.corner_loading_pill = QFrame(self)
+        hint = "Giữ Space để xem ảnh gốc  ·  ← → Lật trang  ·  R Dịch lại  ·  G Từ điển"
+        if on_open_diagnostics is not None:
+            hint += "  ·  Ctrl+Shift+L Chẩn đoán"
+        self.hint_label = QLabel(hint, self)
+        self.hint_label.setObjectName("readerHint")
+        self.hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+
+        self.corner_loading_pill = QFrame(self.canvas_panel)
+        self.corner_loading_pill.setObjectName("readerStatusPill")
         self.corner_loading_pill.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.corner_loading_pill.setStyleSheet(
-            "QFrame { background-color: rgba(24, 26, 32, 224); "
-            f"border: 1px solid {PALETTE.accent}; border-radius: 16px; }}"
-        )
         pill_l = QHBoxLayout(self.corner_loading_pill)
         pill_l.setContentsMargins(12, 6, 14, 6)
         pill_l.setSpacing(8)
-        self._corner_spinner = IndeterminateProgressRing(self.corner_loading_pill)
+        self._corner_spinner = IndeterminateProgressRing(self.corner_loading_pill, start=False)
         self._corner_spinner.setFixedSize(16, 16)
         self.corner_loading_label = CaptionLabel("Đang dịch trang...", self.corner_loading_pill)
         pill_l.addWidget(self._corner_spinner)
         pill_l.addWidget(self.corner_loading_label)
         self.corner_loading_pill.hide()
+
+        self.prefetch_status = QLabel(self.canvas_panel)
+        self.prefetch_status.setObjectName("readerPrefetch")
+        self.prefetch_status.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.prefetch_status.hide()
+
+        self.error_notice = QFrame(self.canvas_panel)
+        self.error_notice.setObjectName("readerWarning")
+        error_layout = QHBoxLayout(self.error_notice)
+        error_layout.setContentsMargins(9, 5, 6, 5)
+        self.error_label = BodyLabel(self.error_notice)
+        self.error_label.setWordWrap(True)
+        self.retry_btn = PushButton("Dịch lại trang", self.error_notice)
+        self.retry_btn.clicked.connect(self._retry_failed_page)
+        error_layout.addWidget(self.error_label, 1)
+        error_layout.addWidget(self.retry_btn)
+        self.error_notice.hide()
 
         # Idle timer for auto-hiding floating HUD
         self._idle_timer = QTimer(self)
@@ -286,10 +509,11 @@ class ZenReaderInterface(QWidget):
         self.next_chapter_btn.clicked.connect(self._on_next_chapter)
         self.prev_page_btn.clicked.connect(lambda: self._store.dispatch(PrevPageIntent()))
         self.next_page_btn.clicked.connect(lambda: self._store.dispatch(NextPageIntent()))
-        self.retranslate_btn.clicked.connect(
-            lambda: self._store.dispatch(RetranslateCurrentPageIntent())
-        )
+        self.retranslate_btn.clicked.connect(self._retry_current_page)
         self.drawer_btn.clicked.connect(self._toggle_drawer)
+        self.focus_btn.clicked.connect(lambda: self._store.dispatch(ToggleFocusModeIntent()))
+        self.direction_btn.clicked.connect(self._toggle_direction)
+        self.original_btn.clicked.connect(lambda: self._store.dispatch(ToggleOriginalIntent()))
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         self.page_slider.valueChanged.connect(self._on_slider_changed)
         self.scroll_area.verticalScrollBar().valueChanged.connect(self._on_long_strip_scrolled)
@@ -298,31 +522,95 @@ class ZenReaderInterface(QWidget):
         self._unsub_effect = self._store.register_effect_handler(self._on_effect)
         self.show_hud()
 
+    def render_theme(self, mode: ThemeMode) -> None:
+        night = mode == ThemeMode.NIGHT
+        self.theme_btn.setChecked(night)
+        self.theme_btn.setText("☾" if night else "☀")
+        self.theme_btn.setToolTip("Chuyển sang Vườn Mơ" if night else "Chuyển sang Đêm Sao")
+        target = QColor(palette_for(mode).zen_bg)
+        if (
+            self._background_anim.state() == QAbstractAnimation.State.Running
+            and target == self._background_anim.endValue()
+        ):
+            return
+        self._background_anim.stop()
+        if target == self.canvas_panel.backgroundColor:
+            return
+        if self._reduce_motion or not self.isVisible() or self._background_anim.duration() == 0:
+            self.canvas_panel.backgroundColor = target
+        else:
+            self._background_anim.setStartValue(self.canvas_panel.backgroundColor)
+            self._background_anim.setEndValue(target)
+            self._background_anim.start()
+
+    def set_reduce_motion(self, reduced: bool) -> None:
+        self._reduce_motion = reduced
+        if reduced and self._background_anim.state() == QAbstractAnimation.State.Running:
+            target = self._background_anim.endValue()
+            self._background_anim.stop()
+            self.canvas_panel.backgroundColor = target
+        self._refresh_corner_spinner()
+        for canvas in self._canvases:
+            canvas.set_reduce_motion(reduced)
+
+    @property
+    def focus_mode(self) -> bool:
+        return self._focus_mode
+
+    def set_chapter_navigation(self, can_previous: bool, can_next: bool) -> None:
+        self._chapter_navigation = (can_previous, can_next)
+        self._refresh_navigation(self._store.state)
+
+    def _refresh_navigation(self, state: ReaderState) -> None:
+        has_pages = bool(state.total_pages)
+        can_previous, can_next = self._chapter_navigation
+        self.prev_chapter_btn.setEnabled(has_pages and can_previous)
+        self.next_chapter_btn.setEnabled(has_pages and can_next)
+        self.prev_page_btn.setEnabled(has_pages and state.current_index > 0)
+        self.next_page_btn.setEnabled(state.current_index < state.total_pages - 1)
+        self.page_slider.setEnabled(state.total_pages > 1)
+
+    def focusNextPrevChild(self, next: bool) -> bool:  # noqa: A002, N802
+        if next and self.hasFocus() and not self.theme_btn.isHidden():
+            self.show_hud()
+            self.theme_btn.setFocus(Qt.FocusReason.TabFocusReason)
+            return True
+        if not next and self.theme_btn.hasFocus():
+            self.focus_reader()
+            return True
+        return super().focusNextPrevChild(next)
+
     def focus_reader(self) -> None:
         """Restore keyboard focus onto ZenReaderInterface so arrow keys and Space always work."""
         self.setFocus(Qt.FocusReason.ActiveWindowFocusReason)
 
     def show_hud(self) -> None:
         self.top_hud.show()
+        self.canvas_hud.show()
         self.bottom_hud.show()
         self.top_hud.raise_()
+        self.canvas_hud.raise_()
         self.bottom_hud.raise_()
-        if self.corner_loading_pill.isVisible():
-            self.corner_loading_pill.raise_()
+        self.hint_label.setVisible(not self._focus_mode)
         self._position_huds()
         self._idle_timer.start(self._hud_idle_ms)
 
     def _hide_hud(self, *, force: bool = False) -> None:
+        focused = self.window().focusWidget()
+        hud_in_use = any(
+            group.underMouse() or (focused is not None and group.isAncestorOf(focused))
+            for group in (self.top_hud, self.canvas_hud, self.bottom_hud)
+        )
         if not force and (
-            self.top_hud.underMouse()
-            or self.bottom_hud.underMouse()
-            or self._drawer_open
+            hud_in_use or self._drawer_open
         ):
             self._idle_timer.start(self._hud_idle_ms)
             return
         self._idle_timer.stop()
         self.top_hud.hide()
+        self.canvas_hud.hide()
         self.bottom_hud.hide()
+        self.hint_label.hide()
         self._position_huds()
 
     def _toggle_hud(self) -> None:
@@ -332,27 +620,98 @@ class ZenReaderInterface(QWidget):
             self.show_hud()
 
     def _position_huds(self) -> None:
-        avail_w = max(420, self.width() - (self.drawer_panel.width() if self._drawer_open else 0))
-        margin = 18
-        top_w = max(360, avail_w - 2 * margin)
-        self.top_hud.setGeometry(margin, 12, top_w, 48)
-        bot_w = min(760, top_w)
-        bot_x = max(margin, (avail_w - bot_w) // 2)
-        self.bottom_hud.setGeometry(bot_x, max(64, self.height() - 56), bot_w, 44)
+        margin = self._outer_layout.contentsMargins().left()
+        if self._drawer_open:
+            self.drawer_panel.setFixedWidth(min(316, max(180, self.width() - 2 * margin)))
+            self.drawer_panel.move(
+                max(margin, self.width() - margin - self.drawer_panel.width()),
+                self.canvas_panel.y(),
+            )
+            self.drawer_panel.resize(self.drawer_panel.width(), self.canvas_panel.height())
+            self.drawer_panel.raise_()
+        panel_w = self.canvas_panel.width()
+        panel_h = self.canvas_panel.height()
+        inset = 13 if panel_w >= 440 else 7
+        inner_w = max(1, panel_w - 2 * inset)
+        compact, tight = panel_w < 560, panel_w < 425
+        self.back_btn.setText("‹" if self.width() < 580 else "‹ Truyện")
+        if (compact, tight) != self._compact_hud:
+            self._compact_hud = compact, tight
+            self.prev_chapter_btn.setText("«" if compact else "‹ Chương")
+            self.next_chapter_btn.setText("»" if compact else "Chương ›")
+            self.prev_page_btn.setText("‹" if compact else "‹ Trang")
+            self.next_page_btn.setText("›" if compact else "Trang ›")
+            self.retranslate_btn.setText("↻" if tight else "Dịch lại")
+            self.drawer_btn.setText("≡" if tight else "Từ điển")
+        self.original_btn.setText("◧" if panel_w < 355 else "Ảnh gốc")
+        rtl = self._store.state.page_direction == "rtl"
+        direction = "Phải → trái" if rtl else "Trái → phải"
+        self.direction_btn.setText(("RTL" if rtl else "LTR") if compact else direction)
+        self.direction_btn.setToolTip(f"Hướng đọc hiện tại: {direction}")
+        header_width = max(1, self.width() - 2 * margin)
+        self.top_hud.setGeometry(margin, 8 if self._focus_mode else 12, header_width, 45)
+        self.canvas_hud.setGeometry(inset, 9, inner_w, 38)
+        self.bottom_hud.setGeometry(inset, max(0, panel_h - 47), inner_w, 38)
+        self.hint_label.setGeometry(margin, max(0, self.height() - 28), header_width, 22)
+
+        notice_width = min(460, inner_w)
+        notice_height = self.error_notice.sizeHint().height()
+        if self._failed_page is not None:
+            button_width = self.retry_btn.sizeHint().width() if not self.retry_btn.isHidden() else 0
+            label_height = self.error_label.heightForWidth(max(1, notice_width - button_width - 24))
+            notice_height = max(notice_height, label_height + 10)
+        self.error_notice.setGeometry(inset, 51, notice_width, notice_height)
+
         self.corner_loading_pill.adjustSize()
-        pill_w = max(160, self.corner_loading_pill.sizeHint().width())
-        pill_h = max(32, self.corner_loading_pill.sizeHint().height())
-        pill_y = 68 if self.top_hud.isVisible() else 16
+        pill_w = self.corner_loading_pill.sizeHint().width()
+        pill_h = self.corner_loading_pill.sizeHint().height()
+        pill_y = 51
+        if self._failed_page is not None and panel_w < notice_width + pill_w + 2 * inset:
+            pill_y += notice_height + 6
         self.corner_loading_pill.setGeometry(
-            max(margin, avail_w - pill_w - margin), pill_y, pill_w, pill_h
+            max(inset, panel_w - pill_w - inset), pill_y, pill_w, pill_h
         )
+        self.prefetch_status.adjustSize()
+        self.prefetch_status.move(
+            max(inset, panel_w - self.prefetch_status.width() - inset), max(0, panel_h - 72)
+        )
+        for status in (self.error_notice, self.corner_loading_pill, self.prefetch_status):
+            status.raise_()
 
     def _toggle_drawer(self) -> None:
-        self._drawer_open = not self._drawer_open
-        self.drawer_panel.setVisible(self._drawer_open)
-        self._position_huds()
-        if not self._drawer_open:
+        state = self._store.dispatch(ToggleSidebarIntent())
+        if state.sidebar_open:
+            self.gloss_src_input.setFocus()
+        else:
             self.focus_reader()
+
+    def _toggle_direction(self) -> None:
+        direction = "ltr" if self._store.state.page_direction == "rtl" else "rtl"
+        self._store.dispatch(SetDisplayDirectionIntent(direction))
+
+    def _retry_current_page(self) -> None:
+        current = self._store.state.current_page
+        if current is not None and current.status in (PageStatus.READY, PageStatus.ERROR):
+            if self._has_page_image(current.page_index):
+                self._store.dispatch(RetranslateCurrentPageIntent())
+            elif self._on_retry_chapter is not None:
+                self._on_retry_chapter()
+
+    def _retry_failed_page(self) -> None:
+        if self._failed_page is None:
+            return
+        if self._has_page_image(self._failed_page.page_index):
+            self._store.dispatch(RetranslatePageIntent(self._failed_page.page_index))
+        elif self._on_retry_chapter is not None:
+            self._on_retry_chapter()
+
+    def _has_page_image(self, page_index: int) -> bool:
+        return any(
+            canvas._page_vm is not None
+            and canvas._page_vm.page_index == page_index
+            and not canvas._orig_pixmap.isNull()
+            for canvas in self._canvases
+        )
 
     def _on_mode_changed(self, idx: int) -> None:
         raw = self.mode_combo.itemData(idx)
@@ -383,7 +742,10 @@ class ZenReaderInterface(QWidget):
         )
 
     def _on_long_strip_scrolled(self, value: int) -> None:
-        if self._syncing_scroll or self._store.state.mode != ReaderMode.LONG_STRIP:
+        if (
+            self._syncing_scroll or self._pending_scroll is not None
+            or self._store.state.mode != ReaderMode.LONG_STRIP
+        ):
             return
         if not self._canvases:
             return
@@ -422,72 +784,208 @@ class ZenReaderInterface(QWidget):
                 parent=self,
             )
 
-    def _ensure_canvas_count(self, count: int, *, vertical: bool) -> None:
-        while len(self._canvases) < count:
-            canvas = ZenFadeCanvas(
-                self._page_row_widget,
-                image_resolver=lambda h, tr: self._store.get_page_bytes(h, translated=tr),
-            )
-            canvas.installEventFilter(self)
-            self._canvases.append(canvas)
-        while len(self._canvases) > count:
-            c = self._canvases.pop()
-            c.removeEventFilter(self)
-            c.setParent(None)
-            c.deleteLater()
+    def _reconcile_canvases(self, pages: tuple[PageViewModel, ...], *, vertical: bool) -> None:
+        existing = {
+            canvas._page_vm.page_index: canvas
+            for canvas in self._canvases
+            if canvas._page_vm is not None
+        }
+        indices = {page.page_index for page in pages}
+        available = [canvas for i, canvas in existing.items() if i not in indices]
+        ordered = []
+        for page in pages:
+            canvas = existing.get(page.page_index)
+            if canvas is None:
+                if available:
+                    canvas = available.pop()
+                else:
+                    canvas = ZenFadeCanvas(
+                        self._page_row_widget,
+                        image_resolver=self._resolve_page_bytes,
+                    )
+                    canvas.set_reduce_motion(self._reduce_motion)
+                    canvas.installEventFilter(self)
+            ordered.append(canvas)
 
-        while self._page_row_layout.count():
-            self._page_row_layout.takeAt(0)
-        while self.viewport_layout.count() > 1:
-            self.viewport_layout.takeAt(1)
+        if ordered == self._canvases and vertical == self._page_row_widget.isHidden():
+            return
+        for canvas in self._canvases:
+            self._page_row_layout.removeWidget(canvas)
+            self.viewport_layout.removeWidget(canvas)
+        for canvas in available:
+            canvas.hide()
+            canvas.deleteLater()
 
+        self._canvases = ordered
+        self._page_row_widget.setVisible(not vertical)
+        self.viewport_layout.setAlignment(
+            Qt.AlignmentFlag.AlignTop if vertical else Qt.AlignmentFlag.AlignVCenter
+        )
+        for canvas in ordered:
+            if vertical:
+                self.viewport_layout.addWidget(canvas, alignment=Qt.AlignmentFlag.AlignHCenter)
+            else:
+                self._page_row_layout.addWidget(canvas, alignment=Qt.AlignmentFlag.AlignCenter)
+            canvas.show()
+
+    def _resolve_page_bytes(self, page_hash: str, translated: bool) -> bytes | None:
+        return self._store.get_page_bytes(page_hash, translated=translated)
+
+    def _fit_canvases(self) -> None:
+        if not self._canvases:
+            return
+        state = self._store.state
+        viewport = self.scroll_area.viewport()
+        width = max(1, viewport.width() - 12)
+        vertical = state.mode == ReaderMode.LONG_STRIP
+        anchor = self._pending_scroll or (self._current_scroll_anchor() if vertical else None)
         if vertical:
-            self._page_row_widget.hide()
-            for canvas in self._canvases:
-                canvas.setMinimumHeight(760)
-                self.viewport_layout.addWidget(canvas)
-                canvas.show()
-            self.viewport_container.adjustSize()
+            width = min(width, 680 if self._focus_mode else 570)
+            height = None
         else:
-            self._page_row_widget.show()
+            count = len(self._canvases)
+            width = (width - (count - 1) * 11) // count
+            height = min(viewport.height() - 10, 860 if self._focus_mode else 620)
+
+        self._syncing_scroll = True
+        changed = False
+        try:
             for canvas in self._canvases:
-                canvas.setMinimumHeight(0)
-                self._page_row_layout.addWidget(canvas, 1)
-                canvas.show()
+                if canvas.fit_page(width, height):
+                    changed = True
+            self.viewport_layout.activate()
+        finally:
+            self._syncing_scroll = False
+        if anchor is not None and (changed or self._pending_scroll is not None):
+            self._pending_scroll = anchor
+            self._scroll_sync_timer.start(0)
 
-    def render_state(self, state: ReaderState) -> None:
-        self.title_label.setText(f"{state.series_title} — {state.chapter_label}".strip(" —"))
-        cur = state.current_page
-        status_txt = cur.status.value if cur is not None else "idle"
-        peek_txt = " [GỐC]" if state.peek_original else ""
-        bg_translating = any(
-            p.status == PageStatus.TRANSLATING for p in state.pages
-        )
-        bg_suffix = " • Đang nạp ngầm..." if bg_translating and status_txt == "ready" else ""
-        self.status_label.setText(
-            f"Trang {state.current_index + 1 if state.total_pages else 0}/{state.total_pages}"
-            f" ({status_txt}){peek_txt}{bg_suffix}"
-        )
+    def _current_scroll_anchor(self) -> tuple[int, float] | None:
+        index = self._store.state.current_index
+        if not 0 <= index < len(self._canvases):
+            return None
+        canvas = self._canvases[index]
+        if canvas._page_vm is None or canvas._page_vm.page_index != index:
+            return None
+        scroll = self.scroll_area.verticalScrollBar().value()
+        return index, (scroll - canvas.y()) / max(1, canvas.height())
 
-        # Corner loading indicator whenever visible page is still translating
-        pending_visible = next(
-            (
-                p
-                for p in state.visible_pages
-                if p.status in (PageStatus.IDLE, PageStatus.TRANSLATING)
-            ),
+    def _settle_scroll(self) -> None:
+        if self._pending_scroll is None:
+            return
+        index, fraction = self._pending_scroll
+        self._pending_scroll = None
+        if self._store.state.mode != ReaderMode.LONG_STRIP or not 0 <= index < len(self._canvases):
+            return
+        canvas = self._canvases[index]
+        self._syncing_scroll = True
+        try:
+            position = round(canvas.y() + fraction * canvas.height())
+            self.scroll_area.verticalScrollBar().setValue(position)
+        finally:
+            self._syncing_scroll = False
+
+    def _render_page_status(self, state: ReaderState) -> None:
+        current = state.current_page
+        active = state.visible_pages if state.mode != ReaderMode.LONG_STRIP else (current,)
+        active = tuple(page for page in active if page is not None)
+        pending = next(
+            (page for page in active if page.status in (PageStatus.IDLE, PageStatus.TRANSLATING)),
             None,
         )
-        if pending_visible is not None:
-            self.corner_loading_label.setText(
-                f"Đang dịch trang {pending_visible.page_index + 1}..."
-            )
-            self.corner_loading_pill.show()
-            self.corner_loading_pill.raise_()
-            self._position_huds()
-        else:
-            self.corner_loading_pill.hide()
+        self.corner_loading_pill.setVisible(pending is not None)
+        self._refresh_corner_spinner()
+        if pending is not None:
+            self.corner_loading_label.setText(f"Đang dịch trang {pending.page_index + 1}…")
 
+        prefetch = [
+            page for page in state.pages[state.current_index + len(active) :]
+            if page.status == PageStatus.TRANSLATING
+        ]
+        self.prefetch_status.setVisible(bool(prefetch))
+        if prefetch:
+            self.prefetch_status.setText(f"Đang nạp trước {len(prefetch)} trang")
+            self.prefetch_status.setToolTip(
+                "Trang " + ", ".join(str(page.page_index + 1) for page in prefetch)
+            )
+
+        self._failed_page = next((page for page in active if page.status == PageStatus.ERROR), None)
+        self.error_notice.setVisible(self._failed_page is not None)
+        if self._failed_page is not None:
+            page = self._failed_page
+            has_original = self._has_page_image(page.page_index)
+            self.error_label.setText(
+                f"Trang {page.page_index + 1} chưa dịch được. Đang hiển thị ảnh gốc."
+                if has_original else f"Không tải được ảnh trang {page.page_index + 1}."
+            )
+            self.error_label.setToolTip(page.error_message)
+            self.retry_btn.setText("Dịch lại trang" if has_original else "Mở lại chương")
+            self.retry_btn.setVisible(has_original or self._on_retry_chapter is not None)
+        self.retranslate_btn.setEnabled(
+            current is not None
+            and current.status in (PageStatus.READY, PageStatus.ERROR)
+            and (self._has_page_image(current.page_index) or self._on_retry_chapter is not None)
+        )
+
+    def _refresh_corner_spinner(self) -> None:
+        self._corner_spinner.setVisible(not self._reduce_motion)
+        active = self.isVisible() and not self.corner_loading_pill.isHidden()
+        if active and not self._reduce_motion:
+            if self._corner_spinner.aniGroup.state() != QAbstractAnimation.State.Running:
+                self._corner_spinner.start()
+        else:
+            self._corner_spinner.stop()
+
+    def _render_heading(self, state: ReaderState) -> None:
+        self.title_label.setText(state.series_title)
+        self.title_label.setToolTip(state.series_title)
+        source = state.source_language.strip().lower()
+        if source in ("vi", "vie"):
+            translation = "Bản tiếng Việt"
+        else:
+            quality = "Dịch kỹ" if state.prefer_high_quality else "Dịch nhanh"
+            translation = quality
+            if source not in ("", "auto"):
+                translation = f"{source.upper()} → VI · {quality}"
+        subtitle = " · ".join(part for part in (state.chapter_label, translation) if part)
+        self.chapter_label.setText(subtitle if state.chapter_id else "")
+        self.chapter_label.setToolTip(subtitle if state.chapter_id else "")
+
+    def render_state(self, state: ReaderState) -> None:
+        new_chapter = state.chapter_generation != self._last_chapter_generation
+        mode_changed = state.mode != self._last_rendered_mode
+        vertical = state.mode == ReaderMode.LONG_STRIP
+        if new_chapter:
+            self._strip_anchor = None
+        elif self._last_rendered_mode == ReaderMode.LONG_STRIP and not vertical:
+            self._strip_anchor = self._current_scroll_anchor()
+        if not vertical or not state.pages:
+            self._pending_scroll = None
+
+        visible = state.visible_pages
+        if state.mode == ReaderMode.DOUBLE and state.page_direction == "rtl":
+            visible = tuple(reversed(visible))
+        self._reconcile_canvases(visible, vertical=vertical)
+        for canvas, page in zip(self._canvases, visible, strict=True):
+            canvas.set_page(page, peek_original=state.viewing_original)
+
+        if vertical and not self._scrolling_from_user and (
+            new_chapter or mode_changed or state.current_index != self._last_rendered_index
+        ):
+            anchor = self._strip_anchor if mode_changed else None
+            self._pending_scroll = (state.current_index, 0.0)
+            if anchor and anchor[0] == state.current_index:
+                self._pending_scroll = anchor
+        self._fit_canvases()
+        self._last_chapter_generation = state.chapter_generation
+        self._last_rendered_index = state.current_index
+        self._last_rendered_mode = state.mode
+
+        self._render_heading(state)
+        current = state.current_index + 1 if state.total_pages else 0
+        self.status_label.setText(f"{current} / {state.total_pages}")
+        self.page_slider.setAccessibleDescription(f"Trang {current} trên {state.total_pages}")
+        self._refresh_navigation(state)
         self.page_slider.blockSignals(True)
         self.page_slider.setMaximum(max(0, state.total_pages - 1))
         self.page_slider.setValue(state.current_index)
@@ -499,52 +997,50 @@ class ZenReaderInterface(QWidget):
             self.mode_combo.setCurrentIndex(mode_idx)
             self.mode_combo.blockSignals(False)
 
-        visible = state.visible_pages
-        if state.mode == ReaderMode.LONG_STRIP:
-            self._ensure_canvas_count(len(visible), vertical=True)
-            for canvas, page in zip(self._canvases, visible, strict=True):
-                canvas.set_page(page, peek_original=state.peek_original)
-            if (
-                not self._scrolling_from_user
-                and (
-                    state.current_index != self._last_rendered_index
-                    or self._last_rendered_mode != ReaderMode.LONG_STRIP
-                )
-                and 0 <= state.current_index < len(self._canvases)
-            ):
-                self._syncing_scroll = True
-                try:
-                    target_canvas = self._canvases[state.current_index]
-                    self.scroll_area.verticalScrollBar().setValue(max(0, target_canvas.y()))
-                finally:
-                    self._syncing_scroll = False
-        elif state.mode == ReaderMode.DOUBLE:
-            ordered = (
-                tuple(reversed(visible))
-                if state.reading_direction.strip().lower() == "rtl"
-                else visible
-            )
-            self._ensure_canvas_count(len(ordered), vertical=False)
-            for canvas, page in zip(self._canvases, ordered, strict=True):
-                canvas.set_page(page, peek_original=state.peek_original)
-        else:
-            self._ensure_canvas_count(len(visible), vertical=False)
-            for canvas, page in zip(self._canvases, visible, strict=True):
-                canvas.set_page(page, peek_original=state.peek_original)
-
-        self._last_rendered_index = state.current_index
-        self._last_rendered_mode = state.mode
+        self.original_btn.setChecked(state.viewing_original)
+        self.original_btn.setEnabled(bool(state.pages))
+        self.drawer_btn.setChecked(state.sidebar_open)
+        if self._drawer_open != state.sidebar_open:
+            self._drawer_open = state.sidebar_open
+            self.drawer_panel.setVisible(state.sidebar_open)
+            self._update_reader_margins()
+        self._render_page_status(state)
+        self._render_focus_mode(state.focus_mode)
 
         if state.glossary != self._last_glossary:
             self._last_glossary = state.glossary
+            self.glossary_empty_label.setVisible(not state.glossary)
             self.glossary_table.setRowCount(len(state.glossary))
             for row, entry in enumerate(state.glossary):
                 self.glossary_table.setItem(row, 0, QTableWidgetItem(entry.src))
                 self.glossary_table.setItem(row, 1, QTableWidgetItem(entry.vi))
                 self.glossary_table.setItem(row, 2, QTableWidgetItem(entry.category.value))
+        self._position_huds()
+
+    def _render_focus_mode(self, focused: bool) -> None:
+        if self._focus_mode == focused:
+            return
+        self._focus_mode = focused
+        self.focus_btn.setChecked(focused)
+        self.focus_btn.setText("Thoát tập trung" if focused else "Tập trung")
+        if focused:
+            self._canvas_layout.setContentsMargins(9, 47, 9, 49)
+        else:
+            self._canvas_layout.setContentsMargins(13, 52, 13, 57)
+        self._update_reader_margins()
+        self.show_hud()
+        self.focus_mode_changed.emit(focused)
+
+    def _update_reader_margins(self) -> None:
+        margin, top, bottom = (11, 55, 10) if self._focus_mode else (22, 69, 34)
+        drawer_space = 328 if self._drawer_open and self.width() >= 760 else 0
+        self._outer_layout.setContentsMargins(margin, top, margin + drawer_space, bottom)
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802
         etype = event.type()
+        if etype == QEvent.Type.Resize and obj is self.scroll_area.viewport():
+            self._canvas_fit_timer.start(0)
+            self._position_huds()
         if etype in (QEvent.Type.MouseMove, QEvent.Type.HoverMove):
             self.show_hud()
             return False
@@ -571,12 +1067,14 @@ class ZenReaderInterface(QWidget):
             self._store.dispatch(SetPeekOriginalIntent(True))
             event.accept()
             return True
-        if key in (Qt.Key.Key_Right, Qt.Key.Key_PageDown):
-            self._store.dispatch(NextPageIntent())
-            event.accept()
-            return True
-        if key in (Qt.Key.Key_Left, Qt.Key.Key_PageUp):
-            self._store.dispatch(PrevPageIntent())
+        if key in (Qt.Key.Key_Right, Qt.Key.Key_Left, Qt.Key.Key_PageDown, Qt.Key.Key_PageUp):
+            # Existing installations retain their arrow mapping until an in-reader
+            # direction is chosen. Page Up/Down always move through reading order.
+            rtl = self._store.state.display_direction == "rtl"
+            forward = key == Qt.Key.Key_PageDown or key == (
+                Qt.Key.Key_Left if rtl else Qt.Key.Key_Right
+            )
+            self._store.dispatch(NextPageIntent() if forward else PrevPageIntent())
             event.accept()
             return True
         if key == Qt.Key.Key_Home:
@@ -587,17 +1085,25 @@ class ZenReaderInterface(QWidget):
             self._store.dispatch(NavigateToPageIntent(self._store.state.total_pages - 1))
             event.accept()
             return True
-        if key == Qt.Key.Key_Tab:
+        if key in (Qt.Key.Key_Tab, Qt.Key.Key_G):
+            if key == Qt.Key.Key_Tab and self.hasFocus() and not self.theme_btn.isHidden():
+                self.focusNextPrevChild(True)
+                event.accept()
+                return True
             self._toggle_drawer()
             event.accept()
             return True
         if key == Qt.Key.Key_R:
-            self._store.dispatch(RetranslateCurrentPageIntent())
+            self._retry_current_page()
             event.accept()
             return True
         if key == Qt.Key.Key_Escape:
             if self._drawer_open:
                 self._toggle_drawer()
+                event.accept()
+                return True
+            if self.focus_mode:
+                self._store.dispatch(ToggleFocusModeIntent())
                 event.accept()
                 return True
             self._on_back()
@@ -615,6 +1121,7 @@ class ZenReaderInterface(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._refresh_corner_spinner()
         self.show_hud()
         self.focus_reader()
         self._position_huds()
@@ -633,10 +1140,14 @@ class ZenReaderInterface(QWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        self._update_reader_margins()
         self._position_huds()
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._idle_timer.stop()
+        self._corner_spinner.stop()
+        if self._store.state.peek_original:
+            self._store.dispatch(SetPeekOriginalIntent(False))
         super().hideEvent(event)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
@@ -658,6 +1169,8 @@ class ZenReaderInterface(QWidget):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._idle_timer.stop()
+        self._canvas_fit_timer.stop()
+        self._scroll_sync_timer.stop()
         self._unsub_state()
         self._unsub_effect()
         super().closeEvent(event)
