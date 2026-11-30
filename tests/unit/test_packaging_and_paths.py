@@ -83,3 +83,18 @@ def test_readme_install_keeps_checkout_paths() -> None:
         _REPO / "models" / "comictextdetector.pt.onnx"
     )
 
+
+
+def test_pyinstaller_spec_builds_windowed_onedir_app() -> None:
+    spec = (_REPO / "packaging" / "nelmantrans.spec").read_text(encoding="utf-8")
+    assert "name=\"NelManTrans\"" in spec
+    assert "COLLECT(" in spec  # onedir, not onefile
+    assert "console=False" in spec
+    assert "collect_data_files(\"nelmantrans\")" in spec
+    build = (_REPO / "packaging" / "build.ps1").read_text(encoding="utf-8")
+    assert "--self-check" in build
+    assert "Compress-Archive" in build
+    dev_extra = tomllib.loads((_REPO / "pyproject.toml").read_text("utf-8"))["project"][
+        "optional-dependencies"
+    ]["dev"]
+    assert any(d.startswith("pyinstaller") for d in dev_extra)
