@@ -98,3 +98,15 @@ def test_pyinstaller_spec_builds_windowed_onedir_app() -> None:
         "optional-dependencies"
     ]["dev"]
     assert any(d.startswith("pyinstaller") for d in dev_extra)
+
+
+def test_release_workflow_builds_zip_on_version_tags() -> None:
+    wf = (_REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "tags:" in wf and '"v*"' in wf
+    assert "workflow_dispatch" in wf
+    assert "runs-on: windows-latest" in wf
+    assert r"packaging\build.ps1" in wf
+    assert "gh release create" in wf
+    assert "startsWith(github.ref, 'refs/tags/v')" in wf
+    # Tag must match the package version so the zip name is right.
+    assert "nelmantrans.__version__" in wf
