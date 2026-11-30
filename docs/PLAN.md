@@ -414,21 +414,6 @@ chọn riêng. Bộ lọc thể loại áp dụng trên kết quả hiện tại
   (`NELMANTRANS_LIVE_TEST=1`) đạt **1 passed** (cùng `test_mangadex_client.py`: **5 passed
   in 10.03s**), và đã chụp kiểm tra giao diện thật ở cả **Vườn Mơ** và **Đêm Sao**.
 
-## M27 — Sửa hồi quy sau audit M26
-
-Nhánh `m27-audit-hardening` bắt đầu từ `develop@90886f4`. SQLite khôi phục được bản ghi
-trong bảng đệm v4/v6 và thực hiện các bước nâng cấp trong một giao dịch. Cache OCR ghép
-lại văn bản theo tọa độ, cache bản dịch dùng lại hình học phù hợp theo backend và phiên
-bản detector. Reader cuộn dọc giải phóng ảnh đã giải mã ngoài vùng nhìn và loại kết quả
-render font cũ. Catalog chặn phản hồi sai ảnh, hủy yêu cầu còn chờ và đồng bộ bộ lọc với
-truyện đang chọn.
-
-Hậu kiểm trên Windows đạt **290 test**, 2 test live bỏ qua mặc định và Ruff đạt. ZIP
-portable được giải nén và chạy thử với detector DirectML. Test thiếu DLL trả mã 1 và ghi
-chẩn đoán. Chạy riêng MangaDex live gặp `WinError 10013`. Gemini và GitHub chưa xác minh
-được kết nối trong phiên này. Xem
-[checklist M27](superpowers/plans/m27-audit-hardening.md) để đối chiếu.
-
 ## Phụ lục: Kết quả Phase 0 Benchmark (M0)
 
 Đã chạy thực tế trên `benchmarks/data/sample_page_01_som.jpg` (6 box) và `sample_page_02_som.jpg` (4 box) bằng `benchmarks/bench_agy_manga.py` với `gemini-3.8-flash-low` (`--effort low`, `--disable-slash-commands`, `--json-schema`, `--add-dir`).
