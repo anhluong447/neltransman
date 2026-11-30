@@ -186,7 +186,7 @@ class KeyModelRotator:
         _check_cancelled(is_cancelled)
         if not self._keys:
             raise KeyRotationExhaustedError(
-                "Chưa cấu hình GEMINI_API_KEYS trong file .env",
+                "Chưa có key Gemini — vào Cài đặt → Dịch → Nhập key…",
                 category="auth",
             )
 

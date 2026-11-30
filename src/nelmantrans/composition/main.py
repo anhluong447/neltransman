@@ -171,17 +171,25 @@ def _run_app(
 def _run_desktop(
     args: argparse.Namespace, argv: list[str] | None, diagnostics: DiagnosticsRuntime
 ) -> int:
-    from PySide6.QtCore import QUrl
+    from PySide6.QtCore import QTimer, QUrl
     from PySide6.QtGui import QDesktopServices
     from PySide6.QtWidgets import QApplication
 
     from nelmantrans.composition.container import AppConfig, AppContainer
+    from nelmantrans.composition.env_loader import save_gemini_keys
+    from nelmantrans.composition.gemini_setup import (
+        gemini_status_text,
+        key_save_notice,
+        key_target_path,
+        probe_status_text,
+    )
     from nelmantrans.infrastructure.diagnostics.export import export_diagnostics
     from nelmantrans.presentation.app.intents import NavigateScreenIntent
     from nelmantrans.presentation.app.state import AppScreen
     from nelmantrans.presentation.reader.intents import LoadChapterIntent
     from nelmantrans.presentation.views import MainWindow, QtUiInvoker
     from nelmantrans.presentation.views.diagnostics_dialog import DiagnosticsDialog
+    from nelmantrans.presentation.views.gemini_setup_dialog import GeminiSetupDialog
 
     qt_args = sys.argv if argv is None else [sys.argv[0], *argv]
     app = QApplication.instance() or QApplication(qt_args)
@@ -244,64 +252,93 @@ def _run_desktop(
             ),
         )
 
-        masked_keys = container.gemini_translator.rotator.masked_keys
-        if masked_keys:
-            preview = ", ".join(masked_keys[:2])
-            if len(masked_keys) > 2:
-                preview += f" (+{len(masked_keys) - 2})"
-            window.settings_interface.set_gemini_status(
-                f"{len(masked_keys)} key ({container.gemini_env.source}) · {preview}"
+        settings_view = window.settings_interface
+        gemini = container.gemini_translator
+
+        def refresh_gemini_status() -> None:
+            masked = gemini.rotator.masked_keys
+            settings_view.set_gemini_status(
+                gemini_status_text(masked, container.gemini_env.source)
             )
-        else:
-            window.settings_interface.set_gemini_status("Chưa có GEMINI_API_KEYS trong .env")
+            settings_view.set_gemini_test_action(test_gemini_connection if masked else None)
+
+        def probe_gemini_in_background() -> None:
+            try:
+                probes = gemini.test_connection()
+            except Exception as exc:
+                probes = ()
+                err_msg = str(exc)
+            else:
+                err_msg = ""
+
+            def _show() -> None:
+                assert window is not None
+                settings_view.set_gemini_test_busy(False)
+                if err_msg:
+                    window.show_banner("warning", "Gemini API", err_msg)
+                    return
+                if not probes:
+                    window.show_banner("warning", "Gemini API", "Chưa có key Gemini.")
+                    return
+                ok_probes = [p for p in probes if p.ok]
+                if ok_probes:
+                    first = ok_probes[0]
+                    settings_view.set_gemini_status(probe_status_text(
+                        len(ok_probes), len(probes), first.model_used, first.latency_ms,
+                        container.gemini_env.source,
+                    ))
+                    window.show_banner(
+                        "info",
+                        "Gemini API",
+                        f"Kết nối thành công {len(ok_probes)}/{len(probes)} key "
+                        f"({first.masked_key} · {first.model_used}).",
+                    )
+                else:
+                    summary = "; ".join(f"{p.masked_key}: {p.error}" for p in probes[:2])
+                    window.show_banner("warning", "Gemini API", f"Thất bại: {summary}")
+
+            invoker.invoke(_show)
 
         def test_gemini_connection() -> None:
-            assert window is not None
-            window.settings_interface.set_gemini_test_busy(True)
+            settings_view.set_gemini_test_busy(True)
+            local_tasks.submit(probe_gemini_in_background)
 
-            def _probe() -> None:
+        def submit_gemini_keys(keys: tuple[str, ...]) -> None:
+            settings_view.set_gemini_test_busy(True)
+            target = key_target_path(container.gemini_env, cfg.db_path.parent)
+
+            def save_in_background() -> None:
                 try:
-                    probes = container.gemini_translator.test_connection()
-                except Exception as exc:
-                    probes = ()
-                    err_msg = str(exc)
-                else:
-                    err_msg = ""
+                    save_gemini_keys(target, keys)
+                except OSError as exc:
+                    log_event(_LOG, "gemini.keys.save_failed", level=logging.ERROR, exc_info=True)
+                    message = f"Không lưu được key vào {target}: {exc.strerror or exc}"
 
-                def _show() -> None:
-                    assert window is not None
-                    window.settings_interface.set_gemini_test_busy(False)
-                    if err_msg:
-                        window.show_banner("warning", "Gemini API", err_msg)
-                        return
-                    if not probes:
-                        window.show_banner(
-                            "warning", "Gemini API", "Chưa cấu hình GEMINI_API_KEYS trong .env."
-                        )
-                        return
-                    ok_probes = [p for p in probes if p.ok]
-                    if ok_probes:
-                        first = ok_probes[0]
-                        window.settings_interface.set_gemini_status(
-                            f"{len(ok_probes)}/{len(probes)} key sẵn sàng · "
-                            f"{first.model_used} ({first.latency_ms:.0f} ms)"
-                        )
-                        window.show_banner(
-                            "info",
-                            "Gemini API",
-                            f"Kết nối thành công {len(ok_probes)}/{len(probes)} key "
-                            f"({first.masked_key} · {first.model_used}).",
-                        )
-                    else:
-                        summary = "; ".join(f"{p.masked_key}: {p.error}" for p in probes[:2])
-                        window.show_banner("warning", "Gemini API", f"Thất bại: {summary}")
+                    def _fail() -> None:
+                        assert window is not None
+                        refresh_gemini_status()
+                        settings_view.set_gemini_test_busy(False)
+                        window.show_banner("error", "Gemini API", message)
 
-                invoker.invoke(_show)
+                    invoker.invoke(_fail)
+                    return
+                gemini.replace_keys(keys)
+                log_event(_LOG, "gemini.keys.saved", level=logging.INFO, total=len(keys))
+                invoker.invoke(refresh_gemini_status)
+                notice = key_save_notice(container.gemini_env.source)
+                if notice is not None:
+                    invoker.invoke(
+                        lambda: window.show_banner("warning", "Gemini API", notice)
+                    )
+                probe_gemini_in_background()
 
-            local_tasks.submit(_probe)
+            local_tasks.submit(save_in_background)
 
-        if masked_keys:
-            window.settings_interface.set_gemini_test_action(test_gemini_connection)
+        def open_gemini_setup() -> None:
+            GeminiSetupDialog(window, on_submit=submit_gemini_keys).exec()
+
+        settings_view.set_gemini_key_action(open_gemini_setup)
+        refresh_gemini_status()
 
         if not model_present:
             log_event(_LOG, "startup.model_missing", level=logging.WARNING)
@@ -338,6 +375,10 @@ def _run_desktop(
             window.showFullScreen()
         else:
             window.show()
+
+        if container.get_active_backend() == "ocr_gemini_api" and not gemini.has_keys:
+            log_event(_LOG, "startup.gemini_keys_missing", level=logging.INFO)
+            QTimer.singleShot(0, open_gemini_setup)
 
         log_event(_LOG, "startup.ready", level=logging.INFO)
         result = app.exec()

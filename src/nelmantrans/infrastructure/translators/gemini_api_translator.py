@@ -216,15 +216,25 @@ class GeminiApiTranslator:
             timeout=config.timeout_seconds,
             transport=transport,
         )
-        self._rotator = KeyModelRotator(
+        self._clock = clock
+        self._api_keys = config.api_keys
+        self._rotator = self._build_rotator(config.api_keys, config.active_key_index)
+
+    def _build_rotator(self, api_keys: tuple[str, ...], active_key_index: int) -> KeyModelRotator:
+        return KeyModelRotator(
             KeyRotationConfig(
-                api_keys=config.api_keys,
-                models_priority=config.models_priority,
-                active_key_index=config.active_key_index,
-                rate_limit_cooldown_seconds=config.rate_limit_cooldown_seconds,
+                api_keys=api_keys,
+                models_priority=self._config.models_priority,
+                active_key_index=active_key_index,
+                rate_limit_cooldown_seconds=self._config.rate_limit_cooldown_seconds,
             ),
-            clock=clock,
+            clock=self._clock,
         )
+
+    def replace_keys(self, api_keys: tuple[str, ...]) -> None:
+        """Swap in a fresh rotator; in-flight calls keep the rotator they started with."""
+        self._api_keys = api_keys
+        self._rotator = self._build_rotator(api_keys, 0)
 
     @property
     def rotator(self) -> KeyModelRotator:
@@ -591,7 +601,7 @@ class GeminiApiTranslator:
         """Probe each configured Gemini API key across priority models without exposing raw keys."""
         results: list[KeyConnectionProbe] = []
         ping_prompt = 'Return exact JSON: {"ok": true}'
-        for idx, raw_key in enumerate(self._config.api_keys):
+        for idx, raw_key in enumerate(self._api_keys):
             key = raw_key.strip()
             if not key:
                 continue

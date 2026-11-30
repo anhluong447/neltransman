@@ -171,20 +171,30 @@ class SettingsInterface(ScrollArea):
         )
 
         self._gemini_test_action: Callable[[], None] | None = None
-        self.gemini_status_label = CaptionLabel("Chưa nạp .env Gemini API", translation)
+        self._gemini_key_action: Callable[[], None] | None = None
+        self.gemini_status_label = CaptionLabel("Chưa có key Gemini", translation)
         self.gemini_status_label.setWordWrap(True)
+        self.gemini_key_btn = PushButton("Nhập key…", translation)
+        self.gemini_key_btn.setEnabled(False)
+        self.gemini_key_btn.clicked.connect(self._on_gemini_key)
         self.test_gemini_btn = PushButton("Kiểm tra kết nối", translation)
         self.test_gemini_btn.setEnabled(False)
         self.test_gemini_btn.clicked.connect(self._on_test_gemini)
         gemini_row = QWidget(translation)
-        gemini_layout = QHBoxLayout(gemini_row)
+        gemini_layout = QVBoxLayout(gemini_row)
         gemini_layout.setContentsMargins(0, 0, 0, 0)
+        gemini_layout.setSpacing(6)
+        self.gemini_status_label.setAlignment(Qt.AlignmentFlag.AlignRight)
         gemini_layout.addWidget(self.gemini_status_label)
-        gemini_layout.addWidget(self.test_gemini_btn)
+        gemini_buttons = QHBoxLayout()
+        gemini_buttons.setSpacing(8)
+        gemini_buttons.addWidget(self.gemini_key_btn)
+        gemini_buttons.addWidget(self.test_gemini_btn)
+        gemini_layout.addLayout(gemini_buttons)
         _setting_row(
             translation_layout,
-            "Khóa Gemini (.env)",
-            "Đọc từ file .env cục bộ, không lưu vào cơ sở dữ liệu.",
+            "Khóa Gemini API",
+            "Lưu cục bộ trong file .env, không vào cơ sở dữ liệu.",
             gemini_row,
         )
 
@@ -309,6 +319,14 @@ class SettingsInterface(ScrollArea):
     def set_gemini_test_busy(self, busy: bool) -> None:
         self.test_gemini_btn.setEnabled(not busy and self._gemini_test_action is not None)
         self.test_gemini_btn.setText("Đang kiểm tra..." if busy else "Kiểm tra kết nối")
+
+    def set_gemini_key_action(self, action: Callable[[], None]) -> None:
+        self._gemini_key_action = action
+        self.gemini_key_btn.setEnabled(True)
+
+    def _on_gemini_key(self) -> None:
+        if self._gemini_key_action is not None:
+            self._gemini_key_action()
 
     def _on_test_gemini(self) -> None:
         if self._gemini_test_action is not None:
