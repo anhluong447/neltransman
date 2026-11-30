@@ -352,3 +352,17 @@ def test_sqlite_v3_to_v4_migration_fingerprint_isolation_and_use_case(tmp_path: 
         uc._detector.detector_fingerprint = "fp_changed_v5"
         uc.execute(page_in, force_retranslate=True)
         assert detect_calls == 2
+
+def test_free_text_overflow_keeps_original_pixels(monkeypatch) -> None:
+    from nelmantrans.infrastructure.renderers import adaptive_renderer
+
+    monkeypatch.setattr(adaptive_renderer, "compute_disjoint_bubble_ownership", lambda *a, **k: {})
+    im = Image.new("RGB", (100, 100), "gray")
+    ImageDraw.Draw(im).rectangle((30, 30, 40, 40), fill="black")
+    box = DetectedBox(1, BoundingBox(30, 30, 15, 15))
+    translation = TranslatedBox(1, TextBoxType.NARRATION, "a", "overflow " * 12)
+    rendered, statuses, _ = OpenCvPillowRenderer().render_page_with_report(
+        _encode_png(im), (box,), (translation,),
+    )
+    assert statuses[1] == "overflow"
+    assert np.array_equal(np.array(Image.open(BytesIO(rendered)).convert("RGB")), np.array(im))

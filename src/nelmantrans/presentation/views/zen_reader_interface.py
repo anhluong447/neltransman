@@ -147,18 +147,21 @@ class ZenFadeCanvas(FadePageCanvas):
         super().__init__(parent, image_resolver=image_resolver)
         self.base_label.setStyleSheet("background: transparent;")
         self._page_vm: PageViewModel | None = None
+        self._natural_size = QSize()
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
 
     def set_page(self, page: PageViewModel, *, peek_original: bool) -> None:
         self._page_vm = page
         super().set_page(page, peek_original=peek_original)
-        if self._orig_pixmap.isNull():
+        if not self._orig_pixmap.isNull():
+            self._natural_size = self._orig_pixmap.size()
+        else:
             self.base_label.setText(f"Không có ảnh cho trang {page.page_index + 1}")
 
     def refresh_translated(self, *, peek_original: bool) -> None:
         """Reload translated pixmap in-place (e.g. after switching typesetting font)."""
-        if self._page_vm is None or not self._page_vm.has_translated:
+        if not self._orig_hash or self._page_vm is None or not self._page_vm.has_translated:
             return
         self._translated_page = None
         self._last_pixmap_target = None
@@ -170,7 +173,13 @@ class ZenFadeCanvas(FadePageCanvas):
             self._reduce_motion = prev_reduced
 
     def fit_page(self, width: int, height: int | None) -> bool:
-        natural = self._orig_pixmap.size()
+        natural = self._natural_size
+        if self._page_vm is not None:
+            original = QSize(*self._page_vm.original_size)
+            if not original.isEmpty():
+                natural = original
+            elif natural.isEmpty():
+                natural = QSize(*self._page_vm.image_size)
         if natural.isEmpty():
             natural = QSize(2, 3)
         width = max(1, width)
@@ -728,7 +737,7 @@ class ZenReaderInterface(QWidget):
         self.prev_chapter_btn.setEnabled(has_pages and can_previous)
         self.next_chapter_btn.setEnabled(has_pages and can_next)
         self.prev_page_btn.setEnabled(has_pages and state.current_index > 0)
-        self.next_page_btn.setEnabled(state.current_index < state.total_pages - 1)
+        self.next_page_btn.setEnabled(state.can_advance)
         self.page_slider.setEnabled(state.total_pages > 1)
 
     def focusNextPrevChild(self, next: bool) -> bool:  # noqa: A002, N802
@@ -932,6 +941,8 @@ class ZenReaderInterface(QWidget):
                 self._store.dispatch(NavigateToPageIntent(best_idx))
             finally:
                 self._scrolling_from_user = False
+        else:
+            self._canvas_fit_timer.start(0)
 
     def _on_effect(self, effect: ReaderEffect) -> None:
         if isinstance(effect, ShowToastEffect):
@@ -1029,6 +1040,27 @@ class ZenReaderInterface(QWidget):
                 if canvas.fit_page(width, height):
                     changed = True
             self.viewport_layout.activate()
+            if vertical:
+                bar = self.scroll_area.verticalScrollBar()
+                top = bar.value()
+                offsets = []
+                offset = self.viewport_layout.contentsMargins().top()
+                for canvas in self._canvases:
+                    offsets.append(offset)
+                    offset += canvas.height() + self.viewport_layout.spacing()
+                if anchor is not None:
+                    index, fraction = anchor
+                    top = round(offsets[index] + fraction * self._canvases[index].height())
+                    top = max(0, min(top, offset - viewport.height()))
+                margin = max(1, viewport.height())
+                for canvas, y in zip(self._canvases, offsets, strict=True):
+                    if y + canvas.height() < top - margin or y > top + 2 * margin:
+                        canvas.release_images()
+                    elif canvas._page_vm is not None:
+                        canvas.set_page(canvas._page_vm, peek_original=state.viewing_original)
+                        if canvas.fit_page(width, height):
+                            changed = True
+                self.viewport_layout.activate()
         finally:
             self._syncing_scroll = False
         if anchor is not None and (changed or self._pending_scroll is not None):
@@ -1142,7 +1174,13 @@ class ZenReaderInterface(QWidget):
             visible = tuple(reversed(visible))
         self._reconcile_canvases(visible, vertical=vertical)
         for canvas, page in zip(self._canvases, visible, strict=True):
-            canvas.set_page(page, peek_original=state.viewing_original)
+            if vertical:
+                if canvas._page_vm is None or canvas._page_vm.page_hash != page.page_hash:
+                    canvas.release_images()
+                    canvas._natural_size = QSize()
+                canvas._page_vm = page
+            else:
+                canvas.set_page(page, peek_original=state.viewing_original)
 
         if vertical and not self._scrolling_from_user and (
             new_chapter or mode_changed or state.current_index != self._last_rendered_index

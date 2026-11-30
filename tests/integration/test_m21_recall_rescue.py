@@ -2,18 +2,24 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from io import BytesIO
 
 import numpy as np
+import pytest
 from PIL import Image, ImageDraw
 
 from nelmantrans.application.dtos import PageInput
-from nelmantrans.application.use_cases import TranslatePageUseCase
+from nelmantrans.application.use_cases import (
+    EditBoxTranslationUseCase,
+    TranslateBatchUseCase,
+    TranslatePageUseCase,
+    _geometry_key,
+)
 from nelmantrans.domain.models import (
     BoundingBox,
     DetectedBox,
     DetectedRegion,
-    GlossaryEntry,
     OcrSegment,
     PageOcrResult,
     PageTranslationResult,
@@ -137,22 +143,27 @@ def test_find_unmapped_ocr_clusters_filters_page_numbers_margins_and_nearby_frag
     assert 310 <= bb.x <= 322 and 414 <= bb.y <= 424
 
 
-def test_use_case_ocr_bubble_rescue_promotes_undetected_closed_bubble() -> None:
-    """Layer 2: TranslatePageUseCase rescues unmapped OCR inside closed bubble on ocr_gemini_api."""
+@pytest.mark.parametrize("ctd_count", [0, 1, 2])
+def test_ocr_geometry_stays_aligned_across_backends_and_reading_orders(tmp_path, ctd_count) -> None:
+    """Exercise raw OCR remapping both with and without closed-bubble rescue."""
     im = Image.new("RGB", (400, 400), color=(50, 50, 50))
     draw = ImageDraw.Draw(im)
     # Bubble 1 (detected by CTD)
     draw.ellipse([30, 40, 180, 160], fill=(255, 255, 255), outline=(10, 10, 10), width=4)
-    # Bubble 2 (missed by CTD, but read by Chrome Lens OCR!)
-    draw.ellipse([210, 190, 360, 320], fill=(255, 255, 255), outline=(10, 10, 10), width=4)
+    # Bubble 2 is read by Lens even when CTD misses it.
+    draw.ellipse([210, 40, 360, 160], fill=(255, 255, 255), outline=(10, 10, 10), width=4)
     img_bytes = _encode_png(im)
 
     class _StubDetector:
         detector_fingerprint = "stub-m21"
 
         def detect(self, _img: bytes) -> DetectionOutput:
+            boxes = (
+                DetectedBox(id=1, bbox=BoundingBox(65, 80, 80, 40)),
+                DetectedBox(id=2, bbox=BoundingBox(235, 80, 90, 40)),
+            )
             return DetectionOutput(
-                boxes=(DetectedBox(id=1, bbox=BoundingBox(65, 80, 80, 40)),),
+                boxes=boxes[:ctd_count],
                 mask_png_bytes=None,
                 image_width=400,
                 image_height=400,
@@ -161,15 +172,22 @@ def test_use_case_ocr_bubble_rescue_promotes_undetected_closed_bubble() -> None:
 
     class _StubOcr:
         ocr_fingerprint = "stub-ocr"
+        calls = 0
 
         def recognize_page(self, _img, regions, *, page_hash, **_kw) -> PageOcrResult:
+            self.calls += 1
+            if page_hash.startswith("blank-page"):
+                return PageOcrResult(
+                    page_hash=page_hash, ocr_fingerprint=self.ocr_fingerprint,
+                    detected_language="en",
+                )
             return PageOcrResult(
                 page_hash=page_hash,
                 ocr_fingerprint=self.ocr_fingerprint,
                 detected_language="en",
                 regions=(
                     RegionOcrResult(
-                        region_id=regions[0].region_id,
+                        region_id="r1",
                         raw_text="FIRST",
                         detected_language="en",
                         status="ok",
@@ -177,12 +195,15 @@ def test_use_case_ocr_bubble_rescue_promotes_undetected_closed_bubble() -> None:
                 ),
                 raw_segments=(
                     OcrSegment(text="FIRST", bbox=BoundingBox(75, 90, 60, 20)),
-                    OcrSegment(text="I GOT ONE!", bbox=BoundingBox(245, 240, 80, 26)),
+                    OcrSegment(text="I GOT ONE!", bbox=BoundingBox(245, 90, 80, 26)),
                 ),
             )
 
     class _StubTextTranslator:
+        calls = 0
+
         def translate_regions(self, items, _ctx, page_hash, **_kw) -> PageTranslationResult:
+            self.calls += 1
             return PageTranslationResult(
                 page_hash=page_hash,
                 boxes=tuple(
@@ -193,56 +214,131 @@ def test_use_case_ocr_bubble_rescue_promotes_undetected_closed_bubble() -> None:
                 backend="ocr_gemini_api",
             )
 
+    class _StubAnnotator:
+        def annotate_to_file(self, _image, _boxes, _hash):
+            path = tmp_path / "som.png"
+            path.write_bytes(b"som")
+            return str(path)
+
+    class _StubAgy:
+        def translate_page(self, _path, boxes, _ctx, page_hash, **_kw):
+            return PageTranslationResult(
+                page_hash=page_hash,
+                boxes=tuple(TranslatedBox(box.id, box.box_type, "original", "translated")
+                            for box in boxes),
+            )
+
     class _StubRenderer:
         def render_page(self, orig, _boxes, _tr, _mask=None) -> bytes:
             return orig
 
-    class _StubRepo:
-        def get_translation(self, _h, **_kw):
-            return None
+    from nelmantrans.infrastructure.storage.sqlite_repositories import SqliteMangaRepository
 
-        def save_translation(self, _t):
-            pass
-
-        def get_glossary(self, _sid) -> tuple[GlossaryEntry, ...]:
-            return ()
-
-        def merge_glossary(self, _sid, _entries):
-            pass
-
-        def get_chapter_summary(self, _cid) -> str:
-            return ""
-
-        def save_chapter_summary(self, _cid, _s):
-            pass
-
-    repo = _StubRepo()
-    uc = TranslatePageUseCase(
-        detector=_StubDetector(),
-        som_annotator=None,  # type: ignore[arg-type]
-        translator=None,  # type: ignore[arg-type]
-        renderer=_StubRenderer(),
+    repo = SqliteMangaRepository(tmp_path / "rescue.db")
+    backend = "agy_cli"
+    detector = _StubDetector()
+    ocr = _StubOcr()
+    translator = _StubTextTranslator()
+    renderer = _StubRenderer()
+    kwargs = dict(
+        detector=detector,
+        som_annotator=_StubAnnotator(),
+        translator=_StubAgy(),
+        renderer=renderer,
         translation_cache=repo,  # type: ignore[arg-type]
         glossary_repo=repo,  # type: ignore[arg-type]
-        ocr_port=_StubOcr(),  # type: ignore[arg-type]
-        text_translator=_StubTextTranslator(),  # type: ignore[arg-type]
-        backend_provider=lambda: "ocr_gemini_api",
+        detection_cache=repo,
+        ocr_cache=repo,
+        ocr_port=ocr,
+        text_translator=translator,
+        backend_provider=lambda: backend,
         bubble_detector=LocalBubbleDetector(),
     )
 
-    art = uc.execute(
-        PageInput(
-            series_id="s1",
-            series_title="Test",
-            chapter_id="c1",
-            chapter_label="Ch.1",
-            page_index=0,
-            image_bytes=img_bytes,
-            source_language="en",
-            reading_direction="rtl",
-        )
+    uc = TranslatePageUseCase(**kwargs)
+    batch = TranslateBatchUseCase(**kwargs)
+    page = PageInput(
+        series_id="s1",
+        series_title="Test",
+        chapter_id="c1",
+        chapter_label="Ch.1",
+        page_index=0,
+        image_bytes=img_bytes,
+        source_language="en",
+        reading_direction="rtl",
     )
+    agy = uc.execute(page)
+    assert len(agy.detection.boxes) == ctd_count
+    backend = "ocr_gemini_api"
+    art = uc.execute(page)
     assert len(art.detection.boxes) == 2
     assert len(art.translation.boxes) == 2
     srcs = {b.src for b in art.translation.boxes}
     assert srcs == {"FIRST", "I GOT ONE!"}
+    for direction in ("rtl", "ltr"):
+        retry_page = replace(page, reading_direction=direction)
+        for force in (True, False):
+            retry = uc.execute(retry_page, force_retranslate=force)
+            assert [box.src for box in retry.translation.boxes] == [
+                "FIRST" if box.bbox.x < 200 else "I GOT ONE!" for box in retry.detection.boxes
+            ]
+            assert len(retry.detection.boxes) == 2
+    assert ocr.calls == 1
+    backend = "agy_cli"
+    assert uc.execute(page).detection == agy.detection
+    assert uc.execute(page, force_retranslate=True).detection == agy.detection
+
+    backend = "ocr_gemini_api"
+    page = replace(page, reading_direction="ltr")
+    fresh = uc.execute(page)
+    original_lookup = repo.get_detection
+
+    def lookup_without_geometry(key, **kwargs):
+        if key == _geometry_key(fresh.translation):
+            return None
+        return original_lookup(key, **kwargs)
+
+    repo.get_detection = lookup_without_geometry
+    edit = EditBoxTranslationUseCase(
+        detector=detector, renderer=renderer, translation_cache=repo,
+        detection_cache=repo, backend_provider=lambda: backend, translate_use_case=uc,
+    )
+    edited = edit.execute(
+        page_hash=page.resolved_hash(), original_image_bytes=img_bytes, box_id=1,
+        new_vi_text="manual translation",
+    )
+    assert edited.translation.boxes[0].vi == "manual translation"
+    assert uc.execute(page).translation == edited.translation
+    assert batch.execute((page,))[0].translation == edited.translation
+
+    swapped_sources = tuple(
+        replace(box, src=source)
+        for box, source in zip(edited.translation.boxes, ("I GOT ONE!", "FIRST"), strict=True)
+    )
+    stale = replace(edited.translation, boxes=swapped_sources)
+    repo.save_translation(stale)
+    with pytest.raises(ValueError, match="geometry is unavailable"):
+        edit.execute(
+            page_hash=page.resolved_hash(), original_image_bytes=img_bytes, box_id=1,
+            new_vi_text="wrong bubble",
+        )
+    assert repo.get_translation(page.resolved_hash(), backend=backend) == stale
+    assert not batch.execute((page,))[0].from_cache
+
+    repo.get_detection = original_lookup
+    blank = replace(fresh.translation.boxes[0], vi=" ")
+    repo.save_translation(replace(fresh.translation, boxes=(blank, fresh.translation.boxes[1])))
+    assert not uc.execute(page).from_cache
+    assert ocr.calls == 1
+
+    if ctd_count == 0:
+        blank_single = replace(page, page_hash="blank-page-single")
+        blank_batch = replace(page, page_hash="blank-page-batch")
+        translator_calls = translator.calls
+        assert uc.execute(blank_single).translation.model_used == "none"
+        assert batch.execute((blank_batch,))[0].translation.model_used == "none"
+        assert batch.execute((blank_single,))[0].from_cache
+        assert uc.execute(blank_batch).from_cache
+        assert translator.calls == translator_calls
+        assert ocr.calls == 3
+    repo.close()

@@ -253,12 +253,12 @@ def test_stale_request_ids_screen_escape_cross_series_and_grouped_next_chapter()
         def get_chapter_feed(self, series_id: str, **_kwargs):
             return (ch_b1_g1, ch_b2) if series_id == "mB" else (ch_a,)
 
-        def get_chapter_page_urls(self, chapter_id: str):
+        def get_chapter_page_urls(self, chapter_id: str, **_kwargs):
             if chapter_id == ch_a.chapter_id:
                 gate_slow.wait(timeout=2.0)
             return (f"https://uploads.mangadex.org/{chapter_id}/1.png",)
 
-        def fetch_image(self, url: str) -> bytes:
+        def fetch_image(self, url: str, **_kwargs) -> bytes:
             return url.encode("utf-8")
 
     class _RaceRepo:

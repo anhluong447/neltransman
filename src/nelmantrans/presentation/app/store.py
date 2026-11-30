@@ -310,9 +310,14 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
                 if not self._chapter_request_is_active(effect.request_id):
                     return
                 try:
-                    loaded = self._load_chapter_uc.execute(effect.chapter)
+                    loaded = self._load_chapter_uc.execute(
+                        effect.chapter,
+                        is_cancelled=lambda: not self._chapter_request_is_active(effect.request_id),
+                    )
                     if not any(loaded.page_images):
                         raise ValueError("Không tải được ảnh nào của chương này.")
+                except CancelledError:
+                    return
                 except Exception as exc:
                     log_event(_LOG, "app.request.failed", level=logging.ERROR, exc_info=True)
                     msg = str(exc)

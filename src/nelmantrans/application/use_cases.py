@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError, ThreadPoolExecutor
@@ -48,14 +50,43 @@ DEFAULT_OCR_BATCH_SIZE = 3
 _LOG = logging.getLogger(__name__)
 
 
+def _raw_detection_key(page_hash: str) -> str:
+    # Older releases also wrote Lens-rescued boxes into the shared CTD row.
+    return f"ctd:{page_hash}"
+
+
+def _geometry_key(tr: PageTranslationResult) -> str:
+    # Manual edits change only vi, so they retain the geometry of the original source IDs.
+    sources = sorted((box.id, box.src.strip()) for box in tr.boxes)
+    source_key = hashlib.sha256(json.dumps(sources).encode("utf-8")).hexdigest()
+    return (
+        f"geometry:{tr.backend}:{tr.source_language}:{tr.reading_direction}:"
+        f"{tr.page_hash}:{source_key}"
+    )
+
+
+def _translation_matches_geometry(
+    translation: PageTranslationResult, geometry: DetectionOutput,
+) -> bool:
+    detected_ids = {box.id for box in geometry.boxes}
+    translated_ids = {box.id for box in translation.boxes}
+    if not translation.boxes:
+        return translation.model_used == "none" and not detected_ids
+    if len(translated_ids) != len(translation.boxes):
+        return False
+    if translation.status == "complete":
+        return translated_ids == detected_ids
+    return translated_ids <= detected_ids
+
+
 def _lookup_cached_detection(
     detection_cache: DetectionCachePort | None,
     page_hash: str,
-    detector: TextDetectorPort,
+    detector: TextDetectorPort | None,
 ) -> DetectionOutput | None:
     if detection_cache is None:
         return None
-    fp = str(getattr(detector, "detector_fingerprint", "") or "")
+    fp = None if detector is None else str(getattr(detector, "detector_fingerprint", "") or "")
     try:
         cached = detection_cache.get_detection(page_hash, detector_fingerprint=fp)  # type: ignore[call-arg]
     except TypeError:
@@ -65,6 +96,38 @@ def _lookup_cached_detection(
     if fp and cached.detector_fingerprint != fp:
         return None
     return cached
+
+
+def _current_cached_geometry(
+    cache: DetectionCachePort | None,
+    translation: PageTranslationResult,
+    detector: TextDetectorPort,
+) -> DetectionOutput | None:
+    if translation.backend != TranslationBackend.AGY_CLI.value:
+        return _lookup_cached_detection(cache, _geometry_key(translation), detector)
+    snapshot = _lookup_cached_detection(cache, _geometry_key(translation), None)
+    fingerprint = str(getattr(detector, "detector_fingerprint", "") or "")
+    if snapshot is None or fingerprint and snapshot.detector_fingerprint != fingerprint:
+        return None
+    return snapshot
+
+
+def _agy_positions_match(
+    cache: DetectionCachePort | None,
+    translation: PageTranslationResult,
+    geometry: DetectionOutput,
+) -> bool:
+    if cache is None or not translation.boxes:
+        return True
+    prior = _lookup_cached_detection(cache, _geometry_key(translation), None)
+    if prior is None:
+        prior = _lookup_cached_detection(cache, translation.page_hash, None)
+    if prior is None:
+        return False
+    ordered = resolve_reading_order(prior.boxes, translation.reading_direction)
+    return tuple((box.id, box.bbox) for box in ordered) == tuple(
+        (box.id, box.bbox) for box in geometry.boxes
+    )
 
 
 @contextmanager
@@ -173,6 +236,7 @@ class TranslatePageUseCase:
         if (
             cached is not None and cached.status == "complete"
             and cached.pipeline_version == PIPELINE_VERSION
+            and all(box.vi.strip() for box in cached.boxes)
             and cached.reading_direction == page.reading_direction
             and cached.source_language == page.source_language
             and (not high_quality or cached.model_tier == "hq")
@@ -191,7 +255,9 @@ class TranslatePageUseCase:
     def _detect(self, page: PageInput) -> DetectionOutput:
         _check_cancelled(page)
         page_hash = page.resolved_hash()
-        cached = _lookup_cached_detection(self._detection_cache, page_hash, self._detector)
+        cached = _lookup_cached_detection(
+            self._detection_cache, _raw_detection_key(page_hash), self._detector,
+        )
         if cached is not None:
             log_event(_LOG, "cache.detection", cache_status="hit")
             raw = cached
@@ -202,8 +268,49 @@ class TranslatePageUseCase:
             _check_cancelled(page)
             if self._detection_cache is not None:
                 with _stage("save_detection"):
-                    self._detection_cache.save_detection(page_hash, raw)
+                    self._detection_cache.save_detection(_raw_detection_key(page_hash), raw)
         return replace(raw, boxes=resolve_reading_order(raw.boxes, page.reading_direction))
+
+    def _cached_geometry(
+        self,
+        page: PageInput,
+        cached: PageTranslationResult,
+        *,
+        detection: DetectionOutput | None = None,
+        prepared_ocr: tuple[DetectionOutput, tuple[OcrTranslationInput, ...]] | None = None,
+    ) -> DetectionOutput | None:
+        geometry = _current_cached_geometry(self._detection_cache, cached, self._detector)
+        if geometry is not None:
+            return geometry if _translation_matches_geometry(cached, geometry) else None
+
+        if cached.backend == TranslationBackend.OCR_GEMINI_API.value:
+            if self._ocr_port is None:
+                return None
+            geometry, items = (
+                prepared_ocr if prepared_ocr is not None else self._prepare_ocr_items(page)
+            )
+            source_by_id = {item.box_id: item.src for item in items}
+            if any(
+                not box.src.strip() or source_by_id.get(box.id) != box.src.strip()
+                for box in cached.boxes
+            ):
+                return None
+        else:
+            geometry = detection if detection is not None else self._detect(page)
+            if not _agy_positions_match(self._detection_cache, cached, geometry):
+                return None
+
+        if not _translation_matches_geometry(cached, geometry):
+            return None
+        self._save_geometry(cached, geometry)
+        return geometry
+
+    def _save_geometry(
+        self, translation: PageTranslationResult, detection: DetectionOutput,
+    ) -> None:
+        if self._detection_cache is not None:
+            with _stage("save_translation_geometry"):
+                self._detection_cache.save_detection(_geometry_key(translation), detection)
 
     def _context(self, page: PageInput) -> TranslationContext:
         _check_cancelled(page)
@@ -250,6 +357,7 @@ class TranslatePageUseCase:
             status="complete", backend=self._active_backend(),
         )
         _check_cancelled(page)
+        self._save_geometry(translation, detection)
         with _stage("save_translation"):
             self._translation_cache.save_translation(translation)
         return TranslatedPageArtifact(page_hash, page.image_bytes, detection, translation)
@@ -289,6 +397,7 @@ class TranslatePageUseCase:
         )
         rendered = self._render(page, detection, translation)
         _check_cancelled(page)
+        self._save_geometry(translation, detection)
         with _stage("save_translation"):
             self._translation_cache.save_translation(translation)
         if translation.glossary_updates:
@@ -361,8 +470,6 @@ class TranslatePageUseCase:
             detection.boxes + tuple(rescued), page.reading_direction
         )
         updated = replace(detection, boxes=ordered)
-        if self._detection_cache is not None:
-            self._detection_cache.save_detection(page.resolved_hash(), updated)
         log_event(
             _LOG,
             "pipeline.ocr_bubble_rescue",
@@ -391,7 +498,9 @@ class TranslatePageUseCase:
         cached_det = (
             pre_detection
             if pre_detection is not None
-            else _lookup_cached_detection(self._detection_cache, page_hash, self._detector)
+            else _lookup_cached_detection(
+                self._detection_cache, _raw_detection_key(page_hash), self._detector,
+            )
         )
         det_fp_for_lookup = str(
             (getattr(cached_det, "detector_fingerprint", "") if cached_det is not None else "")
@@ -406,6 +515,10 @@ class TranslatePageUseCase:
                     ocr_fingerprint=ocr_fp,
                     source_language=page.source_language,
                 )
+
+        # Mapped-only legacy rows contain order-dependent rN labels without geometry.
+        if cached_ocr is not None and not cached_ocr.raw_segments:
+            cached_ocr = None
 
         scan_raw_fn = getattr(self._ocr_port, "scan_raw_segments", None)
         assemble_fn = getattr(self._ocr_port, "assemble_page_ocr", None)
@@ -437,12 +550,10 @@ class TranslatePageUseCase:
             _check_cancelled(page)
             if self._detection_cache is not None:
                 with _stage("save_detection"):
-                    self._detection_cache.save_detection(page_hash, raw_det)
+                    self._detection_cache.save_detection(_raw_detection_key(page_hash), raw_det)
             detection = replace(
                 raw_det, boxes=resolve_reading_order(raw_det.boxes, page.reading_direction)
             )
-            if not detection.boxes:
-                return detection, ()
             det_fp = str(getattr(detection, "detector_fingerprint", "") or detector_fp)
             regions = fuse_regions(detection.boxes, reading_direction=page.reading_direction)
             if callable(assemble_fn):
@@ -484,8 +595,6 @@ class TranslatePageUseCase:
                 )
             else:
                 detection = self._detect(page)
-            if not detection.boxes:
-                return detection, ()
             det_fp = str(getattr(detection, "detector_fingerprint", "") or detector_fp)
             regions = fuse_regions(detection.boxes, reading_direction=page.reading_direction)
 
@@ -498,7 +607,7 @@ class TranslatePageUseCase:
                         source_language=page.source_language,
                     )
 
-            if cached_ocr is not None:
+            if cached_ocr is not None and cached_ocr.raw_segments:
                 log_event(_LOG, "cache.ocr", cache_status="hit")
                 page_ocr = cached_ocr
             else:
@@ -530,6 +639,7 @@ class TranslatePageUseCase:
         if len(rescued_detection.boxes) > len(detection.boxes):
             detection = rescued_detection
             regions = fuse_regions(detection.boxes, reading_direction=page.reading_direction)
+        if page_ocr.raw_segments:
             remapped = map_segments_to_regions(
                 page_ocr.raw_segments,
                 regions,
@@ -608,17 +718,32 @@ class TranslatePageUseCase:
         else:
             cached = self._cached(page, high_quality)
 
+        detection = None
+        prepared_ocr = None
         if cached is not None:
-            detection = self._detect(page)
-            rendered = self._render(page, detection, cached)
-            return TranslatedPageArtifact(page_hash, rendered, detection, cached, from_cache=True)
+            geometry = _current_cached_geometry(self._detection_cache, cached, self._detector)
+            if geometry is None:
+                if backend == TranslationBackend.OCR_GEMINI_API.value and self._ocr_port:
+                    prepared_ocr = self._prepare_ocr_items(page)
+                elif backend != TranslationBackend.OCR_GEMINI_API.value:
+                    detection = self._detect(page)
+            geometry = self._cached_geometry(
+                page, cached, detection=detection, prepared_ocr=prepared_ocr,
+            )
+            if geometry is not None:
+                rendered = self._render(page, geometry, cached)
+                return TranslatedPageArtifact(
+                    page_hash, rendered, geometry, cached, from_cache=True,
+                )
 
         if backend == TranslationBackend.OCR_GEMINI_API.value:
             if self._ocr_port is None or self._text_translator is None:
                 raise RuntimeError(
                     "Phương thức Google Lens OCR + Gemini API chưa được cấu hình sẵn sàng."
                 )
-            detection, items = self._prepare_ocr_items(page)
+            detection, items = (
+                prepared_ocr if prepared_ocr is not None else self._prepare_ocr_items(page)
+            )
             if not detection.boxes:
                 return self._no_text(page, detection, tier)
             context = self._context(page)
@@ -632,7 +757,8 @@ class TranslatePageUseCase:
                 )
             return self._finish(page, detection, raw, tier)
 
-        detection = self._detect(page)
+        if detection is None:
+            detection = self._detect(page)
         if not detection.boxes:
             return self._no_text(page, detection, tier)
         context = self._context(page)
@@ -754,8 +880,12 @@ class TranslateBatchUseCase:
         cached = None if force else self._single._cached(page, high_quality)
         detection = self._single._detect(page)
         if cached is not None:
-            rendered = self._single._render(page, detection, cached)
-            return TranslatedPageArtifact(page_hash, rendered, detection, cached, from_cache=True)
+            geometry = self._single._cached_geometry(page, cached, detection=detection)
+            if geometry is not None:
+                rendered = self._single._render(page, geometry, cached)
+                return TranslatedPageArtifact(
+                    page_hash, rendered, geometry, cached, from_cache=True,
+                )
         if not detection.boxes:
             return self._single._no_text(page, detection, tier)
         return _PreparedPage(page, detection, self._single._annotate(page, detection))
@@ -821,11 +951,21 @@ class TranslateBatchUseCase:
                 page_hash, page.image_bytes, DetectionOutput(boxes=()), translation,
             )
         cached = None if force else self._single._cached(page, high_quality)
+        prepared_ocr = None
         if cached is not None:
-            detection = self._single._detect(page)
-            rendered = self._single._render(page, detection, cached)
-            return TranslatedPageArtifact(page_hash, rendered, detection, cached, from_cache=True)
-        detection, items = self._single._prepare_ocr_items(page)
+            if _current_cached_geometry(
+                self._single._detection_cache, cached, self._single._detector,
+            ) is None:
+                prepared_ocr = self._single._prepare_ocr_items(page)
+            geometry = self._single._cached_geometry(page, cached, prepared_ocr=prepared_ocr)
+            if geometry is not None:
+                rendered = self._single._render(page, geometry, cached)
+                return TranslatedPageArtifact(
+                    page_hash, rendered, geometry, cached, from_cache=True,
+                )
+        detection, items = (
+            prepared_ocr if prepared_ocr is not None else self._single._prepare_ocr_items(page)
+        )
         if not detection.boxes:
             return self._single._no_text(page, detection, tier)
         return _PreparedOcrPage(page, detection, items)
@@ -1148,12 +1288,14 @@ class EditBoxTranslationUseCase:
         translation_cache: TranslationCachePort,
         detection_cache: DetectionCachePort | None = None,
         backend_provider: Callable[[], str] | None = None,
+        translate_use_case: TranslatePageUseCase | None = None,
     ) -> None:
         self._detector = detector
         self._renderer = renderer
         self._translation_cache = translation_cache
         self._detection_cache = detection_cache
         self._backend_provider = backend_provider
+        self._translate_use_case = translate_use_case
 
     def execute(
         self,
@@ -1173,29 +1315,47 @@ class EditBoxTranslationUseCase:
         if existing is None:
             raise KeyError(f"Cannot edit box {box_id}: no cached translation for {page_hash}")
 
+        direction = existing.reading_direction or reading_direction or "rtl"
+        det = _current_cached_geometry(self._detection_cache, existing, self._detector)
+        if det is None and self._translate_use_case is not None:
+            page = PageInput(
+                series_id="", series_title="", chapter_id="", chapter_label="", page_index=0,
+                image_bytes=original_image_bytes, page_hash=page_hash,
+                source_language=existing.source_language, reading_direction=direction,
+            )
+            det = self._translate_use_case._cached_geometry(page, existing)
+        elif det is None and backend == TranslationBackend.AGY_CLI.value:
+            raw_det = _lookup_cached_detection(
+                self._detection_cache, _raw_detection_key(page_hash), self._detector,
+            )
+            if raw_det is None:
+                raw_det = self._detector.detect(original_image_bytes)
+                if self._detection_cache is not None:
+                    self._detection_cache.save_detection(_raw_detection_key(page_hash), raw_det)
+            det = replace(raw_det, boxes=resolve_reading_order(raw_det.boxes, direction))
+            if not _agy_positions_match(self._detection_cache, existing, det):
+                det = None
+
+        if det is None or not _translation_matches_geometry(existing, det):
+            raise ValueError(
+                f"Cannot edit box {box_id}: cached translation geometry is unavailable"
+            )
+        if not any(box.id == box_id for box in existing.boxes):
+            raise KeyError(f"Cannot edit box {box_id}: no cached translation for this box")
+
         updated_boxes = tuple(
             replace(b, vi=new_vi_text.strip()) if b.id == box_id else b
             for b in existing.boxes
         )
         updated_tr = replace(existing, boxes=updated_boxes)
-        with _stage("edit_translation"):
-            self._translation_cache.save_translation(updated_tr)
-
-        raw_det = _lookup_cached_detection(self._detection_cache, page_hash, self._detector)
-        if raw_det is None:
-            raw_det = self._detector.detect(original_image_bytes)
-            if self._detection_cache is not None:
-                self._detection_cache.save_detection(page_hash, raw_det)
-
-        direction = reading_direction or existing.reading_direction or "rtl"
-        det = replace(raw_det, boxes=resolve_reading_order(raw_det.boxes, direction))
-
         rendered = self._renderer.render_page(
             original_image_bytes,
             det.boxes,
             updated_tr.boxes,
             det.mask_png_bytes,
         )
+        with _stage("edit_translation"):
+            self._translation_cache.save_translation(updated_tr)
         return TranslatedPageArtifact(
             page_hash=page_hash,
             rendered_image_bytes=rendered,

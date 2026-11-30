@@ -221,6 +221,13 @@ def _run_desktop(
     window: MainWindow | None = None
     local_tasks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="local_maintenance")
     download_cancel = threading.Event()
+    download_thread: threading.Thread | None = None
+
+    def stop_model_download() -> None:
+        download_cancel.set()
+        if download_thread is not None:
+            download_thread.join(timeout=0.5)
+
     try:
         container = AppContainer(cfg, ui_invoker=invoker.invoke)
         window = MainWindow(
@@ -339,7 +346,8 @@ def _run_desktop(
 
                     invoker.invoke(_fail)
                     return
-                gemini.replace_keys(keys)
+                if container.gemini_env.source != "env":
+                    gemini.replace_keys(keys)
                 log_event(_LOG, "gemini.keys.saved", level=logging.INFO, total=len(keys))
                 invoker.invoke(refresh_gemini_status)
                 notice = key_save_notice(container.gemini_env.source)
@@ -435,9 +443,10 @@ def _run_desktop(
                 log_event(_LOG, "model.download.finished", level=logging.INFO)
                 invoker.invoke(toast.finish)
 
-            threading.Thread(
+            download_thread = threading.Thread(
                 target=download_in_background, name="model_download", daemon=True
-            ).start()
+            )
+            download_thread.start()
 
         if container.get_active_backend() == "ocr_gemini_api" and not gemini.has_keys:
             log_event(_LOG, "startup.gemini_keys_missing", level=logging.INFO)
@@ -449,7 +458,7 @@ def _run_desktop(
         return result
     finally:
         _close_components((
-            ("model_download", download_cancel.set),
+            ("model_download", stop_model_download),
             ("local_maintenance", local_tasks.shutdown),
             ("window", window.close if window is not None else None),
             ("container", container.close if container is not None else None),

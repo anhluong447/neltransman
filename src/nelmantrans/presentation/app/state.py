@@ -71,6 +71,7 @@ class AppState:
     selected_detail: MangaDetailResult | None = None
     detail_loading: bool = False
     detail_request_id: int = 0
+    detail_series_id: str = ""
     detail_language_filter: str = ""
     chapter_loading: bool = False
     chapter_request_id: int = 0

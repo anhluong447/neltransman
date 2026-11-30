@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from threading import Event
+from types import SimpleNamespace
+
 import pytest
 
 from nelmantrans.application.catalog_use_cases import (
@@ -16,6 +20,86 @@ from nelmantrans.domain.catalog_models import (
     MangaSeries,
     ReadingProgress,
 )
+from nelmantrans.presentation.app.intents import CancelChapterLoadingIntent, OpenRemoteChapterIntent
+from nelmantrans.presentation.app.state import AppSettings, AppState
+from nelmantrans.presentation.app.store import AppStore
+from nelmantrans.presentation.reader.intents import LoadChapterIntent
+
+
+def test_cancelled_load_releases_caller_while_active_read_is_still_pending() -> None:
+    started = Event()
+    stalled = Event()
+    cancelled = Event()
+    calls: list[str] = []
+
+    class Catalog(_FakeCatalog):
+        def get_chapter_page_urls(self, chapter_id: str, **_kwargs) -> tuple[str, ...]:
+            return ("active", "queued")
+
+        def fetch_image(self, url: str, **_kwargs) -> bytes:
+            calls.append(url)
+            started.set()
+            stalled.wait(timeout=5.0)
+            return b"data"
+
+    loader = LoadRemoteChapterUseCase(Catalog(), max_workers=1)
+    chapter = ChapterInfo("id", "series", "1", pages_count=2)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(loader.execute, chapter, is_cancelled=cancelled.is_set)
+        try:
+            assert started.wait(timeout=1.0)
+            cancelled.set()
+            with pytest.raises(CancelledError):
+                future.result(timeout=1.0)
+            assert calls == ["active"]
+        finally:
+            stalled.set()
+
+
+def test_app_can_open_another_chapter_after_three_stalled_downloads_are_cancelled() -> None:
+    started = [Event(), Event(), Event()]
+    stalled = Event()
+    handed_off = Event()
+
+    class Catalog(_FakeCatalog):
+        def get_chapter_page_urls(self, chapter_id: str, **_kwargs) -> tuple[str, ...]:
+            return (chapter_id,)
+
+        def fetch_image(self, url: str, **_kwargs) -> bytes:
+            if url != "available":
+                started[int(url)].set()
+                stalled.wait(timeout=5.0)
+            return b"data"
+
+    def deliver(intent: object) -> None:
+        if isinstance(intent, LoadChapterIntent):
+            assert intent.chapter_id == "available"
+            handed_off.set()
+
+    catalog = Catalog()
+    store = AppStore(
+        search_use_case=SearchMangaUseCase(catalog),
+        detail_use_case=GetMangaDetailUseCase(catalog, _FakeLibraryRepo()),
+        load_chapter_use_case=LoadRemoteChapterUseCase(catalog, max_workers=1),
+        library_use_case=ManageLibraryUseCase(_FakeLibraryRepo()),
+        glossary_use_case=SimpleNamespace(get_glossary=lambda _: ()),
+        reader_store=SimpleNamespace(dispatch=deliver, cancel_pending=lambda _: None),
+        initial_state=AppState(settings=AppSettings(reader_gate_size=0)),
+    )
+    try:
+        for index, event in enumerate(started):
+            chapter = ChapterInfo(str(index), "series", str(index), pages_count=1)
+            store.dispatch(OpenRemoteChapterIntent(chapter))
+            assert event.wait(timeout=1.0)
+            store.dispatch(CancelChapterLoadingIntent())
+        store.dispatch(OpenRemoteChapterIntent(
+            ChapterInfo("available", "series", "4", pages_count=1),
+        ))
+        assert handed_off.wait(timeout=1.0)
+        assert not stalled.is_set()
+    finally:
+        stalled.set()
+        store.shutdown()
 
 
 class _FakeCatalog:
@@ -59,12 +143,12 @@ class _FakeCatalog:
             and (include_external or not chapter.external_url)
         )
 
-    def get_chapter_page_urls(self, chapter_id: str) -> tuple[str, ...]:
+    def get_chapter_page_urls(self, chapter_id: str, **_kwargs) -> tuple[str, ...]:
         if chapter_id == "c1":
             return ("https://cdn.example/1.jpg", "https://cdn.example/2.jpg")
         return ()
 
-    def fetch_image(self, url: str) -> bytes:
+    def fetch_image(self, url: str, **_kwargs) -> bytes:
         return f"img:{url}".encode()
 
 
@@ -152,7 +236,7 @@ def test_load_remote_chapter_retries_at_home_fallback_and_isolates_page_error() 
             super().__init__()
             self.at_home_calls = 0
 
-        def get_chapter_page_urls(self, chapter_id: str) -> tuple[str, ...]:
+        def get_chapter_page_urls(self, chapter_id: str, **_kwargs) -> tuple[str, ...]:
             self.at_home_calls += 1
             host = "node1.bad" if self.at_home_calls == 1 else "node2.good"
             return (
@@ -161,7 +245,7 @@ def test_load_remote_chapter_retries_at_home_fallback_and_isolates_page_error() 
                 f"https://{host}/3.jpg",
             )
 
-        def fetch_image(self, url: str) -> bytes:
+        def fetch_image(self, url: str, **_kwargs) -> bytes:
             if "node1.bad/2.jpg" in url or url.endswith("/3.jpg"):
                 raise RuntimeError("500 node error")
             return f"ok:{url}".encode()

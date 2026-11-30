@@ -170,6 +170,7 @@ class AppContainer:
             translation_cache=self.repository,
             detection_cache=self.repository,
             backend_provider=self.get_active_backend,
+            translate_use_case=self.translate_use_case,
         )
         self.glossary_use_case = UpdateGlossaryUseCase(self.repository)
         self.search_use_case = SearchMangaUseCase(self.catalog)

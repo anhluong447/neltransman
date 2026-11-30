@@ -56,7 +56,9 @@ def test_reader_first_gate_zero_opens_immediately_without_blocking() -> None:
         search_use_case=None,
         detail_use_case=None,
         load_chapter_use_case=SimpleNamespace(
-            execute=lambda ch: LoadedRemoteChapter(ch, tuple(f"img{i}".encode() for i in range(6)))
+            execute=lambda ch, **_: LoadedRemoteChapter(
+                ch, tuple(f"img{i}".encode() for i in range(6))
+            )
         ),
         library_use_case=SimpleNamespace(list_bookmarks=tuple, list_history=tuple),
         glossary_use_case=SimpleNamespace(get_glossary=lambda _: ()),
@@ -96,7 +98,7 @@ def test_fast_gate_size_one_waits_for_only_first_page_on_ten_page_chapter() -> N
         search_use_case=None,
         detail_use_case=None,
         load_chapter_use_case=SimpleNamespace(
-            execute=lambda ch: LoadedRemoteChapter(
+            execute=lambda ch, **_: LoadedRemoteChapter(
                 ch, tuple(f"page-{i}".encode() for i in range(10))
             )
         ),

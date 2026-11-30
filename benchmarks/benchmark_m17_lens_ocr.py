@@ -7,9 +7,10 @@ import sys
 import time
 from pathlib import Path
 
+from nelmantrans.composition.container import resolve_default_model_path
 from nelmantrans.domain.region_fusion import fuse_regions
+from nelmantrans.infrastructure.detectors import ComicTextDetectorConfig, ComicTextDetectorOnnx
 from nelmantrans.infrastructure.detectors.bubble_detector import LocalBubbleDetector
-from nelmantrans.infrastructure.detectors.comic_text_detector import ComicTextDetectorOnnx
 from nelmantrans.infrastructure.ocr.chrome_lens_ocr import ChromeLensOcrAdapter
 
 
@@ -23,7 +24,9 @@ def main() -> None:
         ),
         ("jp_vertical_sample", root / "benchmarks" / "data" / "sample_page_01.jpg", "rtl"),
     ]
-    detector = ComicTextDetectorOnnx()
+    detector = ComicTextDetectorOnnx(
+        ComicTextDetectorConfig(model_path=resolve_default_model_path(repo_root=root))
+    )
     bubble_det = LocalBubbleDetector()
 
     table_rows: list[str] = [

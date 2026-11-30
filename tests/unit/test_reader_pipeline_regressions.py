@@ -167,6 +167,21 @@ def test_active_chapter_keeps_evicted_and_oversized_images() -> None:
     assert reader.get_page_bytes(current_hash) is None
 
 
+def test_font_artifacts_do_not_keep_a_second_copy_of_rendered_images() -> None:
+    images = PageImageStore(max_bytes=70_000, spill=True)
+    reader = ReaderStore(
+        scheduler=_ControlledScheduler(), edit_box_use_case=None,
+        glossary_use_case=None, image_store=images,
+    )
+    try:
+        result = replace(_artifact("page"), rendered_image_bytes=b"x" * 80_000)
+        reader._store_render(result)
+        assert images.get_translated("page") == result.rendered_image_bytes
+        assert reader._page_artifacts["page"].rendered_image_bytes == b""
+    finally:
+        reader.shutdown()
+
+
 def test_deduplicated_batch_replays_and_streams_to_both_subscribers() -> None:
     emitted = Event()
     finish = Event()
@@ -307,7 +322,7 @@ def test_cancelled_gates_release_app_executor_and_cannot_open_old_chapters() -> 
     app = AppStore(
         search_use_case=None, detail_use_case=None,
         load_chapter_use_case=SimpleNamespace(
-            execute=lambda chapter: LoadedRemoteChapter(chapter, (b"raw",))
+            execute=lambda chapter, **_: LoadedRemoteChapter(chapter, (b"raw",))
         ),
         library_use_case=SimpleNamespace(list_bookmarks=tuple, list_history=tuple),
         glossary_use_case=SimpleNamespace(get_glossary=lambda _: ()), reader_store=reader,

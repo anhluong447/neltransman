@@ -14,11 +14,19 @@ if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed ($LASTEXITCODE)" }
 
 # Windowed exe has no console: use the exit code, keep data out of the real profile.
 $checkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("nelmantrans-selfcheck-" + [guid]::NewGuid())
+$previousDataDir = $env:NELMANTRANS_DATA_DIR
 $env:NELMANTRANS_DATA_DIR = $checkDir
-$proc = Start-Process -FilePath "dist\NelManTrans\NelManTrans.exe" -ArgumentList "--self-check" -Wait -PassThru -NoNewWindow
-Remove-Item Env:NELMANTRANS_DATA_DIR
+try {
+    $proc = Start-Process -FilePath "dist\NelManTrans\NelManTrans.exe" -ArgumentList "--self-check" -Wait -PassThru -WindowStyle Hidden
+    if ($proc.ExitCode -ne 0) {
+        Get-ChildItem -LiteralPath $checkDir -Filter "*.jsonl" -Recurse -ErrorAction SilentlyContinue |
+            ForEach-Object { Get-Content -LiteralPath $_.FullName -Encoding UTF8 }
+        throw "NelManTrans.exe --self-check failed (exit $($proc.ExitCode)). Logs: $checkDir"
+    }
+} finally {
+    $env:NELMANTRANS_DATA_DIR = $previousDataDir
+}
 Remove-Item -Recurse -Force $checkDir -ErrorAction SilentlyContinue
-if ($proc.ExitCode -ne 0) { throw "NelManTrans.exe --self-check failed (exit $($proc.ExitCode))" }
 
 $zip = "dist\NelManTrans-$version-win64.zip"
 Remove-Item -Force $zip -ErrorAction SilentlyContinue

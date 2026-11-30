@@ -6,7 +6,9 @@ import json
 import logging
 import os
 import ssl
+import sys
 from pathlib import Path
+from tempfile import TemporaryFile
 
 from nelmantrans.application.diagnostic_context import log_event
 from nelmantrans.composition.paths import resolve_default_data_dir
@@ -37,6 +39,17 @@ def _check_onnxruntime() -> str:
     providers = ort.get_available_providers()
     if not providers:
         raise RuntimeError("onnxruntime reports no execution providers")
+    if sys.platform == "win32":
+        from ctypes import WinDLL
+
+        if "DmlExecutionProvider" not in providers:
+            raise RuntimeError("onnxruntime is missing DmlExecutionProvider")
+        directml = Path(ort.__file__).resolve().parent / "capi" / "DirectML.dll"
+        if not directml.is_file():
+            raise FileNotFoundError("onnxruntime is missing its bundled DirectML.dll")
+        WinDLL(str(directml))
+    for provider in providers:
+        log_event(_LOG, "self_check.onnxruntime.provider", level=logging.INFO, provider=provider)
     return ",".join(providers)
 
 
@@ -61,9 +74,8 @@ def _check_qt() -> None:
 def _check_data_dir() -> None:
     data_dir = resolve_default_data_dir()
     data_dir.mkdir(parents=True, exist_ok=True)
-    probe = data_dir / ".self-check"
-    probe.write_text("ok", encoding="utf-8")
-    probe.unlink()
+    with TemporaryFile(dir=data_dir) as probe:
+        probe.write(b"ok")
 
 
 def run_self_check() -> list[str]:
@@ -82,7 +94,7 @@ def run_self_check() -> list[str]:
             detail = check()
         except Exception as exc:  # noqa: BLE001 - report every failing subsystem
             failures.append(f"{name}: {type(exc).__name__}: {exc}")
-            log_event(_LOG, "self_check.failed", level=logging.ERROR, reason=name)
+            log_event(_LOG, "self_check.failed", level=logging.ERROR, reason=name, exc_info=True)
         else:
             print(f"{name}: ok{f' ({detail})' if detail else ''}")
     print("SELF-CHECK OK" if not failures else "SELF-CHECK FAILED\n" + "\n".join(failures))

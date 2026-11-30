@@ -943,6 +943,7 @@ class ComicTextDetectorOnnx:
 
         ok, mask_buf = cv2.imencode(".png", seg_resized)
         mask_png_bytes = mask_buf.tobytes() if ok else None
+        fingerprint = self.detector_fingerprint
         log_event(
             _LOG,
             "detector.completed",
@@ -951,7 +952,7 @@ class ComicTextDetectorOnnx:
             slice_count=max(1, len(slices)),
             raw_box_count=len(raw_boxes),
             box_count=len(final_boxes),
-            fingerprint=self._fingerprint,
+            fingerprint=fingerprint,
         )
 
         output = DetectionOutput(
@@ -959,7 +960,7 @@ class ComicTextDetectorOnnx:
             mask_png_bytes=mask_png_bytes,
             image_width=im_w,
             image_height=im_h,
-            detector_fingerprint=self._fingerprint,
+            detector_fingerprint=fingerprint,
         )
         return output, raw_boxes, det_resized
 

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import CancelledError, ThreadPoolExecutor
+from io import BytesIO
 from pathlib import Path
+from threading import Event
 
 import httpx
 import pytest
+from PIL import Image
 
 from nelmantrans.domain.catalog_models import CatalogQuery
 from nelmantrans.infrastructure.catalog.mangadex_client import (
@@ -15,12 +19,106 @@ from nelmantrans.infrastructure.catalog.mangadex_client import (
 )
 
 
+def _png() -> bytes:
+    with BytesIO() as buffer:
+        Image.new("RGB", (8, 8), color="white").save(buffer, format="PNG")
+        return buffer.getvalue()
+
+
+def test_http_ok_but_invalid_image_is_reported_and_never_cached() -> None:
+    attempts = 0
+    page = "https://cdn.example/data/chapter/01.png"
+    reports = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        if request.url.path == "/report":
+            reports.append(json.loads(request.content))
+            return httpx.Response(200)
+        attempts += 1
+        body = b"<html>temporary outage</html>" if attempts == 1 else _png()
+        return httpx.Response(200, content=body)
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handle)) as client,
+        MangaDexApiClient(http_client=client) as catalog,
+    ):
+        with pytest.raises(ValueError, match="ảnh"):
+            catalog.fetch_image(page)
+        assert not catalog._page_mem_images
+        assert catalog.fetch_image(page) == _png()
+        assert catalog.fetch_image(page) == _png()
+        assert attempts == 2
+        catalog.flush_reports()
+        assert {report["success"] for report in reports} == {False, True}
+
+
+def test_cancelled_page_waiting_for_network_slot_does_not_contact_server() -> None:
+    entered, cancelled = Event(), Event()
+    requests = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, content=_png())
+
+    def is_cancelled() -> bool:
+        entered.set()
+        return cancelled.is_set()
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handle)) as client,
+        MangaDexApiClient(MangaDexClientConfig(max_image_concurrency=1), http_client=client)
+        as catalog,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        with catalog._image_sem:
+            future = pool.submit(
+                catalog.fetch_image, "https://cdn.example/data/01.png", is_cancelled=is_cancelled,
+            )
+            try:
+                if not entered.wait(timeout=1.0):
+                    future.result(timeout=1.0)
+                cancelled.set()
+                with pytest.raises(CancelledError):
+                    future.result(timeout=1.0)
+            finally:
+                cancelled.set()
+        assert not requests
+
+
+def test_cancelled_rate_limit_cooldown_never_retries() -> None:
+    entered, cancelled = Event(), Event()
+    attempts = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        attempts.append(request)
+        entered.set()
+        return httpx.Response(429, headers={"Retry-After": "5"})
+
+    with (
+        httpx.Client(transport=httpx.MockTransport(handle)) as client,
+        MangaDexApiClient(http_client=client) as catalog,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        future = pool.submit(
+            catalog.get_chapter_page_urls, "chapter", is_cancelled=cancelled.is_set,
+        )
+        if not entered.wait(timeout=1.0):
+            future.result(timeout=1.0)
+        cancelled.set()
+        with pytest.raises(CancelledError):
+            future.result(timeout=1.0)
+    assert len(attempts) == 1
+
+
+
 def test_clear_cover_cache_keeps_unrelated_files_and_page_cache(tmp_path: Path) -> None:
     calls = []
+    image = _png()
 
     def handle(request: httpx.Request) -> httpx.Response:
         calls.append(str(request.url))
-        return httpx.Response(200, content=b"image")
+        return httpx.Response(200, content=image)
 
     unrelated = tmp_path / "keep.bin"
     unrelated.write_bytes(b"keep")
@@ -33,9 +131,9 @@ def test_clear_cover_cache_keeps_unrelated_files_and_page_cache(tmp_path: Path) 
             http_client=client,
         ) as catalog,
     ):
-        assert catalog.fetch_image(cover) == b"image"
-        assert catalog.fetch_image(page) == b"image"
-        assert catalog.cover_cache_bytes() == 5
+        assert catalog.fetch_image(cover) == image
+        assert catalog.fetch_image(page) == image
+        assert catalog.cover_cache_bytes() == len(image)
         catalog.clear_cover_cache()
         assert catalog.cover_cache_bytes() == 0
         assert unrelated.read_bytes() == b"keep"
@@ -150,7 +248,7 @@ def test_mangadex_search_detail_feed_at_home_and_title_fallback(tmp_path: Path) 
                 }},
             )
         if path.endswith("cov1.jpg.512.jpg"):
-            return httpx.Response(200, content=b"cover-bytes")
+            return httpx.Response(200, content=_png())
         return httpx.Response(404, json={"error": "not found"})
 
     http_client = httpx.Client(transport=httpx.MockTransport(handler))
@@ -192,8 +290,8 @@ def test_mangadex_search_detail_feed_at_home_and_title_fallback(tmp_path: Path) 
         # Fetch cover twice -> second read hits disk cache without HTTP call
         img1 = client.fetch_image(results[0].cover_url)
         img2 = client.fetch_image(results[0].cover_url)
-        assert img1 == b"cover-bytes"
-        assert img2 == b"cover-bytes"
+        assert img1 == _png()
+        assert img2 == _png()
 
 
 def test_mangadex_429_retries_respecting_retry_after(tmp_path: Path) -> None:
@@ -253,9 +351,9 @@ def test_mangadex_pagination_at_home_reporting_and_separated_caches(tmp_path: Pa
             return httpx.Response(500)
         if path.startswith("/data/"):
             headers = {"X-Cache": "HIT"} if path.endswith("/p0.png") else {"X-Cache": "MISS"}
-            return httpx.Response(200, content=(b"P" * 400), headers=headers)
+            return httpx.Response(200, content=_png().ljust(400, b"\x00"), headers=headers)
         if "/covers/" in path:
-            return httpx.Response(200, content=(b"C" * 600))
+            return httpx.Response(200, content=_png().ljust(600, b"\x00"))
         return httpx.Response(404)
 
     cover_dir = tmp_path / "covers"

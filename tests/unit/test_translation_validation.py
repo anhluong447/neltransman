@@ -78,3 +78,11 @@ def test_parse_translation_payload_handles_partial_corruption_and_malformed_json
     )
     assert corrupt.boxes == ()
     assert corrupt.warnings
+
+def test_whitespace_vi_is_missing() -> None:
+    result = parse_translation_payload(
+        {"boxes": [{"id": 1, "type": "dialogue", "vi": "  "}]},
+        expected_box_ids=(1,), page_hash="blank", model_used="fake",
+    )
+    assert result.status == "partial"
+    assert not result.boxes

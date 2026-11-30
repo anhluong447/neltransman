@@ -30,7 +30,7 @@ from nelmantrans.infrastructure.diagnostics.records import log_event
 
 _LOG = logging.getLogger(__name__)
 
-_SCHEMA_SQL = """
+_TRANSLATIONS_SQL = """
 CREATE TABLE IF NOT EXISTS page_translations (
     page_hash TEXT NOT NULL,
     backend TEXT NOT NULL DEFAULT 'agy_cli',
@@ -46,8 +46,10 @@ CREATE TABLE IF NOT EXISTS page_translations (
     status TEXT NOT NULL DEFAULT 'complete',
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (page_hash, backend)
-);
+)
+"""
 
+_DETECTIONS_SQL = """
 CREATE TABLE IF NOT EXISTS page_detections (
     page_hash TEXT NOT NULL,
     detector_fingerprint TEXT NOT NULL DEFAULT '',
@@ -57,8 +59,13 @@ CREATE TABLE IF NOT EXISTS page_detections (
     image_height INTEGER NOT NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (page_hash, detector_fingerprint)
-);
+)
+"""
 
+_SCHEMA_STATEMENTS = (
+    _TRANSLATIONS_SQL,
+    _DETECTIONS_SQL,
+    """
 CREATE TABLE IF NOT EXISTS series_glossary (
     series_id TEXT NOT NULL,
     norm_key TEXT NOT NULL,
@@ -69,14 +76,16 @@ CREATE TABLE IF NOT EXISTS series_glossary (
     sort_order INTEGER NOT NULL,
     origin TEXT NOT NULL DEFAULT 'llm',
     PRIMARY KEY (series_id, norm_key)
-);
-
+)
+""",
+    """
 CREATE TABLE IF NOT EXISTS chapter_summaries (
     chapter_id TEXT PRIMARY KEY,
     summary TEXT NOT NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
+)
+""",
+    """
 CREATE TABLE IF NOT EXISTS library_series (
     series_id TEXT PRIMARY KEY,
     title TEXT NOT NULL,
@@ -89,8 +98,9 @@ CREATE TABLE IF NOT EXISTS library_series (
     tags_json TEXT NOT NULL,
     year INTEGER,
     saved_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
+)
+""",
+    """
 CREATE TABLE IF NOT EXISTS reading_progress (
     series_id TEXT PRIMARY KEY,
     series_title TEXT NOT NULL,
@@ -100,18 +110,21 @@ CREATE TABLE IF NOT EXISTS reading_progress (
     total_pages INTEGER NOT NULL,
     cover_url TEXT NOT NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
+)
+""",
+    """
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
-);
-
+)
+""",
+    """
 CREATE TABLE IF NOT EXISTS series_preferences (
     series_id TEXT PRIMARY KEY,
     reading_direction TEXT NOT NULL
-);
-
+)
+""",
+    """
 CREATE TABLE IF NOT EXISTS page_ocr_cache (
     page_hash TEXT NOT NULL,
     detector_fingerprint TEXT NOT NULL,
@@ -122,8 +135,9 @@ CREATE TABLE IF NOT EXISTS page_ocr_cache (
     raw_segments_json TEXT NOT NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (page_hash, detector_fingerprint, ocr_fingerprint, source_language)
-);
-"""
+)
+""",
+)
 
 CURRENT_SCHEMA_VERSION = 6
 
@@ -140,7 +154,11 @@ class SqliteMangaRepository:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute("PRAGMA foreign_keys=ON;")
-            self._run_migrations()
+            try:
+                self._run_migrations()
+            except BaseException:
+                self._conn.close()
+                raise
 
     @contextmanager
     def _transaction(self, operation: str) -> Iterator[None]:
@@ -166,137 +184,51 @@ class SqliteMangaRepository:
         return {str(r["name"]) for r in rows}
 
     def _run_migrations(self) -> None:
-        self._conn.executescript(_SCHEMA_SQL)
-        version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
-        log_event(
-            _LOG, "storage.schema.checked", level=logging.INFO,
-            schema_from=version, schema_to=CURRENT_SCHEMA_VERSION,
-        )
+        with self._transaction("schema_migration"):
+            # SQLite's implicit transactions only start on DML. Lock before inspecting
+            # the schema so two processes cannot both migrate the same legacy tables.
+            self._conn.execute("BEGIN IMMEDIATE")
+            version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+            log_event(
+                _LOG, "storage.schema.checked", level=logging.INFO,
+                schema_from=version, schema_to=CURRENT_SCHEMA_VERSION,
+            )
+            for statement in _SCHEMA_STATEMENTS:
+                self._conn.execute(statement)
 
-        if version < 2:
-            with self._transaction("migration_v2"):
-                tr_cols = self._column_names("page_translations")
-                alter_defs = (
-                    ("pipeline_version", "INTEGER NOT NULL DEFAULT 1"),
-                    ("model_tier", "TEXT NOT NULL DEFAULT 'live'"),
-                    ("source_language", "TEXT NOT NULL DEFAULT 'auto'"),
-                    ("reading_direction", "TEXT NOT NULL DEFAULT 'rtl'"),
-                    ("status", "TEXT NOT NULL DEFAULT 'complete'"),
-                )
-                for col_name, col_sql in alter_defs:
-                    if col_name not in tr_cols:
-                        self._conn.execute(
-                            f"ALTER TABLE page_translations ADD COLUMN {col_name} {col_sql}"
-                        )
-            self._conn.execute("PRAGMA user_version = 2")
-            self._conn.commit()
-            version = 2
-
-        if version < 3:
-            with self._transaction("migration_v3"):
-                gl_cols = self._column_names("series_glossary")
-                if "origin" not in gl_cols:
-                    self._conn.execute(
-                        "ALTER TABLE series_glossary ADD COLUMN origin TEXT NOT NULL DEFAULT 'llm'"
-                    )
-            self._conn.execute("PRAGMA user_version = 3")
-            self._conn.commit()
-            version = 3
-
-        if version < 4:
-            with self._transaction("migration_v4"):
-                det_cols = self._column_names("page_detections")
-                if "detector_fingerprint" not in det_cols:
-                    self._conn.executescript(
-                        """
-                        CREATE TABLE page_detections_v4 (
-                            page_hash TEXT NOT NULL,
-                            detector_fingerprint TEXT NOT NULL DEFAULT '',
-                            boxes_json TEXT NOT NULL,
-                            mask_png_bytes BLOB,
-                            image_width INTEGER NOT NULL,
-                            image_height INTEGER NOT NULL,
-                            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                            PRIMARY KEY (page_hash, detector_fingerprint)
-                        );
-                        INSERT INTO page_detections_v4 (
-                            page_hash, detector_fingerprint, boxes_json,
-                            mask_png_bytes, image_width, image_height, updated_at
-                        )
-                        SELECT
-                            page_hash, '', boxes_json,
-                            mask_png_bytes, image_width, image_height, updated_at
-                        FROM page_detections;
-                        DROP TABLE page_detections;
-                        ALTER TABLE page_detections_v4 RENAME TO page_detections;
-                        """
-                    )
-            self._conn.execute("PRAGMA user_version = 4")
-            self._conn.commit()
-            version = 4
-
-        if version < 5:
-            with self._transaction("migration_v5"):
+            if version < 3 and "origin" not in self._column_names("series_glossary"):
                 self._conn.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS page_ocr_cache (
-                        page_hash TEXT NOT NULL,
-                        detector_fingerprint TEXT NOT NULL,
-                        ocr_fingerprint TEXT NOT NULL,
-                        source_language TEXT NOT NULL,
-                        detected_language TEXT NOT NULL,
-                        regions_json TEXT NOT NULL,
-                        raw_segments_json TEXT NOT NULL,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        PRIMARY KEY (
-                            page_hash, detector_fingerprint, ocr_fingerprint, source_language
-                        )
-                    )
-                    """
+                    "ALTER TABLE series_glossary ADD COLUMN origin TEXT NOT NULL DEFAULT 'llm'"
                 )
-            self._conn.execute("PRAGMA user_version = 5")
-            self._conn.commit()
-            version = 5
+            self._upgrade_cache_table("page_detections", "detector_fingerprint", 4, _DETECTIONS_SQL)
+            self._upgrade_cache_table("page_translations", "backend", 6, _TRANSLATIONS_SQL)
+            if version < CURRENT_SCHEMA_VERSION:
+                self._conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
 
-        if version < 6:
-            with self._transaction("migration_v6"):
-                tr_cols = self._column_names("page_translations")
-                if "backend" not in tr_cols:
-                    updated_expr = "updated_at" if "updated_at" in tr_cols else "CURRENT_TIMESTAMP"
-                    self._conn.executescript(
-                        f"""
-                        CREATE TABLE page_translations_v6 (
-                            page_hash TEXT NOT NULL,
-                            backend TEXT NOT NULL DEFAULT 'agy_cli',
-                            boxes_json TEXT NOT NULL,
-                            summary TEXT NOT NULL,
-                            glossary_updates_json TEXT NOT NULL,
-                            model_used TEXT NOT NULL,
-                            warnings_json TEXT NOT NULL,
-                            pipeline_version INTEGER NOT NULL DEFAULT 1,
-                            model_tier TEXT NOT NULL DEFAULT 'live',
-                            source_language TEXT NOT NULL DEFAULT 'auto',
-                            reading_direction TEXT NOT NULL DEFAULT 'rtl',
-                            status TEXT NOT NULL DEFAULT 'complete',
-                            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                            PRIMARY KEY (page_hash, backend)
-                        );
-                        INSERT INTO page_translations_v6 (
-                            page_hash, backend, boxes_json, summary, glossary_updates_json,
-                            model_used, warnings_json, pipeline_version, model_tier,
-                            source_language, reading_direction, status, updated_at
-                        )
-                        SELECT
-                            page_hash, 'agy_cli', boxes_json, summary, glossary_updates_json,
-                            model_used, warnings_json, pipeline_version, model_tier,
-                            source_language, reading_direction, status, {updated_expr}
-                        FROM page_translations;
-                        DROP TABLE page_translations;
-                        ALTER TABLE page_translations_v6 RENAME TO page_translations;
-                        """
-                    )
-            self._conn.execute(f"PRAGMA user_version = {CURRENT_SCHEMA_VERSION}")
-            self._conn.commit()
+    def _upgrade_cache_table(self, table: str, new_key: str, version: int, create: str) -> None:
+        columns = self._column_names(table)
+        if new_key not in columns:
+            legacy = f"{table}_legacy"
+            self._conn.execute(f"ALTER TABLE {table} RENAME TO {legacy}")
+            self._conn.execute(create)
+            # Newly introduced columns receive the same defaults as a fresh database.
+            common = ", ".join(sorted(columns & self._column_names(table)))
+            self._conn.execute(
+                f"INSERT INTO {table} ({common}) SELECT {common} FROM {legacy}"
+            )
+            self._conn.execute(f"DROP TABLE {legacy}")
+
+        # Older releases could commit DROP before RENAME, then recreate an empty
+        # current table on restart. Live rows written since that restart take priority.
+        stage = f"{table}_v{version}"
+        staged_columns = self._column_names(stage)
+        if staged_columns and staged_columns == self._column_names(table):
+            names = ", ".join(sorted(staged_columns))
+            self._conn.execute(
+                f"INSERT INTO {table} ({names}) SELECT {names} FROM {stage} WHERE true "
+                f"ON CONFLICT(page_hash, {new_key}) DO NOTHING"
+            )
+            self._conn.execute(f"DROP TABLE {stage}")
 
     def get_translation(
         self, page_hash: str, *, backend: str = "agy_cli"
@@ -418,16 +350,25 @@ class SqliteMangaRepository:
                 )
 
     def get_detection(
-        self, page_hash: str, *, detector_fingerprint: str = ""
+        self, page_hash: str, *, detector_fingerprint: str | None = ""
     ) -> DetectionOutput | None:
         with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT * FROM page_detections
-                WHERE page_hash = ? AND detector_fingerprint = ?
-                """,
-                (page_hash, detector_fingerprint),
-            ).fetchone()
+            if detector_fingerprint is None:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM page_detections WHERE page_hash = ?
+                    ORDER BY updated_at DESC, rowid DESC LIMIT 1
+                    """,
+                    (page_hash,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    """
+                    SELECT * FROM page_detections
+                    WHERE page_hash = ? AND detector_fingerprint = ?
+                    """,
+                    (page_hash, detector_fingerprint),
+                ).fetchone()
 
         if row is None:
             return None
@@ -481,15 +422,15 @@ class SqliteMangaRepository:
                     """
                     INSERT INTO page_detections (
                         page_hash, detector_fingerprint, boxes_json,
-                        mask_png_bytes, image_width, image_height
+                        mask_png_bytes, image_width, image_height, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, STRFTIME('%Y-%m-%d %H:%M:%f', 'now'))
                     ON CONFLICT(page_hash, detector_fingerprint) DO UPDATE SET
                         boxes_json = excluded.boxes_json,
                         mask_png_bytes = excluded.mask_png_bytes,
                         image_width = excluded.image_width,
                         image_height = excluded.image_height,
-                        updated_at = CURRENT_TIMESTAMP
+                        updated_at = excluded.updated_at
                     """,
                     (
                         page_hash,
