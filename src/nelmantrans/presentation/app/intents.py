@@ -180,15 +180,6 @@ class PrevChapterIntent:
 
 
 @dataclass(frozen=True)
-class SyncBridgeChapterIntent:
-    series: MangaSeries
-    chapter: ChapterInfo
-    chapters: tuple[ChapterInfo, ...]
-    page_images: tuple[bytes, ...]
-    initial_index: int = 0
-
-
-@dataclass(frozen=True)
 class ClearErrorIntent:
     pass
 
@@ -222,6 +213,5 @@ type AppIntent = (
     | PrevChapterIntent
     | SetSeriesReadingDirectionIntent
     | SeriesDirectionLoadedIntent
-    | SyncBridgeChapterIntent
     | ClearErrorIntent
 )

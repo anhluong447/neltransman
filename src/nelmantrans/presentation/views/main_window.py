@@ -360,9 +360,6 @@ class MainWindow(FluentWindow):
             self._diagnostics.raise_()
             self._diagnostics.activateWindow()
 
-    def set_bridge_status(self, address: str | None) -> None:
-        self.settings_interface.set_bridge_status(address)
-
     def attach_diagnostics(self, dialog: DiagnosticsDialog) -> None:
         dialog.setParent(self, dialog.windowFlags())
         self._diagnostics = dialog

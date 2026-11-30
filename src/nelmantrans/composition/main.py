@@ -16,7 +16,6 @@ from time import perf_counter
 
 from nelmantrans import __version__
 from nelmantrans.application.diagnostic_context import (
-    bind_diagnostic_context,
     get_diagnostic_context,
     log_event,
 )
@@ -122,9 +121,6 @@ def main(argv: list[str] | None = None) -> int:
         "--fullscreen", action="store_true", help="Start maximized/fullscreen"
     )
     parser.add_argument(
-        "--no-bridge", action="store_true", help="Disable the optional local HTTP bridge"
-    )
-    parser.add_argument(
         "--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO",
         help="Diagnostic verbosity (default INFO)",
     )
@@ -134,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         log_event(
             _LOG, "startup.begin", level=logging.INFO, app_version=__version__,
             python_version=".".join(map(str, sys.version_info[:3])), platform=sys.platform,
-            bridge_enabled=not args.no_bridge, level_name=args.log_level,
+            level_name=args.log_level,
         )
         try:
             return _run_app(args, argv, diagnostics)
@@ -179,17 +175,11 @@ def _run_desktop(
     from PySide6.QtGui import QDesktopServices
     from PySide6.QtWidgets import QApplication
 
-    from nelmantrans.composition.container import (
-        AppConfig,
-        AppContainer,
-        resolve_or_create_bridge_token,
-    )
-    from nelmantrans.domain.catalog_models import ChapterInfo, MangaSeries
-    from nelmantrans.infrastructure.bridge.http_server import BridgeStartError, LocalBridgeServer
+    from nelmantrans.composition.container import AppConfig, AppContainer
     from nelmantrans.infrastructure.diagnostics.export import export_diagnostics
-    from nelmantrans.presentation.app.intents import NavigateScreenIntent, SyncBridgeChapterIntent
+    from nelmantrans.presentation.app.intents import NavigateScreenIntent
     from nelmantrans.presentation.app.state import AppScreen
-    from nelmantrans.presentation.reader.intents import LoadChapterIntent, NavigateToPageIntent
+    from nelmantrans.presentation.reader.intents import LoadChapterIntent
     from nelmantrans.presentation.views import MainWindow, QtUiInvoker
     from nelmantrans.presentation.views.diagnostics_dialog import DiagnosticsDialog
 
@@ -205,7 +195,6 @@ def _run_desktop(
     )
     container: AppContainer | None = None
     window: MainWindow | None = None
-    bridge: LocalBridgeServer | None = None
     local_tasks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="local_maintenance")
     try:
         container = AppContainer(cfg, ui_invoker=invoker.invoke)
@@ -254,116 +243,6 @@ def _run_desktop(
                 fid, on_updated=window.reader_view.refresh_rendered_pages
             ),
         )
-
-        def _on_chapter_sync(
-            series_id: str,
-            series_title: str,
-            chapter_id: str,
-            chapter_label: str,
-            images: tuple[bytes, ...],
-            initial_index: int,
-            source_language: str = "auto",
-            original_language: str = "",
-            request_id: str = "",
-        ) -> None:
-            def _apply() -> None:
-                assert container is not None
-                orig_lang = original_language or (
-                    "ja" if source_language == "auto" else source_language
-                )
-                series = MangaSeries(
-                    series_id=series_id,
-                    title=series_title,
-                    original_language=orig_lang,
-                )
-                ch_num = chapter_label.removeprefix("Ch.").strip()
-                chapter = ChapterInfo(
-                    chapter_id=chapter_id,
-                    series_id=series_id,
-                    chapter_number=ch_num,
-                    title="",
-                    language=source_language or "auto",
-                    pages_count=len(images),
-                )
-                with bind_diagnostic_context(request_id=request_id, trace_id=request_id):
-                    container.app_store.dispatch(
-                        SyncBridgeChapterIntent(
-                            series=series,
-                            chapter=chapter,
-                            chapters=(chapter,),
-                            page_images=images,
-                            initial_index=initial_index,
-                        )
-                    )
-
-            invoker.invoke(_apply)
-
-        def _on_page_focus(chapter_id: str, page_index: int) -> None:
-            def _dispatch_focus() -> None:
-                assert container is not None
-                if container.reader_store.state.chapter_id == chapter_id:
-                    container.reader_store.dispatch(NavigateToPageIntent(page_index))
-
-            invoker.invoke(_dispatch_focus)
-
-        if not args.no_bridge:
-            token = resolve_or_create_bridge_token(cfg.work_dir)
-
-            def start_bridge() -> LocalBridgeServer:
-                server = LocalBridgeServer(
-                    on_chapter_sync=_on_chapter_sync,
-                    on_page_focus=_on_page_focus,
-                    on_chapter_sync_traced=_on_chapter_sync,
-                    host=cfg.bridge_host,
-                    port=cfg.bridge_port,
-                    auth_token=token,
-                )
-                try:
-                    server.start()
-                except BridgeStartError:
-                    server.stop()
-                    raise
-                log_event(_LOG, "bridge.listening", level=logging.INFO)
-                return server
-
-            try:
-                bridge = start_bridge()
-            except BridgeStartError as exc:
-                log_event(_LOG, "bridge.bind_failed", level=logging.WARNING, exc_info=True)
-                window.show_banner("warning", "Local Bridge", f"Không thể bật Local Bridge: {exc}")
-
-            def toggle_bridge() -> None:
-                assert window is not None
-                window.settings_interface.set_bridge_busy(True)
-
-                def toggle_in_background() -> None:
-                    nonlocal bridge
-                    error = ""
-                    try:
-                        if bridge is None:
-                            bridge = start_bridge()
-                        else:
-                            bridge.stop()
-                            bridge = None
-                    except Exception as exc:
-                        log_event(
-                            _LOG, "bridge.toggle_failed", level=logging.WARNING, exc_info=True,
-                        )
-                        error = str(exc)
-
-                    def show_result() -> None:
-                        assert window is not None
-                        window.set_bridge_status(bridge.url if bridge is not None else None)
-                        window.settings_interface.set_bridge_busy(False)
-                        if error:
-                            window.show_banner("warning", "Local Bridge", error)
-
-                    invoker.invoke(show_result)
-
-                local_tasks.submit(toggle_in_background)
-
-            window.settings_interface.set_bridge_toggle(toggle_bridge)
-        window.set_bridge_status(bridge.url if bridge is not None else None)
 
         masked_keys = container.gemini_translator.rotator.masked_keys
         if masked_keys:
@@ -467,7 +346,6 @@ def _run_desktop(
     finally:
         _close_components((
             ("local_maintenance", local_tasks.shutdown),
-            ("bridge", lambda: bridge.stop() if bridge is not None else None),
             ("window", window.close if window is not None else None),
             ("container", container.close if container is not None else None),
         ))

@@ -33,7 +33,7 @@ _NUMBER_FIELDS = frozenset({
     "dropped_warning", "dropped_error", "ring_gap", "missing_count", "rendered_count",
 })
 _BOOL_FIELDS = frozenset({
-    "model_present", "cli_present", "bridge_enabled", "from_cache", "force", "high_quality",
+    "model_present", "cli_present", "from_cache", "force", "high_quality",
     "schema_valid", "cacheable", "session_reused", "partial", "translation_available",
 })
 _SOURCE_LANGUAGES = frozenset(

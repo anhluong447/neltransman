@@ -50,7 +50,6 @@ from nelmantrans.presentation.app.intents import (
     SeriesDirectionLoadedIntent,
     SetSeriesReadingDirectionIntent,
     SetThemeModeIntent,
-    SyncBridgeChapterIntent,
     ToggleBookmarkIntent,
     UpdateChapterLoadingIntent,
     UpdateSettingsIntent,
@@ -550,45 +549,6 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
             )
         return _begin_download(
             state, ChapterRequest(target, 0, state.active_series), state.chapter_request_id + 1,
-        )
-
-    if isinstance(intent, SyncBridgeChapterIntent):
-        prev = _chapter_back_screen(state)
-        same_series = (
-            state.active_series is not None
-            and state.active_series.series_id == intent.series.series_id
-        )
-        ch_list = intent.chapters or (state.active_chapter_list if same_series else ())
-        fallback_lang = (
-            state.settings.default_source_language
-            if state.settings.default_source_language not in ("", "all")
-            else "auto"
-        )
-        direction = resolve_reading_direction(state, intent.chapter, intent.series)
-        return (
-            replace(
-                state,
-                screen=AppScreen.READER,
-                previous_screen=prev,
-                chapter_loading=False,
-                chapter_request_id=state.chapter_request_id + 1,
-                loading_phase="", loading_request=None, loading_resume=None,
-                active_series=intent.series,
-                active_chapter=intent.chapter,
-                active_chapter_list=ch_list,
-                series_direction_override=state.series_direction_override if same_series else "",
-            ),
-            (
-                DispatchLoadChapterToReaderEffect(
-                    series=intent.series,
-                    chapter=intent.chapter,
-                    page_images=intent.page_images,
-                    initial_index=intent.initial_index,
-                    reading_direction=direction,
-                    prefer_high_quality=state.settings.prefer_high_quality,
-                    fallback_source_language=fallback_lang,
-                ),
-            ),
         )
 
     if isinstance(intent, ClearErrorIntent):

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import tomllib
 from pathlib import Path
 
 from nelmantrans.composition.container import resolve_default_data_dir, resolve_default_model_path
@@ -40,3 +42,20 @@ def test_resolve_default_data_and_model_paths_respect_env_and_fallback(
     assert out_dir == tmp_path / "LocalAppData" / "NelManTrans"
     out_model = resolve_default_model_path(repo_root=tmp_path / "missing_repo")
     assert out_model == out_dir / "models" / "comictextdetector.pt.onnx"
+
+
+_REPO = Path(__file__).resolve().parents[2]
+
+
+def test_bridge_and_userscript_are_removed() -> None:
+    assert not (_REPO / "userscripts").exists()
+    assert not (_REPO / "src" / "nelmantrans" / "infrastructure" / "bridge").exists()
+    pyproject = tomllib.loads((_REPO / "pyproject.toml").read_text("utf-8"))
+    deps = pyproject["project"]["dependencies"]
+    assert not any(d.startswith(("fastapi", "uvicorn")) for d in deps)
+
+
+def test_cli_has_no_bridge_flag() -> None:
+    from nelmantrans.composition import main as main_mod
+
+    assert "--no-bridge" not in inspect.getsource(main_mod)

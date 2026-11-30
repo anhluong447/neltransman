@@ -215,26 +215,6 @@ class SettingsInterface(ScrollArea):
         )
         translation_layout.addStretch(1)
 
-        bridge, bridge_layout = _settings_panel(container, "Kết nối nội bộ")
-        self.bridge_status_label = CaptionLabel("Chưa có thông tin", bridge)
-        self.bridge_status_label.setWordWrap(True)
-        self._bridge_toggle = PushButton("Bật", bridge)
-        self._bridge_toggle.setAccessibleName("Bật Local Bridge")
-        self._bridge_toggle.hide()
-        self._bridge_action: Callable[[], None] | None = None
-        self._bridge_toggle.clicked.connect(self._on_bridge_toggle)
-        bridge_controls = QWidget(bridge)
-        bridge_controls_layout = QVBoxLayout(bridge_controls)
-        bridge_controls_layout.setContentsMargins(0, 0, 0, 0)
-        bridge_controls_layout.setSpacing(5)
-        bridge_controls_layout.addWidget(self.bridge_status_label)
-        bridge_controls_layout.addWidget(self._bridge_toggle, alignment=Qt.AlignmentFlag.AlignRight)
-        _setting_row(
-            bridge_layout, "Local Bridge", "Nhận chương từ userscript MangaDex.",
-            bridge_controls,
-        )
-        bridge_layout.addStretch(1)
-
         diagnostics, diagnostics_layout = _settings_panel(container, "Chẩn đoán")
         self._diagnostics_button = PushButton("Mở log", diagnostics)
         self._diagnostics_button.setEnabled(False)
@@ -246,7 +226,7 @@ class SettingsInterface(ScrollArea):
 
         self._grid = QGridLayout()
         self._grid.setSpacing(14)
-        self._panels = (reading, translation, bridge, diagnostics)
+        self._panels = (reading, translation, diagnostics)
         self._columns = 0
         self._layout_panels(1)
         root.addLayout(self._grid)
@@ -323,12 +303,6 @@ class SettingsInterface(ScrollArea):
         if self._gemini_test_action is not None:
             self._gemini_test_action()
 
-    def set_bridge_status(self, address: str | None) -> None:
-        self.bridge_status_label.setText(f"Đang lắng nghe · {address}" if address else "Đã dừng")
-        action = "Tắt" if address else "Bật"
-        self._bridge_toggle.setText(action)
-        self._bridge_toggle.setAccessibleName(f"{action} Local Bridge")
-
     def set_cover_cache_action(self, action: Callable[[bool], None]) -> None:
         self._cover_cache_action = action
         self.cover_cache_btn.setEnabled(True)
@@ -359,17 +333,6 @@ class SettingsInterface(ScrollArea):
         dialog.cancelButton.setText("Hủy")
         if dialog.exec():
             self._cover_cache_action(True)
-
-    def set_bridge_toggle(self, action: Callable[[], None] | None) -> None:
-        self._bridge_action = action
-        self._bridge_toggle.setVisible(action is not None)
-
-    def set_bridge_busy(self, busy: bool) -> None:
-        self._bridge_toggle.setEnabled(not busy)
-
-    def _on_bridge_toggle(self) -> None:
-        if self._bridge_action is not None:
-            self._bridge_action()
 
     def add_diagnostics_action(self, open_dialog: Callable[[], None]) -> None:
         self._diagnostics_button.clicked.connect(open_dialog)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,19 +65,6 @@ def resolve_default_model_path(*, repo_root: Path | None = None) -> Path:
     return resolve_default_data_dir(repo_root=root) / "models" / "comictextdetector.pt.onnx"
 
 
-def resolve_or_create_bridge_token(work_dir: Path) -> str:
-    """Return the persistent per-installation bridge token stored under work_dir."""
-    work_dir.mkdir(parents=True, exist_ok=True)
-    token_file = work_dir / "bridge_token.txt"
-    if token_file.exists():
-        existing = token_file.read_text(encoding="utf-8").strip()
-        if existing:
-            return existing
-    token = secrets.token_urlsafe(24)
-    token_file.write_text(token, encoding="utf-8")
-    return token
-
-
 @dataclass(frozen=True)
 class AppConfig:
     """Application runtime configuration."""
@@ -87,8 +73,6 @@ class AppConfig:
     work_dir: Path = field(default_factory=lambda: resolve_default_data_dir() / "work")
     cover_cache_dir: Path = field(default_factory=lambda: resolve_default_data_dir() / "covers")
     detector_model_path: Path = field(default_factory=resolve_default_model_path)
-    bridge_host: str = "127.0.0.1"
-    bridge_port: int = 18765
 
 
 class AppContainer:
