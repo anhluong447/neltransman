@@ -16,7 +16,6 @@ from time import perf_counter
 
 from nelmantrans import __version__
 from nelmantrans.application.diagnostic_context import (
-    bind_diagnostic_context,
     get_diagnostic_context,
     log_event,
 )
@@ -113,16 +112,13 @@ def _close_components(components: tuple[tuple[str, Callable[[], object] | None],
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="NelManTrans MangaDex AI Reader")
+    parser = argparse.ArgumentParser(description="NelManTrans AI manga reader")
     parser.add_argument("--dir", type=Path, help="Optional local folder of manga page images")
     parser.add_argument(
         "--windowed", action="store_true", help="Start windowed (default in Fluent shell)"
     )
     parser.add_argument(
         "--fullscreen", action="store_true", help="Start maximized/fullscreen"
-    )
-    parser.add_argument(
-        "--no-bridge", action="store_true", help="Disable the optional local HTTP bridge"
     )
     parser.add_argument(
         "--log-level", choices=("DEBUG", "INFO", "WARNING", "ERROR"), default="INFO",
@@ -134,7 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         log_event(
             _LOG, "startup.begin", level=logging.INFO, app_version=__version__,
             python_version=".".join(map(str, sys.version_info[:3])), platform=sys.platform,
-            bridge_enabled=not args.no_bridge, level_name=args.log_level,
+            level_name=args.log_level,
         )
         try:
             return _run_app(args, argv, diagnostics)
@@ -175,23 +171,30 @@ def _run_app(
 def _run_desktop(
     args: argparse.Namespace, argv: list[str] | None, diagnostics: DiagnosticsRuntime
 ) -> int:
-    from PySide6.QtCore import QUrl
+    from PySide6.QtCore import QTimer, QUrl
     from PySide6.QtGui import QDesktopServices
     from PySide6.QtWidgets import QApplication
 
-    from nelmantrans.composition.container import (
-        AppConfig,
-        AppContainer,
-        resolve_or_create_bridge_token,
+    from nelmantrans.composition.container import AppConfig, AppContainer
+    from nelmantrans.composition.env_loader import save_gemini_keys
+    from nelmantrans.composition.gemini_setup import (
+        gemini_status_text,
+        key_save_notice,
+        key_target_path,
+        probe_status_text,
     )
-    from nelmantrans.domain.catalog_models import ChapterInfo, MangaSeries
-    from nelmantrans.infrastructure.bridge.http_server import BridgeStartError, LocalBridgeServer
+    from nelmantrans.composition.startup_checks import (
+        AGY_MISSING_MESSAGE,
+        AGY_MISSING_TITLE,
+        startup_warnings,
+    )
     from nelmantrans.infrastructure.diagnostics.export import export_diagnostics
-    from nelmantrans.presentation.app.intents import NavigateScreenIntent, SyncBridgeChapterIntent
+    from nelmantrans.presentation.app.intents import NavigateScreenIntent
     from nelmantrans.presentation.app.state import AppScreen
-    from nelmantrans.presentation.reader.intents import LoadChapterIntent, NavigateToPageIntent
+    from nelmantrans.presentation.reader.intents import LoadChapterIntent
     from nelmantrans.presentation.views import MainWindow, QtUiInvoker
     from nelmantrans.presentation.views.diagnostics_dialog import DiagnosticsDialog
+    from nelmantrans.presentation.views.gemini_setup_dialog import GeminiSetupDialog
 
     qt_args = sys.argv if argv is None else [sys.argv[0], *argv]
     app = QApplication.instance() or QApplication(qt_args)
@@ -205,7 +208,6 @@ def _run_desktop(
     )
     container: AppContainer | None = None
     window: MainWindow | None = None
-    bridge: LocalBridgeServer | None = None
     local_tasks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="local_maintenance")
     try:
         container = AppContainer(cfg, ui_invoker=invoker.invoke)
@@ -255,191 +257,113 @@ def _run_desktop(
             ),
         )
 
-        def _on_chapter_sync(
-            series_id: str,
-            series_title: str,
-            chapter_id: str,
-            chapter_label: str,
-            images: tuple[bytes, ...],
-            initial_index: int,
-            source_language: str = "auto",
-            original_language: str = "",
-            request_id: str = "",
-        ) -> None:
-            def _apply() -> None:
-                assert container is not None
-                orig_lang = original_language or (
-                    "ja" if source_language == "auto" else source_language
-                )
-                series = MangaSeries(
-                    series_id=series_id,
-                    title=series_title,
-                    original_language=orig_lang,
-                )
-                ch_num = chapter_label.removeprefix("Ch.").strip()
-                chapter = ChapterInfo(
-                    chapter_id=chapter_id,
-                    series_id=series_id,
-                    chapter_number=ch_num,
-                    title="",
-                    language=source_language or "auto",
-                    pages_count=len(images),
-                )
-                with bind_diagnostic_context(request_id=request_id, trace_id=request_id):
-                    container.app_store.dispatch(
-                        SyncBridgeChapterIntent(
-                            series=series,
-                            chapter=chapter,
-                            chapters=(chapter,),
-                            page_images=images,
-                            initial_index=initial_index,
-                        )
-                    )
+        settings_view = window.settings_interface
+        gemini = container.gemini_translator
 
-            invoker.invoke(_apply)
-
-        def _on_page_focus(chapter_id: str, page_index: int) -> None:
-            def _dispatch_focus() -> None:
-                assert container is not None
-                if container.reader_store.state.chapter_id == chapter_id:
-                    container.reader_store.dispatch(NavigateToPageIntent(page_index))
-
-            invoker.invoke(_dispatch_focus)
-
-        if not args.no_bridge:
-            token = resolve_or_create_bridge_token(cfg.work_dir)
-
-            def start_bridge() -> LocalBridgeServer:
-                server = LocalBridgeServer(
-                    on_chapter_sync=_on_chapter_sync,
-                    on_page_focus=_on_page_focus,
-                    on_chapter_sync_traced=_on_chapter_sync,
-                    host=cfg.bridge_host,
-                    port=cfg.bridge_port,
-                    auth_token=token,
-                )
-                try:
-                    server.start()
-                except BridgeStartError:
-                    server.stop()
-                    raise
-                log_event(_LOG, "bridge.listening", level=logging.INFO)
-                return server
-
-            try:
-                bridge = start_bridge()
-            except BridgeStartError as exc:
-                log_event(_LOG, "bridge.bind_failed", level=logging.WARNING, exc_info=True)
-                window.show_banner("warning", "Local Bridge", f"Không thể bật Local Bridge: {exc}")
-
-            def toggle_bridge() -> None:
-                assert window is not None
-                window.settings_interface.set_bridge_busy(True)
-
-                def toggle_in_background() -> None:
-                    nonlocal bridge
-                    error = ""
-                    try:
-                        if bridge is None:
-                            bridge = start_bridge()
-                        else:
-                            bridge.stop()
-                            bridge = None
-                    except Exception as exc:
-                        log_event(
-                            _LOG, "bridge.toggle_failed", level=logging.WARNING, exc_info=True,
-                        )
-                        error = str(exc)
-
-                    def show_result() -> None:
-                        assert window is not None
-                        window.set_bridge_status(bridge.url if bridge is not None else None)
-                        window.settings_interface.set_bridge_busy(False)
-                        if error:
-                            window.show_banner("warning", "Local Bridge", error)
-
-                    invoker.invoke(show_result)
-
-                local_tasks.submit(toggle_in_background)
-
-            window.settings_interface.set_bridge_toggle(toggle_bridge)
-        window.set_bridge_status(bridge.url if bridge is not None else None)
-
-        masked_keys = container.gemini_translator.rotator.masked_keys
-        if masked_keys:
-            preview = ", ".join(masked_keys[:2])
-            if len(masked_keys) > 2:
-                preview += f" (+{len(masked_keys) - 2})"
-            window.settings_interface.set_gemini_status(
-                f"{len(masked_keys)} key ({container.gemini_env.source}) · {preview}"
+        def refresh_gemini_status() -> None:
+            masked = gemini.rotator.masked_keys
+            settings_view.set_gemini_status(
+                gemini_status_text(masked, container.gemini_env.source)
             )
-        else:
-            window.settings_interface.set_gemini_status("Chưa có GEMINI_API_KEYS trong .env")
+            settings_view.set_gemini_test_action(test_gemini_connection if masked else None)
+
+        def probe_gemini_in_background() -> None:
+            try:
+                probes = gemini.test_connection()
+            except Exception as exc:
+                probes = ()
+                err_msg = str(exc)
+            else:
+                err_msg = ""
+
+            def _show() -> None:
+                assert window is not None
+                settings_view.set_gemini_test_busy(False)
+                if err_msg:
+                    window.show_banner("warning", "Gemini API", err_msg)
+                    return
+                if not probes:
+                    window.show_banner("warning", "Gemini API", "Chưa có key Gemini.")
+                    return
+                ok_probes = [p for p in probes if p.ok]
+                if ok_probes:
+                    first = ok_probes[0]
+                    settings_view.set_gemini_status(probe_status_text(
+                        len(ok_probes), len(probes), first.model_used, first.latency_ms,
+                        container.gemini_env.source,
+                    ))
+                    window.show_banner(
+                        "info",
+                        "Gemini API",
+                        f"Kết nối thành công {len(ok_probes)}/{len(probes)} key "
+                        f"({first.masked_key} · {first.model_used}).",
+                    )
+                else:
+                    summary = "; ".join(f"{p.masked_key}: {p.error}" for p in probes[:2])
+                    window.show_banner("warning", "Gemini API", f"Thất bại: {summary}")
+
+            invoker.invoke(_show)
 
         def test_gemini_connection() -> None:
-            assert window is not None
-            window.settings_interface.set_gemini_test_busy(True)
+            settings_view.set_gemini_test_busy(True)
+            local_tasks.submit(probe_gemini_in_background)
 
-            def _probe() -> None:
+        def submit_gemini_keys(keys: tuple[str, ...]) -> None:
+            settings_view.set_gemini_test_busy(True)
+            target = key_target_path(container.gemini_env, cfg.db_path.parent)
+
+            def save_in_background() -> None:
                 try:
-                    probes = container.gemini_translator.test_connection()
-                except Exception as exc:
-                    probes = ()
-                    err_msg = str(exc)
-                else:
-                    err_msg = ""
+                    save_gemini_keys(target, keys)
+                except OSError as exc:
+                    log_event(_LOG, "gemini.keys.save_failed", level=logging.ERROR, exc_info=True)
+                    message = f"Không lưu được key vào {target}: {exc.strerror or exc}"
 
-                def _show() -> None:
-                    assert window is not None
-                    window.settings_interface.set_gemini_test_busy(False)
-                    if err_msg:
-                        window.show_banner("warning", "Gemini API", err_msg)
-                        return
-                    if not probes:
-                        window.show_banner(
-                            "warning", "Gemini API", "Chưa cấu hình GEMINI_API_KEYS trong .env."
-                        )
-                        return
-                    ok_probes = [p for p in probes if p.ok]
-                    if ok_probes:
-                        first = ok_probes[0]
-                        window.settings_interface.set_gemini_status(
-                            f"{len(ok_probes)}/{len(probes)} key sẵn sàng · "
-                            f"{first.model_used} ({first.latency_ms:.0f} ms)"
-                        )
-                        window.show_banner(
-                            "info",
-                            "Gemini API",
-                            f"Kết nối thành công {len(ok_probes)}/{len(probes)} key "
-                            f"({first.masked_key} · {first.model_used}).",
-                        )
-                    else:
-                        summary = "; ".join(f"{p.masked_key}: {p.error}" for p in probes[:2])
-                        window.show_banner("warning", "Gemini API", f"Thất bại: {summary}")
+                    def _fail() -> None:
+                        assert window is not None
+                        refresh_gemini_status()
+                        settings_view.set_gemini_test_busy(False)
+                        window.show_banner("error", "Gemini API", message)
 
-                invoker.invoke(_show)
+                    invoker.invoke(_fail)
+                    return
+                gemini.replace_keys(keys)
+                log_event(_LOG, "gemini.keys.saved", level=logging.INFO, total=len(keys))
+                invoker.invoke(refresh_gemini_status)
+                notice = key_save_notice(container.gemini_env.source)
+                if notice is not None:
+                    invoker.invoke(
+                        lambda: window.show_banner("warning", "Gemini API", notice)
+                    )
+                probe_gemini_in_background()
 
-            local_tasks.submit(_probe)
+            local_tasks.submit(save_in_background)
 
-        if masked_keys:
-            window.settings_interface.set_gemini_test_action(test_gemini_connection)
+        def open_gemini_setup() -> None:
+            GeminiSetupDialog(window, on_submit=submit_gemini_keys).exec()
+
+        settings_view.set_gemini_key_action(open_gemini_setup)
+        refresh_gemini_status()
 
         if not model_present:
             log_event(_LOG, "startup.model_missing", level=logging.WARNING)
-            window.show_banner(
-                "warning",
-                "Thiếu model nhận diện chữ",
-                f"Không tìm thấy ONNX model tại {cfg.detector_model_path}. "
-                "Đặt comictextdetector.pt.onnx vào đó hoặc đặt biến môi trường "
-                "NELMANTRANS_MODEL_PATH.",
+        for title, message in startup_warnings(
+            backend=container.get_active_backend(),
+            model_present=model_present,
+            cli_present=cli_present,
+            model_path=cfg.detector_model_path,
+        ):
+            window.show_banner("warning", title, message)
+
+        def warn_if_agy_missing(backend: str) -> None:
+            if backend != "agy_cli" or shutil.which("agy") is not None:
+                return
+            log_event(_LOG, "settings.backend.cli_missing", level=logging.WARNING)
+            invoker.invoke(
+                lambda: window.show_banner("warning", AGY_MISSING_TITLE, AGY_MISSING_MESSAGE)
             )
-        if not cli_present:
-            log_event(_LOG, "startup.cli_missing", level=logging.WARNING)
-            window.show_banner(
-                "warning",
-                "Thiếu Antigravity CLI (agy)",
-                "Không tìm thấy lệnh 'agy' trên PATH. Cần cài agy để dịch trang live.",
-            )
+
+        container.add_backend_listener(warn_if_agy_missing)
 
         if args.dir and args.dir.is_dir():
             images = load_images_from_dir(args.dir)
@@ -460,6 +384,10 @@ def _run_desktop(
         else:
             window.show()
 
+        if container.get_active_backend() == "ocr_gemini_api" and not gemini.has_keys:
+            log_event(_LOG, "startup.gemini_keys_missing", level=logging.INFO)
+            QTimer.singleShot(0, open_gemini_setup)
+
         log_event(_LOG, "startup.ready", level=logging.INFO)
         result = app.exec()
         log_event(_LOG, "shutdown.event_loop_exited", level=logging.INFO, exit_code=result)
@@ -467,7 +395,6 @@ def _run_desktop(
     finally:
         _close_components((
             ("local_maintenance", local_tasks.shutdown),
-            ("bridge", lambda: bridge.stop() if bridge is not None else None),
             ("window", window.close if window is not None else None),
             ("container", container.close if container is not None else None),
         ))

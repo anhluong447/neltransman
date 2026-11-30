@@ -389,7 +389,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         if isinstance(effect, DispatchLoadChapterToReaderEffect):
             series = effect.series
             series_id = series.series_id if series else effect.chapter.series_id
-            series_title = series.title if series else "MangaDex"
+            series_title = series.title if series else "Truyện trực tuyến"
             direction = effect.reading_direction
             glossary = self._glossary_uc.get_glossary(series_id)
             log_event(
@@ -458,7 +458,7 @@ class AppStore(Store[AppState, AppIntent, AppEffect]):
         def _make_page_input(index: int) -> PageInput:
             return PageInput(
                 series_id=series.series_id if series else effect.chapter.series_id,
-                series_title=series.title if series else "MangaDex",
+                series_title=series.title if series else "Truyện trực tuyến",
                 chapter_id=effect.chapter.chapter_id,
                 chapter_label=effect.chapter.display_label,
                 page_index=index,

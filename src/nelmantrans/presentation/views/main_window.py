@@ -74,7 +74,7 @@ class MainWindow(FluentWindow):
         self.setCustomBackgroundColor(
             QColor(DREAM_PALETTE.canvas_bg), QColor(NIGHT_PALETTE.canvas_bg),
         )
-        self.setWindowTitle("NelManTrans — MangaDex AI Reader")
+        self.setWindowTitle("NelManTrans — AI Manga Reader")
         self.resize(1360, 880)
 
         self._app_store = app_store
@@ -359,9 +359,6 @@ class MainWindow(FluentWindow):
             self._diagnostics.show()
             self._diagnostics.raise_()
             self._diagnostics.activateWindow()
-
-    def set_bridge_status(self, address: str | None) -> None:
-        self.settings_interface.set_bridge_status(address)
 
     def attach_diagnostics(self, dialog: DiagnosticsDialog) -> None:
         dialog.setParent(self, dialog.windowFlags())

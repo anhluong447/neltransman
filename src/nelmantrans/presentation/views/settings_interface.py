@@ -26,6 +26,11 @@ from nelmantrans.presentation.app.state import AppState, ThemeMode
 from nelmantrans.presentation.app.store import AppStore
 from nelmantrans.presentation.theme import ThemePalette, set_secondary_text, style_with_palette
 
+SOURCE_ATTRIBUTION = (
+    "Dữ liệu truyện lấy từ MangaDex API. NelManTrans không liên kết với MangaDex; "
+    "bản quyền truyện thuộc tác giả và nhóm dịch."
+)
+
 
 def _settings_style(palette: ThemePalette) -> str:
     return (
@@ -143,14 +148,15 @@ class SettingsInterface(ScrollArea):
 
         translation, translation_layout = _settings_panel(container, "Dịch")
         self.backend_combo = ComboBox(translation)
+        self.backend_combo.addItem("Gemini API (Mặc định)", userData="ocr_gemini_api")
         self.backend_combo.addItem(
-            "Google Lens OCR + Gemini API (Mặc định)", userData="ocr_gemini_api"
+            "Antigravity CLI (Nâng cao · cần cài agy)", userData="agy_cli"
         )
-        self.backend_combo.addItem("Antigravity CLI", userData="agy_cli")
         _setting_row(
             translation_layout,
             "Phương thức dịch",
-            "Mặc định dùng Chrome Lens OCR + Gemini API xoay key, hoặc chọn AGY CLI.",
+            "Gemini API dùng key miễn phí từ Google AI Studio. "
+            "Antigravity CLI dành cho người dùng nâng cao.",
             self.backend_combo,
         )
 
@@ -166,20 +172,30 @@ class SettingsInterface(ScrollArea):
         )
 
         self._gemini_test_action: Callable[[], None] | None = None
-        self.gemini_status_label = CaptionLabel("Chưa nạp .env Gemini API", translation)
+        self._gemini_key_action: Callable[[], None] | None = None
+        self.gemini_status_label = CaptionLabel("Chưa có key Gemini", translation)
         self.gemini_status_label.setWordWrap(True)
+        self.gemini_key_btn = PushButton("Nhập key…", translation)
+        self.gemini_key_btn.setEnabled(False)
+        self.gemini_key_btn.clicked.connect(self._on_gemini_key)
         self.test_gemini_btn = PushButton("Kiểm tra kết nối", translation)
         self.test_gemini_btn.setEnabled(False)
         self.test_gemini_btn.clicked.connect(self._on_test_gemini)
         gemini_row = QWidget(translation)
-        gemini_layout = QHBoxLayout(gemini_row)
+        gemini_layout = QVBoxLayout(gemini_row)
         gemini_layout.setContentsMargins(0, 0, 0, 0)
+        gemini_layout.setSpacing(6)
+        self.gemini_status_label.setAlignment(Qt.AlignmentFlag.AlignRight)
         gemini_layout.addWidget(self.gemini_status_label)
-        gemini_layout.addWidget(self.test_gemini_btn)
+        gemini_buttons = QHBoxLayout()
+        gemini_buttons.setSpacing(8)
+        gemini_buttons.addWidget(self.gemini_key_btn)
+        gemini_buttons.addWidget(self.test_gemini_btn)
+        gemini_layout.addLayout(gemini_buttons)
         _setting_row(
             translation_layout,
-            "Khóa Gemini (.env)",
-            "Đọc từ file .env cục bộ, không lưu vào cơ sở dữ liệu.",
+            "Khóa Gemini API",
+            "Lưu cục bộ trong file .env, không vào cơ sở dữ liệu.",
             gemini_row,
         )
 
@@ -198,7 +214,8 @@ class SettingsInterface(ScrollArea):
         self.pro_switch.setOnText("Bật")
         self.pro_switch.setOffText("Tắt")
         _setting_row(
-            translation_layout, "Ưu tiên dịch kỹ", "Dùng model Pro của AGY.", self.pro_switch
+            translation_layout, "Ưu tiên dịch kỹ", "Ưu tiên model mạnh hơn, chậm hơn.",
+            self.pro_switch,
         )
         self._cover_cache_action: Callable[[bool], None] | None = None
         self.cover_cache_label = CaptionLabel("Chưa kiểm tra", translation)
@@ -211,42 +228,28 @@ class SettingsInterface(ScrollArea):
         cache_layout.addWidget(self.cover_cache_label)
         cache_layout.addWidget(self.cover_cache_btn)
         _setting_row(
-            translation_layout, "Bộ đệm bìa", "Ảnh bìa có thể tải lại từ MangaDex.", cache_row,
+            translation_layout, "Bộ đệm bìa", "Ảnh bìa có thể tải lại từ nguồn.", cache_row,
         )
         translation_layout.addStretch(1)
 
-        bridge, bridge_layout = _settings_panel(container, "Kết nối nội bộ")
-        self.bridge_status_label = CaptionLabel("Chưa có thông tin", bridge)
-        self.bridge_status_label.setWordWrap(True)
-        self._bridge_toggle = PushButton("Bật", bridge)
-        self._bridge_toggle.setAccessibleName("Bật Local Bridge")
-        self._bridge_toggle.hide()
-        self._bridge_action: Callable[[], None] | None = None
-        self._bridge_toggle.clicked.connect(self._on_bridge_toggle)
-        bridge_controls = QWidget(bridge)
-        bridge_controls_layout = QVBoxLayout(bridge_controls)
-        bridge_controls_layout.setContentsMargins(0, 0, 0, 0)
-        bridge_controls_layout.setSpacing(5)
-        bridge_controls_layout.addWidget(self.bridge_status_label)
-        bridge_controls_layout.addWidget(self._bridge_toggle, alignment=Qt.AlignmentFlag.AlignRight)
-        _setting_row(
-            bridge_layout, "Local Bridge", "Nhận chương từ userscript MangaDex.",
-            bridge_controls,
-        )
-        bridge_layout.addStretch(1)
-
-        diagnostics, diagnostics_layout = _settings_panel(container, "Chẩn đoán")
+        diagnostics, diagnostics_layout = _settings_panel(container, "Chẩn đoán & thông tin")
         self._diagnostics_button = PushButton("Mở log", diagnostics)
         self._diagnostics_button.setEnabled(False)
         _setting_row(
             diagnostics_layout, "Nhật ký ứng dụng", "Lọc sự kiện và xuất gói log ZIP.",
             self._diagnostics_button,
         )
+        source_title = StrongBodyLabel("Nguồn dữ liệu", diagnostics)
+        self.source_attribution_label = CaptionLabel(SOURCE_ATTRIBUTION, diagnostics)
+        self.source_attribution_label.setWordWrap(True)
+        set_secondary_text(self.source_attribution_label)
+        diagnostics_layout.addWidget(source_title)
+        diagnostics_layout.addWidget(self.source_attribution_label)
         diagnostics_layout.addStretch(1)
 
         self._grid = QGridLayout()
         self._grid.setSpacing(14)
-        self._panels = (reading, translation, bridge, diagnostics)
+        self._panels = (reading, translation, diagnostics)
         self._columns = 0
         self._layout_panels(1)
         root.addLayout(self._grid)
@@ -319,15 +322,17 @@ class SettingsInterface(ScrollArea):
         self.test_gemini_btn.setEnabled(not busy and self._gemini_test_action is not None)
         self.test_gemini_btn.setText("Đang kiểm tra..." if busy else "Kiểm tra kết nối")
 
+    def set_gemini_key_action(self, action: Callable[[], None]) -> None:
+        self._gemini_key_action = action
+        self.gemini_key_btn.setEnabled(True)
+
+    def _on_gemini_key(self) -> None:
+        if self._gemini_key_action is not None:
+            self._gemini_key_action()
+
     def _on_test_gemini(self) -> None:
         if self._gemini_test_action is not None:
             self._gemini_test_action()
-
-    def set_bridge_status(self, address: str | None) -> None:
-        self.bridge_status_label.setText(f"Đang lắng nghe · {address}" if address else "Đã dừng")
-        action = "Tắt" if address else "Bật"
-        self._bridge_toggle.setText(action)
-        self._bridge_toggle.setAccessibleName(f"{action} Local Bridge")
 
     def set_cover_cache_action(self, action: Callable[[bool], None]) -> None:
         self._cover_cache_action = action
@@ -359,17 +364,6 @@ class SettingsInterface(ScrollArea):
         dialog.cancelButton.setText("Hủy")
         if dialog.exec():
             self._cover_cache_action(True)
-
-    def set_bridge_toggle(self, action: Callable[[], None] | None) -> None:
-        self._bridge_action = action
-        self._bridge_toggle.setVisible(action is not None)
-
-    def set_bridge_busy(self, busy: bool) -> None:
-        self._bridge_toggle.setEnabled(not busy)
-
-    def _on_bridge_toggle(self) -> None:
-        if self._bridge_action is not None:
-            self._bridge_action()
 
     def add_diagnostics_action(self, open_dialog: Callable[[], None]) -> None:
         self._diagnostics_button.clicked.connect(open_dialog)

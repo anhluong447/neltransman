@@ -27,7 +27,7 @@ Automated AST boundary enforcement lives in `tests/unit/test_architecture_bounda
    - **FORBIDDEN imports:** `infrastructure`, `presentation`, `composition`, `PySide6`, `cv2`, `onnxruntime`, `fastapi`, `aiohttp`.
 
 3. **`src/nelmantrans/infrastructure/`**
-   - Contains: Concrete adapters implementing `domain.ports` (`agy` CLI/SDK translator adapter, `comic-text-detector` ONNX detector, OpenCV/Pillow renderer, SQLite repositories, local HTTP MangaDex bridge).
+   - Contains: Concrete adapters implementing `domain.ports` (`agy` CLI/SDK translator adapter, `comic-text-detector` ONNX detector, OpenCV/Pillow renderer, SQLite repositories, catalog HTTP client).
    - Allowed imports: `nelmantrans.domain`, `nelmantrans.application` (DTOs only if needed), third-party libraries.
    - **FORBIDDEN imports:** `presentation`, `composition`, `PySide6`.
 

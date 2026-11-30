@@ -50,7 +50,6 @@ from nelmantrans.presentation.app.intents import (
     SeriesDirectionLoadedIntent,
     SetSeriesReadingDirectionIntent,
     SetThemeModeIntent,
-    SyncBridgeChapterIntent,
     ToggleBookmarkIntent,
     UpdateChapterLoadingIntent,
     UpdateSettingsIntent,
@@ -120,13 +119,13 @@ def _begin_download(
     state: AppState, request: ChapterRequest, request_id: int,
 ) -> tuple[AppState, tuple[AppEffect, ...]]:
     chapter, index, series = request.chapter, request.initial_index, request.series
-    title = series.title if series is not None else "MangaDex"
+    title = series.title if series is not None else "Truyện trực tuyến"
     return replace(
         state, screen=AppScreen.LOADING, previous_screen=_chapter_back_screen(state),
         chapter_loading=True, chapter_request_id=request_id, loading_request=request,
         loading_resume=None, loading_phase="download", loading_error="",
         loading_title=f"{title} — {chapter.display_label}",
-        loading_stage="Đang tải ảnh truyện từ MangaDex…", loading_done=0,
+        loading_stage="Đang tải ảnh truyện…", loading_done=0,
         loading_total=max(1, min(5, chapter.pages_count or 5)), last_error="",
     ), (DownloadChapterEffect(chapter, index, series, request_id),)
 
@@ -191,7 +190,7 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
             replace(
                 state, explore_loading=False, explore_error=intent.error, last_error=intent.error,
             ),
-            (ShowInfoBannerEffect("error", "Lỗi tải MangaDex", intent.error),),
+            (ShowInfoBannerEffect("error", "Lỗi tải truyện", intent.error),),
         )
 
     if isinstance(intent, OpenMangaDetailIntent):
@@ -305,7 +304,7 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
                 (
                     ShowInfoBannerEffect(
                         "warning",
-                        "Chương ngoài MangaDex",
+                        "Chương ở trang ngoài",
                         f"Chương này đọc tại: {intent.chapter.external_url}",
                     ),
                 ),
@@ -342,7 +341,7 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
         if chapter is None or not chapter.is_readable:
             return reduce_app(
                 state, RemoteChapterFailedIntent(
-                    "Không tìm thấy bản chương đã lưu trên MangaDex.", intent.request_id,
+                    "Không tìm thấy bản chương đã lưu trên nguồn.", intent.request_id,
                 ),
             )
         detail = intent.detail
@@ -550,45 +549,6 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
             )
         return _begin_download(
             state, ChapterRequest(target, 0, state.active_series), state.chapter_request_id + 1,
-        )
-
-    if isinstance(intent, SyncBridgeChapterIntent):
-        prev = _chapter_back_screen(state)
-        same_series = (
-            state.active_series is not None
-            and state.active_series.series_id == intent.series.series_id
-        )
-        ch_list = intent.chapters or (state.active_chapter_list if same_series else ())
-        fallback_lang = (
-            state.settings.default_source_language
-            if state.settings.default_source_language not in ("", "all")
-            else "auto"
-        )
-        direction = resolve_reading_direction(state, intent.chapter, intent.series)
-        return (
-            replace(
-                state,
-                screen=AppScreen.READER,
-                previous_screen=prev,
-                chapter_loading=False,
-                chapter_request_id=state.chapter_request_id + 1,
-                loading_phase="", loading_request=None, loading_resume=None,
-                active_series=intent.series,
-                active_chapter=intent.chapter,
-                active_chapter_list=ch_list,
-                series_direction_override=state.series_direction_override if same_series else "",
-            ),
-            (
-                DispatchLoadChapterToReaderEffect(
-                    series=intent.series,
-                    chapter=intent.chapter,
-                    page_images=intent.page_images,
-                    initial_index=intent.initial_index,
-                    reading_direction=direction,
-                    prefer_high_quality=state.settings.prefer_high_quality,
-                    fallback_source_language=fallback_lang,
-                ),
-            ),
         )
 
     if isinstance(intent, ClearErrorIntent):

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import os
-import secrets
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -66,19 +65,6 @@ def resolve_default_model_path(*, repo_root: Path | None = None) -> Path:
     return resolve_default_data_dir(repo_root=root) / "models" / "comictextdetector.pt.onnx"
 
 
-def resolve_or_create_bridge_token(work_dir: Path) -> str:
-    """Return the persistent per-installation bridge token stored under work_dir."""
-    work_dir.mkdir(parents=True, exist_ok=True)
-    token_file = work_dir / "bridge_token.txt"
-    if token_file.exists():
-        existing = token_file.read_text(encoding="utf-8").strip()
-        if existing:
-            return existing
-    token = secrets.token_urlsafe(24)
-    token_file.write_text(token, encoding="utf-8")
-    return token
-
-
 @dataclass(frozen=True)
 class AppConfig:
     """Application runtime configuration."""
@@ -87,8 +73,6 @@ class AppConfig:
     work_dir: Path = field(default_factory=lambda: resolve_default_data_dir() / "work")
     cover_cache_dir: Path = field(default_factory=lambda: resolve_default_data_dir() / "covers")
     detector_model_path: Path = field(default_factory=resolve_default_model_path)
-    bridge_host: str = "127.0.0.1"
-    bridge_port: int = 18765
 
 
 class AppContainer:
@@ -230,9 +214,13 @@ class AppContainer:
             ),
         )
 
+        self._backend_listeners: list[Callable[[str], None]] = []
+
         def _on_backend_changed(new_backend: str) -> None:
             self.set_active_backend(new_backend)
             self.scheduler.cancel_all()
+            for listener in tuple(self._backend_listeners):
+                listener(self._active_backend)
 
         self.app_store = AppStore(
             search_use_case=self.search_use_case,
@@ -263,6 +251,10 @@ class AppContainer:
             on_ocr_batch_size_changed=self.set_ocr_gemini_batch_size,
         )
         self._closed = False
+
+    def add_backend_listener(self, listener: Callable[[str], None]) -> None:
+        """Call listener with the new backend id whenever the user switches backend."""
+        self._backend_listeners.append(listener)
 
     def get_active_backend(self) -> str:
         return self._active_backend

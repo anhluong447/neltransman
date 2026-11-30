@@ -591,7 +591,7 @@ class MangaDetailInterface(ScrollArea):
         if not isinstance(variant, ChapterInfo):
             return
         if variant.external_url:
-            pages = "Ngoài MangaDex"
+            pages = "Trang ngoài"
         elif variant.pages_count > 0:
             pages = f"{variant.pages_count} trang"
         else:
@@ -606,7 +606,7 @@ class MangaDetailInterface(ScrollArea):
     def _set_chapter_action(button: PushButton, chapter: ChapterInfo) -> None:
         text = "Đọc"
         if not chapter.is_readable:
-            text = "Ngoài MangaDex" if chapter.external_url else "Chưa có trang"
+            text = "Trang ngoài" if chapter.external_url else "Chưa có trang"
         button.setText(text)
         button.setEnabled(chapter.is_readable)
         button.setToolTip(chapter.external_url)
@@ -690,7 +690,7 @@ class MangaDetailInterface(ScrollArea):
         total_variants = len(self._all_chapters)
         if total == 0:
             self.chapters_status_label.setText(
-                "Không có chương đọc trực tiếp trên MangaDex cho bộ lọc hiện tại. "
+                "Không có chương đọc trực tiếp cho bộ lọc hiện tại. "
                 "Thử chuyển sang 'Tất cả ngôn ngữ'."
             )
             self.load_more_btn.hide()

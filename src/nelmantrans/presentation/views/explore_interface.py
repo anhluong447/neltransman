@@ -269,7 +269,7 @@ class ExploreInterface(ScrollArea):
         search.setSpacing(8)
         self.search_edit = SearchLineEdit(self._container)
         self.search_edit.setObjectName("exploreSearch")
-        self.search_edit.setPlaceholderText("Tìm tên truyện trên MangaDex…")
+        self.search_edit.setPlaceholderText("Tìm tên truyện…")
         self.search_btn = PushButton("Tìm kiếm", self._container)
         search.addWidget(self.search_edit, 1)
         search.addWidget(self.search_btn)
@@ -370,9 +370,9 @@ class ExploreInterface(ScrollArea):
         self.progress_ring.setVisible(state.explore_loading)
         self.search_btn.setText("Thử lại" if state.explore_error else "Tìm kiếm")
         if state.explore_loading:
-            message = "Đang tải truyện từ MangaDex…"
+            message = "Đang tải truyện…"
         elif state.explore_error:
-            message = "Không tải được truyện từ MangaDex. Hãy thử tìm lại."
+            message = "Không tải được truyện. Hãy thử tìm lại."
         else:
             items = state.explore_items
             if self._genre:
@@ -453,7 +453,7 @@ class ExploreInterface(ScrollArea):
         self.featured_button.setVisible(featured is not None)
         self._featured_resume_button.setVisible(self._featured_progress is not None)
         if featured is None:
-            self._feature_title.setText("Catalog MangaDex")
+            self._feature_title.setText("Khám phá truyện")
             self._feature_title.setToolTip("")
             self._feature_description.setText(
                 "Đang tải truyện nổi bật…" if state.explore_loading

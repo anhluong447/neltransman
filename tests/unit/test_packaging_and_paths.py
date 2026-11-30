@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import inspect
 import json
+import tomllib
 from pathlib import Path
 
 from nelmantrans.composition.container import resolve_default_data_dir, resolve_default_model_path
@@ -40,3 +42,44 @@ def test_resolve_default_data_and_model_paths_respect_env_and_fallback(
     assert out_dir == tmp_path / "LocalAppData" / "NelManTrans"
     out_model = resolve_default_model_path(repo_root=tmp_path / "missing_repo")
     assert out_model == out_dir / "models" / "comictextdetector.pt.onnx"
+
+
+_REPO = Path(__file__).resolve().parents[2]
+
+
+def test_bridge_and_userscript_are_removed() -> None:
+    assert not (_REPO / "userscripts").exists()
+    assert not (_REPO / "src" / "nelmantrans" / "infrastructure" / "bridge").exists()
+    pyproject = tomllib.loads((_REPO / "pyproject.toml").read_text("utf-8"))
+    deps = pyproject["project"]["dependencies"]
+    assert not any(d.startswith(("fastapi", "uvicorn")) for d in deps)
+
+
+def test_cli_has_no_bridge_flag() -> None:
+    from nelmantrans.composition import main as main_mod
+
+    assert "--no-bridge" not in inspect.getsource(main_mod)
+
+
+def test_readme_is_end_user_facing() -> None:
+    readme = (_REPO / "README.md").read_text(encoding="utf-8")
+    lowered = readme.casefold()
+    for banned in ("userscript", "tampermonkey", "bridge", "18765"):
+        assert banned not in lowered, banned
+    for line in readme.splitlines():
+        if "MangaDex" in line:
+            assert "không liên kết" in line, line
+    assert "https://aistudio.google.com/apikey" in readme
+    assert (_REPO / "docs" / "DEVELOPMENT.md").is_file()
+
+
+def test_readme_install_keeps_checkout_paths() -> None:
+    # Non-editable installs resolve the repo root to site-packages, moving models/ and data/
+    # to the user data dir; the README tells users to use the checkout's models/ folder.
+    readme = (_REPO / "README.md").read_text(encoding="utf-8")
+    assert r"uv pip install --python .\.venv\Scripts\python.exe -e ." in readme
+    assert r"models\comictextdetector.pt.onnx" in readme
+    assert resolve_default_model_path(repo_root=_REPO) == (
+        _REPO / "models" / "comictextdetector.pt.onnx"
+    )
+

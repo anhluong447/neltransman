@@ -46,8 +46,8 @@ class ChapterVariantGroup:
 def format_chapter_variant_label(chapter: ChapterInfo) -> str:
     """Format a chapter variant concisely for selection dropdowns (e.g. 'EN - Nhóm A')."""
     lang = (chapter.language.strip() or "?").upper()
-    group = chapter.scanlation_group.strip() or "MangaDex"
-    suffix = f" ({chapter.pages_count} tr)" if chapter.is_readable else " (Ngoài MangaDex)"
+    group = chapter.scanlation_group.strip() or "Không rõ nhóm dịch"
+    suffix = f" ({chapter.pages_count} tr)" if chapter.is_readable else " (Trang ngoài)"
     return f"{lang} - {group}{suffix}"
 
 

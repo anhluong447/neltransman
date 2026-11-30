@@ -107,3 +107,29 @@ def load_gemini_env(
         env_file_path=found_path,
         source=source,
     )
+
+
+_KEY_VARS = ("GEMINI_API_KEYS", "GEMINI_API_KEY")
+
+
+def save_gemini_keys(env_path: Path, keys: tuple[str, ...]) -> Path:
+    """Write keys as GEMINI_API_KEYS into env_path, keeping every unrelated line intact."""
+    existing: list[str] = []
+    if env_path.is_file():
+        existing = env_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    new_line = f"GEMINI_API_KEYS={','.join(keys)}"
+    out: list[str] = []
+    written = False
+    for line in existing:
+        name = line.split("=", 1)[0].strip() if "=" in line else ""
+        if name in _KEY_VARS and not line.lstrip().startswith("#"):
+            if not written:
+                out.append(new_line)
+                written = True
+            continue
+        out.append(line)
+    if not written:
+        out.append(new_line)
+    env_path.parent.mkdir(parents=True, exist_ok=True)
+    env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    return env_path

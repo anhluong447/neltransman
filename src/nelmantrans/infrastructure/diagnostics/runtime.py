@@ -26,7 +26,7 @@ from nelmantrans.infrastructure.diagnostics.records import (
 
 _LEVELS = {"DEBUG", "INFO", "WARNING", "ERROR"}
 _RECORD_LEVELS = logging.getLevelNamesMapping()
-_LOGGERS = ("nelmantrans", "uvicorn", "httpx")
+_LOGGERS = ("nelmantrans", "httpx")
 _LEVEL_LOCK = Lock()
 _SAVED_LEVELS: dict[str, int] = {}
 _SAVED_PROPAGATION: dict[str, bool] = {}
