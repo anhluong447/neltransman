@@ -126,6 +126,10 @@ def main(argv: list[str] | None = None) -> int:
         help="Diagnostic verbosity (default INFO)",
     )
     parser.add_argument("--log-dir", type=Path, help="Override the diagnostics directory")
+    parser.add_argument(
+        "--self-check", action="store_true",
+        help="Verify the installation headlessly and exit (0 = healthy)",
+    )
     args = parser.parse_args(argv)
     with configure_diagnostics(args) as diagnostics, _python_exception_hooks():
         log_event(
@@ -134,6 +138,10 @@ def main(argv: list[str] | None = None) -> int:
             level_name=args.log_level,
         )
         try:
+            if args.self_check:
+                from nelmantrans.composition.self_check import run_self_check
+
+                return 1 if run_self_check() else 0
             return _run_app(args, argv, diagnostics)
         except KeyboardInterrupt:
             log_event(_LOG, "shutdown.interrupted", level=logging.WARNING)

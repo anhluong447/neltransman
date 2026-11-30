@@ -8,6 +8,7 @@ import os
 import queue
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -119,6 +120,8 @@ class _StreamWorker:
             errors="replace",
             bufsize=1,
             env=child_env,
+            # Windowed (frozen) builds would otherwise flash a console window per worker.
+            creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
         self._stdout_thread = threading.Thread(target=self._pump_stdout, daemon=True)
         self._stderr_thread = threading.Thread(target=self._pump_stderr, daemon=True)
