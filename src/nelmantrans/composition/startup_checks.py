@@ -13,11 +13,16 @@ MODEL_MISSING_TITLE = "Thiếu model nhận diện chữ"
 
 
 def startup_warnings(
-    *, backend: str, model_present: bool, cli_present: bool, model_path: Path
+    *,
+    backend: str,
+    model_present: bool,
+    cli_present: bool,
+    model_path: Path,
+    model_auto_download: bool = False,
 ) -> tuple[tuple[str, str], ...]:
     """Return (title, message) warnings; agy is only required when it is the active backend."""
     warnings: list[tuple[str, str]] = []
-    if not model_present:
+    if not model_present and not model_auto_download:
         warnings.append((
             MODEL_MISSING_TITLE,
             f"Không tìm thấy ONNX model tại {model_path}. Đặt comictextdetector.pt.onnx vào đó "

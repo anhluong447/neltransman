@@ -83,3 +83,42 @@ def test_readme_install_keeps_checkout_paths() -> None:
         _REPO / "models" / "comictextdetector.pt.onnx"
     )
 
+
+
+def test_pyinstaller_spec_builds_windowed_onedir_app() -> None:
+    spec = (_REPO / "packaging" / "nelmantrans.spec").read_text(encoding="utf-8")
+    assert "name=\"NelManTrans\"" in spec
+    assert "COLLECT(" in spec  # onedir, not onefile
+    assert "console=False" in spec
+    assert "collect_data_files(\"nelmantrans\")" in spec
+    build = (_REPO / "packaging" / "build.ps1").read_text(encoding="utf-8")
+    assert "--self-check" in build
+    assert "Compress-Archive" in build
+    dev_extra = tomllib.loads((_REPO / "pyproject.toml").read_text("utf-8"))["project"][
+        "optional-dependencies"
+    ]["dev"]
+    assert any(d.startswith("pyinstaller") for d in dev_extra)
+
+
+def test_release_workflow_builds_zip_on_version_tags() -> None:
+    wf = (_REPO / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "tags:" in wf and '"v*"' in wf
+    assert "workflow_dispatch" in wf
+    assert "runs-on: windows-latest" in wf
+    assert r"packaging\build.ps1" in wf
+    assert "gh release create" in wf
+    assert "startsWith(github.ref, 'refs/tags/v')" in wf
+    # Tag must match the package version so the zip name is right.
+    assert "nelmantrans.__version__" in wf
+
+
+def test_docs_cover_portable_windows_download_and_release() -> None:
+    readme = (_REPO / "README.md").read_text(encoding="utf-8")
+    assert "https://github.com/anhluong447/neltransman/releases/latest" in readme
+    assert "NelManTrans.exe" in readme
+    assert "Run anyway" in readme
+    assert r"%LOCALAPPDATA%\NelManTrans" in readme
+
+    dev_doc = (_REPO / "docs" / "DEVELOPMENT.md").read_text(encoding="utf-8")
+    assert r"packaging\build.ps1" in dev_doc
+    assert "git tag" in dev_doc
