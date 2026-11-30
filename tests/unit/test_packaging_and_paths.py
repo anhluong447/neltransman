@@ -59,3 +59,27 @@ def test_cli_has_no_bridge_flag() -> None:
     from nelmantrans.composition import main as main_mod
 
     assert "--no-bridge" not in inspect.getsource(main_mod)
+
+
+def test_readme_is_end_user_facing() -> None:
+    readme = (_REPO / "README.md").read_text(encoding="utf-8")
+    lowered = readme.casefold()
+    for banned in ("userscript", "tampermonkey", "bridge", "18765"):
+        assert banned not in lowered, banned
+    for line in readme.splitlines():
+        if "MangaDex" in line:
+            assert "không liên kết" in line, line
+    assert "https://aistudio.google.com/apikey" in readme
+    assert (_REPO / "docs" / "DEVELOPMENT.md").is_file()
+
+
+def test_readme_install_keeps_checkout_paths() -> None:
+    # Non-editable installs resolve the repo root to site-packages, moving models/ and data/
+    # to the user data dir; the README tells users to use the checkout's models/ folder.
+    readme = (_REPO / "README.md").read_text(encoding="utf-8")
+    assert r"uv pip install --python .\.venv\Scripts\python.exe -e ." in readme
+    assert r"models\comictextdetector.pt.onnx" in readme
+    assert resolve_default_model_path(repo_root=_REPO) == (
+        _REPO / "models" / "comictextdetector.pt.onnx"
+    )
+

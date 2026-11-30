@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "nelmantrans"
 version = "0.1.0"
-description = "Local live manga translation reader powered by Clean Architecture, MVI, comic-text-detector, and Antigravity CLI"
+description = "Local AI manga reader and Vietnamese translator (Gemini API by default)"
 requires-python = ">=3.12"
 dependencies = [
     "pillow>=11.0.0",
