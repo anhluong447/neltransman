@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nelmantrans"
+version = "0.1.0"
+description = "Local AI manga reader and Vietnamese translator (Gemini API by default)"
+requires-python = ">=3.12"
+dependencies = [
+    "pillow>=11.0.0",
+    "jsonschema>=4.23.0",
+    "numpy>=2.0.0",
+    "opencv-python-headless>=4.10.0",
+    "onnxruntime-directml>=1.20.0; sys_platform == 'win32'",
+    "onnxruntime>=1.20.0; sys_platform != 'win32'",
+    "PySide6>=6.8.0",
+    "PySide6-Fluent-Widgets>=1.11.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+nelmantrans = "nelmantrans.composition.main:main"
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-qt>=4.4.0",
+    "ruff>=0.9.0",
+    "pyinstaller>=6.10",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+nelmantrans = ["resources/*.json", "resources/fonts/*.ttf", "resources/fonts/*.txt"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests", "benchmarks"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP"]
