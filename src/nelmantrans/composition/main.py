@@ -112,7 +112,7 @@ def _close_components(components: tuple[tuple[str, Callable[[], object] | None],
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="NelManTrans MangaDex AI Reader")
+    parser = argparse.ArgumentParser(description="NelManTrans AI manga reader")
     parser.add_argument("--dir", type=Path, help="Optional local folder of manga page images")
     parser.add_argument(
         "--windowed", action="store_true", help="Start windowed (default in Fluent shell)"

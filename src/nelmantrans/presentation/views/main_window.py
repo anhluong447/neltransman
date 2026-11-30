@@ -74,7 +74,7 @@ class MainWindow(FluentWindow):
         self.setCustomBackgroundColor(
             QColor(DREAM_PALETTE.canvas_bg), QColor(NIGHT_PALETTE.canvas_bg),
         )
-        self.setWindowTitle("NelManTrans — MangaDex AI Reader")
+        self.setWindowTitle("NelManTrans — AI Manga Reader")
         self.resize(1360, 880)
 
         self._app_store = app_store

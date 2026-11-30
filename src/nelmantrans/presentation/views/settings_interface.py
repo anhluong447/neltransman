@@ -26,6 +26,11 @@ from nelmantrans.presentation.app.state import AppState, ThemeMode
 from nelmantrans.presentation.app.store import AppStore
 from nelmantrans.presentation.theme import ThemePalette, set_secondary_text, style_with_palette
 
+SOURCE_ATTRIBUTION = (
+    "Dữ liệu truyện lấy từ MangaDex API. NelManTrans không liên kết với MangaDex; "
+    "bản quyền truyện thuộc tác giả và nhóm dịch."
+)
+
 
 def _settings_style(palette: ThemePalette) -> str:
     return (
@@ -211,17 +216,23 @@ class SettingsInterface(ScrollArea):
         cache_layout.addWidget(self.cover_cache_label)
         cache_layout.addWidget(self.cover_cache_btn)
         _setting_row(
-            translation_layout, "Bộ đệm bìa", "Ảnh bìa có thể tải lại từ MangaDex.", cache_row,
+            translation_layout, "Bộ đệm bìa", "Ảnh bìa có thể tải lại từ nguồn.", cache_row,
         )
         translation_layout.addStretch(1)
 
-        diagnostics, diagnostics_layout = _settings_panel(container, "Chẩn đoán")
+        diagnostics, diagnostics_layout = _settings_panel(container, "Chẩn đoán & thông tin")
         self._diagnostics_button = PushButton("Mở log", diagnostics)
         self._diagnostics_button.setEnabled(False)
         _setting_row(
             diagnostics_layout, "Nhật ký ứng dụng", "Lọc sự kiện và xuất gói log ZIP.",
             self._diagnostics_button,
         )
+        source_title = StrongBodyLabel("Nguồn dữ liệu", diagnostics)
+        self.source_attribution_label = CaptionLabel(SOURCE_ATTRIBUTION, diagnostics)
+        self.source_attribution_label.setWordWrap(True)
+        set_secondary_text(self.source_attribution_label)
+        diagnostics_layout.addWidget(source_title)
+        diagnostics_layout.addWidget(self.source_attribution_label)
         diagnostics_layout.addStretch(1)
 
         self._grid = QGridLayout()

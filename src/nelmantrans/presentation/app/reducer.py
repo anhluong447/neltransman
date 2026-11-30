@@ -119,13 +119,13 @@ def _begin_download(
     state: AppState, request: ChapterRequest, request_id: int,
 ) -> tuple[AppState, tuple[AppEffect, ...]]:
     chapter, index, series = request.chapter, request.initial_index, request.series
-    title = series.title if series is not None else "MangaDex"
+    title = series.title if series is not None else "Truyện trực tuyến"
     return replace(
         state, screen=AppScreen.LOADING, previous_screen=_chapter_back_screen(state),
         chapter_loading=True, chapter_request_id=request_id, loading_request=request,
         loading_resume=None, loading_phase="download", loading_error="",
         loading_title=f"{title} — {chapter.display_label}",
-        loading_stage="Đang tải ảnh truyện từ MangaDex…", loading_done=0,
+        loading_stage="Đang tải ảnh truyện…", loading_done=0,
         loading_total=max(1, min(5, chapter.pages_count or 5)), last_error="",
     ), (DownloadChapterEffect(chapter, index, series, request_id),)
 
@@ -190,7 +190,7 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
             replace(
                 state, explore_loading=False, explore_error=intent.error, last_error=intent.error,
             ),
-            (ShowInfoBannerEffect("error", "Lỗi tải MangaDex", intent.error),),
+            (ShowInfoBannerEffect("error", "Lỗi tải truyện", intent.error),),
         )
 
     if isinstance(intent, OpenMangaDetailIntent):
@@ -304,7 +304,7 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
                 (
                     ShowInfoBannerEffect(
                         "warning",
-                        "Chương ngoài MangaDex",
+                        "Chương ở trang ngoài",
                         f"Chương này đọc tại: {intent.chapter.external_url}",
                     ),
                 ),
@@ -341,7 +341,7 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
         if chapter is None or not chapter.is_readable:
             return reduce_app(
                 state, RemoteChapterFailedIntent(
-                    "Không tìm thấy bản chương đã lưu trên MangaDex.", intent.request_id,
+                    "Không tìm thấy bản chương đã lưu trên nguồn.", intent.request_id,
                 ),
             )
         detail = intent.detail
