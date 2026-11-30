@@ -57,7 +57,6 @@ def test_plan_slices_and_merge_slice_boxes() -> None:
 
 def test_comic_text_detector_slices_long_webtoon_with_fake_session(tmp_path: Path) -> None:
     model_file = tmp_path / "dummy.onnx"
-    model_file.write_bytes(b"fake")
 
     img = Image.new("RGB", (400, 2400), color=(255, 255, 255))
     buf = BytesIO()
@@ -83,11 +82,15 @@ def test_comic_text_detector_slices_long_webtoon_with_fake_session(tmp_path: Pat
     det = ComicTextDetectorOnnx(
         ComicTextDetectorConfig(model_path=model_file, max_aspect_ratio=3.0, slice_overlap_px=64)
     )
+    missing_fingerprint = det.detector_fingerprint
+    model_file.write_bytes(b"fake")
     fake_sess = _FakeSession()
     det._session = fake_sess  # type: ignore[assignment]
     det._input_name = "images"
 
     out = det.detect(buf.getvalue())
+    assert out.detector_fingerprint != missing_fingerprint
+    assert out.detector_fingerprint == det.detector_fingerprint
     assert fake_sess.calls >= 2
     assert out.image_width == 400
     assert out.image_height == 2400

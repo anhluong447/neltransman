@@ -10,8 +10,10 @@ from pathlib import Path
 
 from nelmantrans.application.dtos import PageInput
 from nelmantrans.application.use_cases import TranslatePageUseCase
+from nelmantrans.composition.container import resolve_default_model_path
 from nelmantrans.composition.env_loader import load_gemini_env
 from nelmantrans.infrastructure.detectors import (
+    ComicTextDetectorConfig,
     ComicTextDetectorOnnx,
     FileSomAnnotator,
 )
@@ -77,7 +79,9 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         repo = SqliteMangaRepository(tmp_path / "bench.db")
-        detector = ComicTextDetectorOnnx()
+        detector = ComicTextDetectorOnnx(
+            ComicTextDetectorConfig(model_path=resolve_default_model_path(repo_root=root))
+        )
         som = FileSomAnnotator(tmp_path / "work")
         agy = AgyCliTranslator(AgyTranslatorConfig(work_dir=tmp_path / "work"))
         ocr = ChromeLensOcrAdapter()
