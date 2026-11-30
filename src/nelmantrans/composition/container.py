@@ -214,9 +214,13 @@ class AppContainer:
             ),
         )
 
+        self._backend_listeners: list[Callable[[str], None]] = []
+
         def _on_backend_changed(new_backend: str) -> None:
             self.set_active_backend(new_backend)
             self.scheduler.cancel_all()
+            for listener in tuple(self._backend_listeners):
+                listener(self._active_backend)
 
         self.app_store = AppStore(
             search_use_case=self.search_use_case,
@@ -247,6 +251,10 @@ class AppContainer:
             on_ocr_batch_size_changed=self.set_ocr_gemini_batch_size,
         )
         self._closed = False
+
+    def add_backend_listener(self, listener: Callable[[str], None]) -> None:
+        """Call listener with the new backend id whenever the user switches backend."""
+        self._backend_listeners.append(listener)
 
     def get_active_backend(self) -> str:
         return self._active_backend

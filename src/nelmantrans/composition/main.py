@@ -183,6 +183,11 @@ def _run_desktop(
         key_target_path,
         probe_status_text,
     )
+    from nelmantrans.composition.startup_checks import (
+        AGY_MISSING_MESSAGE,
+        AGY_MISSING_TITLE,
+        startup_warnings,
+    )
     from nelmantrans.infrastructure.diagnostics.export import export_diagnostics
     from nelmantrans.presentation.app.intents import NavigateScreenIntent
     from nelmantrans.presentation.app.state import AppScreen
@@ -342,20 +347,23 @@ def _run_desktop(
 
         if not model_present:
             log_event(_LOG, "startup.model_missing", level=logging.WARNING)
-            window.show_banner(
-                "warning",
-                "Thiếu model nhận diện chữ",
-                f"Không tìm thấy ONNX model tại {cfg.detector_model_path}. "
-                "Đặt comictextdetector.pt.onnx vào đó hoặc đặt biến môi trường "
-                "NELMANTRANS_MODEL_PATH.",
+        for title, message in startup_warnings(
+            backend=container.get_active_backend(),
+            model_present=model_present,
+            cli_present=cli_present,
+            model_path=cfg.detector_model_path,
+        ):
+            window.show_banner("warning", title, message)
+
+        def warn_if_agy_missing(backend: str) -> None:
+            if backend != "agy_cli" or shutil.which("agy") is not None:
+                return
+            log_event(_LOG, "settings.backend.cli_missing", level=logging.WARNING)
+            invoker.invoke(
+                lambda: window.show_banner("warning", AGY_MISSING_TITLE, AGY_MISSING_MESSAGE)
             )
-        if not cli_present:
-            log_event(_LOG, "startup.cli_missing", level=logging.WARNING)
-            window.show_banner(
-                "warning",
-                "Thiếu Antigravity CLI (agy)",
-                "Không tìm thấy lệnh 'agy' trên PATH. Cần cài agy để dịch trang live.",
-            )
+
+        container.add_backend_listener(warn_if_agy_missing)
 
         if args.dir and args.dir.is_dir():
             images = load_images_from_dir(args.dir)

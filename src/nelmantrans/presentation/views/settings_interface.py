@@ -148,14 +148,15 @@ class SettingsInterface(ScrollArea):
 
         translation, translation_layout = _settings_panel(container, "Dịch")
         self.backend_combo = ComboBox(translation)
+        self.backend_combo.addItem("Gemini API (Mặc định)", userData="ocr_gemini_api")
         self.backend_combo.addItem(
-            "Google Lens OCR + Gemini API (Mặc định)", userData="ocr_gemini_api"
+            "Antigravity CLI (Nâng cao · cần cài agy)", userData="agy_cli"
         )
-        self.backend_combo.addItem("Antigravity CLI", userData="agy_cli")
         _setting_row(
             translation_layout,
             "Phương thức dịch",
-            "Mặc định dùng Chrome Lens OCR + Gemini API xoay key, hoặc chọn AGY CLI.",
+            "Gemini API dùng key miễn phí từ Google AI Studio. "
+            "Antigravity CLI dành cho người dùng nâng cao.",
             self.backend_combo,
         )
 
@@ -213,7 +214,8 @@ class SettingsInterface(ScrollArea):
         self.pro_switch.setOnText("Bật")
         self.pro_switch.setOffText("Tắt")
         _setting_row(
-            translation_layout, "Ưu tiên dịch kỹ", "Dùng model Pro của AGY.", self.pro_switch
+            translation_layout, "Ưu tiên dịch kỹ", "Ưu tiên model mạnh hơn, chậm hơn.",
+            self.pro_switch,
         )
         self._cover_cache_action: Callable[[bool], None] | None = None
         self.cover_cache_label = CaptionLabel("Chưa kiểm tra", translation)
