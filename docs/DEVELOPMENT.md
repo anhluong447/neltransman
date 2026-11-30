@@ -77,3 +77,30 @@ For readable offscreen screenshots set `$env:QT_QPA_FONTDIR = 'C:\Windows\Fonts'
 Known flake: `tests/ui/test_full_ui_interactions.py::test_full_ui_interactions_across_all_screens`
 fails intermittently offscreen at the hover-wake step (synthetic `MouseMove` to a child widget
 without mouse tracking).
+
+## Portable Windows build & release
+
+Build the standalone onedir Windows zip locally (requires dev dependencies installed in `.venv`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\build.ps1
+```
+
+The script runs PyInstaller (`packaging\nelmantrans.spec`), verifies the frozen binary headlessly
+with `dist\NelManTrans\NelManTrans.exe --self-check`, and archives `dist\NelManTrans-<version>-win64.zip`.
+The ONNX text-detector model is intentionally excluded from the zip and downloaded on first run
+with SHA-256 verification.
+
+### Cutting a GitHub Release
+
+1. Update version in `pyproject.toml` and `src/nelmantrans/__init__.py` so `nelmantrans.__version__`
+   matches the target release version (`X.Y.Z`).
+2. Tag and push:
+   ```powershell
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
+   ```
+3. `.github/workflows/release.yml` validates the tag matches `nelmantrans.__version__`, runs
+   `ruff` + `pytest`, builds the portable zip via `packaging\build.ps1`, uploads the zip artifact,
+   and publishes the GitHub Release automatically. To test a build without publishing a Release,
+   trigger the workflow manually via `workflow_dispatch`.

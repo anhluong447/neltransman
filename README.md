@@ -8,25 +8,15 @@
 
 ---
 
-## Cài đặt nhanh (Windows 10/11)
+## Tải bản Windows (khuyên dùng — không cần cài Python)
 
-1. Cài [Python 3.12+](https://www.python.org/downloads/) và [uv](https://docs.astral.sh/uv/getting-started/installation/).
-2. Tải mã nguồn (nút **Code → Download ZIP** trên GitHub, hoặc `git clone`), giải nén vào một nơi cố định (app chạy trực tiếp từ thư mục này) rồi mở PowerShell trong thư mục đó.
-3. Cài ứng dụng:
-   ```powershell
-   uv venv .venv --python 3.12
-   uv pip install --python .\.venv\Scripts\python.exe -e .
-   ```
-4. Tải model nhận diện chữ `comictextdetector.pt.onnx` từ [dmMaze/comic-text-detector](https://github.com/dmMaze/comic-text-detector/releases) và đặt vào thư mục `models\` (tạo mới nếu chưa có):
-   ```
-   models\comictextdetector.pt.onnx
-   ```
-5. Chạy:
-   ```powershell
-   .\.venv\Scripts\nelmantrans.exe
-   ```
-
-Linux/macOS dùng tương tự với `.venv/bin/nelmantrans`.
+1. Vào trang [GitHub Releases mới nhất](https://github.com/anhluong447/neltransman/releases/latest) và tải file `NelManTrans-*-win64.zip`.
+2. Giải nén toàn bộ thư mục `NelManTrans` ra một nơi cố định rồi chạy **`NelManTrans.exe`**.
+3. Nếu Windows SmartScreen hiện cảnh báo *"Windows protected your PC"* (vì bản chia sẻ nội bộ chưa ký chứng chỉ số), bấm **More info → Run anyway** để mở.
+4. Ở lần mở đầu tiên:
+   - App **tự tải model nhận diện chữ** (~90 MB, có thanh tiến trình và kiểm tra SHA-256).
+   - App mở hộp **Bắt đầu với Gemini API** để bạn dán API key miễn phí (xem mục bên dưới).
+5. Toàn bộ dữ liệu (tủ truyện, lịch sử, bản dịch đã lưu, model, log, file `.env`) được lưu tại `%LOCALAPPDATA%\NelManTrans`.
 
 ## Lấy Gemini API key (lần chạy đầu)
 
@@ -35,6 +25,23 @@ Linux/macOS dùng tương tự với `.venv/bin/nelmantrans`.
 3. Có nhiều key thì dán mỗi dòng một key; khi một key hết quota app tự chuyển sang key tiếp theo.
 
 Đổi hoặc thêm key sau này: **Cài đặt → Dịch → Khóa Gemini API → Nhập key…**. Key chỉ được lưu trong file `.env` trên máy bạn, không ghi vào cơ sở dữ liệu hay log.
+
+## Chạy từ mã nguồn
+
+1. Cài [Python 3.12+](https://www.python.org/downloads/) và [uv](https://docs.astral.sh/uv/getting-started/installation/).
+2. Tải mã nguồn (nút **Code → Download ZIP** trên GitHub, hoặc `git clone`), giải nén vào một nơi cố định rồi mở PowerShell trong thư mục đó.
+3. Cài ứng dụng:
+   ```powershell
+   uv venv .venv --python 3.12
+   uv pip install --python .\.venv\Scripts\python.exe -e .
+   ```
+4. Chạy:
+   ```powershell
+   .\.venv\Scripts\nelmantrans.exe
+   ```
+   Lần chạy đầu app tự tải model nhận diện chữ về `models\comictextdetector.pt.onnx` (hoặc bạn có thể tải sẵn từ [dmMaze/comic-text-detector](https://github.com/dmMaze/comic-text-detector/releases) và đặt đúng đường dẫn đó).
+
+Linux/macOS dùng tương tự với `.venv/bin/nelmantrans`.
 
 ## Mẹo sử dụng
 
@@ -49,9 +56,9 @@ Người đã dùng Antigravity CLI (`agy`) có thể chọn **Cài đặt → D
 
 ## Dữ liệu & khắc phục sự cố
 
-- Dữ liệu (tủ truyện, bản dịch đã lưu, ảnh bìa, log, file `.env` chứa key) nằm trong thư mục `data\` cạnh mã nguồn. Riêng nếu đã có file `.env` ở thư mục gốc mã nguồn thì key được lưu vào file đó.
+- Với bản Windows đóng gói (`NelManTrans.exe`), dữ liệu (tủ truyện, bản dịch đã lưu, model, ảnh bìa, log, file `.env` chứa key) nằm tại `%LOCALAPPDATA%\NelManTrans`. Khi chạy từ mã nguồn, dữ liệu nằm trong thư mục `data\` cạnh mã nguồn (riêng nếu đã có file `.env` ở thư mục gốc mã nguồn thì key được lưu vào file đó).
 - Gặp lỗi: mở **Chẩn đoán** (hoặc `Ctrl+Shift+L` trong màn đọc) để xem log và **xuất ZIP** gửi kèm khi báo lỗi. Gói log không chứa ảnh, nội dung truyện, prompt hay key.
-- Báo thiếu model: kiểm tra lại bước 4 ở phần cài đặt.
+- Nếu tải model lần đầu bị gián đoạn: kiểm tra kết nối mạng rồi mở lại ứng dụng, app sẽ tự tải lại từ đầu.
 
 ## Nguồn dữ liệu & miễn trừ
 

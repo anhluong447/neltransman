@@ -110,3 +110,15 @@ def test_release_workflow_builds_zip_on_version_tags() -> None:
     assert "startsWith(github.ref, 'refs/tags/v')" in wf
     # Tag must match the package version so the zip name is right.
     assert "nelmantrans.__version__" in wf
+
+
+def test_docs_cover_portable_windows_download_and_release() -> None:
+    readme = (_REPO / "README.md").read_text(encoding="utf-8")
+    assert "https://github.com/anhluong447/neltransman/releases/latest" in readme
+    assert "NelManTrans.exe" in readme
+    assert "Run anyway" in readme
+    assert r"%LOCALAPPDATA%\NelManTrans" in readme
+
+    dev_doc = (_REPO / "docs" / "DEVELOPMENT.md").read_text(encoding="utf-8")
+    assert r"packaging\build.ps1" in dev_doc
+    assert "git tag" in dev_doc
