@@ -13,10 +13,15 @@ from PySide6.QtGui import QColor
 from nelmantrans.presentation.app.state import ThemeMode
 from nelmantrans.presentation.mvi import Store
 from nelmantrans.presentation.reader.effects import ReaderEffect, TranslatePageEffect
-from nelmantrans.presentation.reader.intents import ReaderIntent, SwitchModeIntent
+from nelmantrans.presentation.reader.intents import (
+    NavigateToPageIntent,
+    ReaderIntent,
+    SwitchModeIntent,
+)
 from nelmantrans.presentation.reader.reducer import reduce_reader
 from nelmantrans.presentation.reader.state import PageStatus, PageViewModel, ReaderMode, ReaderState
 from nelmantrans.presentation.theme import palette_for
+from nelmantrans.presentation.views.reader_window import ReaderWindow
 from nelmantrans.presentation.views.zen_reader_interface import ZenReaderInterface
 
 
@@ -64,6 +69,84 @@ def _show(qtbot, store, **callbacks) -> ZenReaderInterface:
     reader.resize(960, 680)
     reader.show()
     return reader
+
+
+def test_strip_decodes_only_near_viewport_and_jumps_to_requested_page(qtbot, ready_state):
+    pages = tuple(
+        replace(ready_state.pages[0], page_index=i, page_hash=str(i), original_size=(400, 200))
+        for i in range(30)
+    )
+    store = _ReaderModel(
+        replace(ready_state, pages=pages, mode=ReaderMode.LONG_STRIP), page_size=(400, 200),
+    )
+    reader = _show(qtbot, store)
+    bar = reader.scroll_area.verticalScrollBar()
+    qtbot.waitUntil(lambda: reader._canvases[0].height() > 400)
+    assert not reader._canvases[0]._orig_pixmap.isNull()
+    heights = [canvas.height() for canvas in reader._canvases]
+    assert len(set(store.asset_reads)) < 20
+
+    reader.page_slider.setValue(25)
+    qtbot.waitUntil(lambda: bar.value() == reader._canvases[25].y())
+    assert not reader._canvases[25]._orig_pixmap.isNull()
+    assert reader._canvases[0]._orig_pixmap.isNull()
+    assert reader._canvases[0].base_label.pixmap().isNull()
+    assert [canvas.height() for canvas in reader._canvases] == heights
+
+    for index in (4, 13, 19):
+        bar.setValue(reader._canvases[index].y())
+    qtbot.waitUntil(lambda: not reader._canvases[19]._orig_pixmap.isNull())
+    assert len([canvas for canvas in reader._canvases if not canvas._orig_pixmap.isNull()]) < 10
+    assert [canvas.height() for canvas in reader._canvases] == heights
+
+    qtbot.keyPress(reader, Qt.Key.Key_Space)
+    assert store.state.viewing_original
+    assert not reader._canvases[19].overlay_label.isVisible()
+    qtbot.keyRelease(reader, Qt.Key.Key_Space)
+
+    anchor_index = store.state.current_index
+    store.dispatch(SwitchModeIntent(ReaderMode.SINGLE))
+    store.dispatch(SwitchModeIntent(ReaderMode.LONG_STRIP))
+    qtbot.waitUntil(lambda: not reader._canvases[anchor_index]._orig_pixmap.isNull())
+
+
+def test_reader_window_strip_releases_images_after_page_jump(qtbot, ready_state):
+    pages = tuple(replace(ready_state.pages[0], page_index=i, page_hash=str(i)) for i in range(30))
+    store = _ReaderModel(replace(ready_state, pages=pages, mode=ReaderMode.LONG_STRIP))
+    window = ReaderWindow(store)
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.waitUntil(lambda: not window._canvases[0]._orig_pixmap.isNull())
+    assert len(set(store.asset_reads)) < 20
+
+    store.dispatch(NavigateToPageIntent(25))
+    qtbot.waitUntil(lambda: not window._canvases[25]._orig_pixmap.isNull())
+    assert window._canvases[0]._orig_pixmap.isNull()
+    assert window._canvases[0].base_label.pixmap().isNull()
+
+
+@pytest.mark.parametrize("page_count", [4, 5])
+@pytest.mark.parametrize("zen", [True, False])
+def test_last_double_spread_disables_and_ignores_next(qtbot, ready_state, page_count, zen):
+    final_index = (page_count - 1) // 2 * 2
+    pages = ready_state.pages[:page_count]
+    store = _ReaderModel(
+        replace(ready_state, pages=pages, mode=ReaderMode.DOUBLE, current_index=final_index),
+    )
+    if zen:
+        reader = _show(qtbot, store)
+        next_button = reader.next_page_btn
+    else:
+        reader = ReaderWindow(store)
+        qtbot.addWidget(reader)
+        reader.show()
+        next_button = reader.next_btn
+    assert not next_button.isEnabled()
+    qtbot.keyClick(reader, Qt.Key.Key_PageDown)
+    assert store.state.current_index == final_index
+    qtbot.keyClick(reader, Qt.Key.Key_PageUp)
+    assert store.state.current_index == final_index - 2
+    assert next_button.isEnabled()
 
 
 def test_original_button_and_space_peek_keep_the_same_page_assets(qtbot, ready_state) -> None:

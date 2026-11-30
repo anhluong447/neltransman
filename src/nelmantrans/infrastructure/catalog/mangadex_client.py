@@ -9,18 +9,40 @@ import tempfile
 import threading
 import time
 from collections import OrderedDict
-from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Callable, Iterator
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+from PIL import Image
 
 from nelmantrans.domain.catalog_models import CatalogQuery, ChapterInfo, MangaSeries
 from nelmantrans.infrastructure.diagnostics.records import log_event
 
 _LOG = logging.getLogger(__name__)
+
+
+def _check_cancelled(is_cancelled: Callable[[], bool] | None) -> None:
+    if is_cancelled is not None and is_cancelled():
+        raise CancelledError()
+
+
+def _pause(delay: float, is_cancelled: Callable[[], bool] | None) -> None:
+    if is_cancelled is None:
+        time.sleep(delay)
+        return
+    deadline = time.monotonic() + delay
+    while True:
+        _check_cancelled(is_cancelled)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.05, remaining))
 
 
 @dataclass(frozen=True)
@@ -159,13 +181,14 @@ class MangaDexApiClient:
         self._report_backoff_until = 0.0
         self._report_futures: set[Future[None]] = set()
 
-    def _throttle(self) -> None:
+    def _throttle(self, is_cancelled: Callable[[], bool] | None) -> None:
         min_interval = 1.0 / max(0.5, self._config.max_requests_per_second)
         with self._rate_lock:
+            _check_cancelled(is_cancelled)
             now = time.monotonic()
             wait_s = min_interval - (now - self._last_request_ts)
             if wait_s > 0:
-                time.sleep(wait_s)
+                _pause(wait_s, is_cancelled)
             self._last_request_ts = time.monotonic()
 
     def _request_with_retry(
@@ -174,6 +197,7 @@ class MangaDexApiClient:
         *,
         params: list[tuple[str, str]] | None = None,
         throttle: bool = True,
+        is_cancelled: Callable[[], bool] | None = None,
     ) -> httpx.Response:
         last_exc: Exception | None = None
         path = urlparse(url).path.rstrip("/")
@@ -183,8 +207,9 @@ class MangaDexApiClient:
             else "detail"
         )
         for attempt in range(self._config.max_retries + 1):
+            _check_cancelled(is_cancelled)
             if throttle:
-                self._throttle()
+                self._throttle(is_cancelled)
             started = time.perf_counter()
             fields = {"attempt": attempt + 1, "route": route, "target": "mangadex"}
             try:
@@ -194,6 +219,7 @@ class MangaDexApiClient:
                     headers={"User-Agent": self._config.user_agent},
                 )
             except httpx.HTTPError as exc:
+                _check_cancelled(is_cancelled)
                 last_exc = exc
                 if attempt >= self._config.max_retries:
                     log_event(
@@ -206,9 +232,10 @@ class MangaDexApiClient:
                     _LOG, "catalog.http.retry", level=logging.WARNING,
                     retry_delay_ms=int(delay * 1000), reason="transport", **fields,
                 )
-                time.sleep(delay)
+                _pause(delay, is_cancelled)
                 continue
 
+            _check_cancelled(is_cancelled)
             if resp.status_code == 429 and attempt < self._config.max_retries:
                 retry_after = resp.headers.get("Retry-After", "1.0")
                 try:
@@ -220,7 +247,7 @@ class MangaDexApiClient:
                     status_code=429, retry_delay_ms=int(delay * 1000),
                     reason="rate_limit", **fields,
                 )
-                time.sleep(delay)
+                _pause(delay, is_cancelled)
                 continue
 
             log_event(
@@ -360,9 +387,12 @@ class MangaDexApiClient:
             external_url=str(attrs.get("externalUrl") or ""),
         )
 
-    def get_chapter_page_urls(self, chapter_id: str) -> tuple[str, ...]:
+    def get_chapter_page_urls(
+        self, chapter_id: str, *, is_cancelled: Callable[[], bool] | None = None,
+    ) -> tuple[str, ...]:
         resp = self._request_with_retry(
-            f"{self._config.base_url.rstrip('/')}/at-home/server/{chapter_id}"
+            f"{self._config.base_url.rstrip('/')}/at-home/server/{chapter_id}",
+            is_cancelled=is_cancelled,
         )
         payload = resp.json()
         base_url = str(payload.get("baseUrl") or "").rstrip("/")
@@ -523,7 +553,34 @@ class MangaDexApiClient:
                 self._page_mem_images[url] = data
                 self._page_mem_bytes += size
 
-    def fetch_image(self, url: str) -> bytes:
+    @staticmethod
+    def _verify_image(data: bytes) -> None:
+        try:
+            with Image.open(BytesIO(data)) as image:
+                image.verify()
+        except (OSError, SyntaxError, Image.DecompressionBombError) as exc:
+            raise ValueError("Dữ liệu tải về không phải ảnh hợp lệ.") from exc
+
+    @contextmanager
+    def _image_slot(self, is_cancelled: Callable[[], bool] | None) -> Iterator[None]:
+        if is_cancelled is None:
+            with self._image_sem:
+                yield
+            return
+        while True:
+            _check_cancelled(is_cancelled)
+            if self._image_sem.acquire(timeout=0.05):
+                break
+        try:
+            _check_cancelled(is_cancelled)
+            yield
+        finally:
+            self._image_sem.release()
+
+    def fetch_image(
+        self, url: str, *, is_cancelled: Callable[[], bool] | None = None,
+    ) -> bytes:
+        _check_cancelled(is_cancelled)
         is_cover = self._is_cover_url(url)
         if is_cover:
             with self._mem_lock:
@@ -543,8 +600,15 @@ class MangaDexApiClient:
                     except FileNotFoundError:
                         data = None
                     if data is not None:
-                        with self._mem_lock:
-                            self._cover_mem_images[url] = data
+                        try:
+                            self._verify_image(data)
+                        except ValueError:
+                            with suppress(OSError):
+                                cache_file.unlink()
+                            data = None
+                        else:
+                            with self._mem_lock:
+                                self._cover_mem_images[url] = data
                 if data is not None:
                     log_event(_LOG, "catalog.image.cache", target="cover", cache_status="disk_hit")
                     return data
@@ -558,10 +622,14 @@ class MangaDexApiClient:
                     )
                     return cached_page
 
-        with self._image_sem:
+        with self._image_slot(is_cancelled):
             t0 = time.monotonic()
             try:
-                resp = self._request_with_retry(url, throttle=False)
+                resp = self._request_with_retry(url, throttle=False, is_cancelled=is_cancelled)
+                data = resp.content
+                self._verify_image(data)
+            except CancelledError:
+                raise
             except Exception:
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 if not is_cover:
@@ -570,7 +638,6 @@ class MangaDexApiClient:
                     )
                 raise
 
-            data = resp.content
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             log_event(
                 _LOG, "catalog.image.fetched", target="cover" if is_cover else "page",

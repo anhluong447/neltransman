@@ -43,6 +43,13 @@ def test_save_gemini_keys_overwrites_existing_keys_line_once(tmp_path: Path) -> 
     assert env.read_text(encoding="utf-8").splitlines() == ["GEMINI_API_KEYS=b", "OTHER=1"]
 
 
+def test_os_single_key_overrides_a_saved_list(tmp_path: Path) -> None:
+    save_gemini_keys(tmp_path / ".env", ("file-key", "backup"))
+    loaded = load_gemini_env(data_dir=tmp_path, environ={"GEMINI_API_KEY": "os-key"})
+    assert loaded.api_keys == ("os-key",)
+    assert loaded.source == "env"
+
+
 def test_save_gemini_keys_creates_missing_parent_dirs(tmp_path: Path) -> None:
     env = tmp_path / "nested" / "dir" / ".env"
     save_gemini_keys(env, ("k",))

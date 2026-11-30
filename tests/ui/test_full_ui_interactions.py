@@ -128,13 +128,13 @@ class _InteractiveFakeCatalog:
             return tuple(c for c in self.big_chapters if c.language in languages)
         return self.big_chapters
 
-    def get_chapter_page_urls(self, chapter_id: str) -> tuple[str, ...]:
+    def get_chapter_page_urls(self, chapter_id: str, **_kwargs) -> tuple[str, ...]:
         return (
             f"https://cdn.example/{chapter_id}/1.png",
             f"https://cdn.example/{chapter_id}/2.png",
         )
 
-    def fetch_image(self, url: str) -> bytes:
+    def fetch_image(self, url: str, **_kwargs) -> bytes:
         return _png_bytes((225, 225, 235))
 
 
@@ -370,7 +370,8 @@ def test_full_ui_interactions_across_all_screens(qtbot, tmp_path: Path, capsys) 
         assert app_store.state.active_chapter.chapter_id == "c-1-en-alt"
 
         # 3. ZEN READER: 1-click HUD toggle, hover wake, arrow nav via real focusWidget, modes
-        from PySide6.QtCore import QPoint
+        from PySide6.QtCore import QEvent, QPoint, QPointF
+        from PySide6.QtGui import QMouseEvent
         from PySide6.QtWidgets import QApplication
 
         reader = win.reader_view
@@ -396,7 +397,14 @@ def test_full_ui_interactions_across_all_screens(qtbot, tmp_path: Path, capsys) 
 
         # Hover over deepest child label inside canvas wakes HUD immediately
         deepest = c0.childAt(c0.rect().center()) or c0
-        qtbot.mouseMove(deepest, deepest.mapFrom(c0, QPoint(30, 30)))
+        local = deepest.mapFrom(c0, QPoint(30, 30))
+        QApplication.sendEvent(
+            deepest,
+            QMouseEvent(
+                QEvent.Type.MouseMove, QPointF(local), QPointF(deepest.mapToGlobal(local)),
+                Qt.MouseButton.NoButton, Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+            ),
+        )
         assert reader.top_hud.isVisible() is True
 
         qtbot.mouseClick(reader.next_page_btn, Qt.MouseButton.LeftButton)

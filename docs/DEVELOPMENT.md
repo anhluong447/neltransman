@@ -74,9 +74,8 @@ uv build --wheel --python .\.venv\Scripts\python.exe
 Live smoke tests (real Gemini / catalog network) are skipped unless `NELMANTRANS_LIVE_TEST=1`.
 For readable offscreen screenshots set `$env:QT_QPA_FONTDIR = 'C:\Windows\Fonts'`.
 
-Known flake: `tests/ui/test_full_ui_interactions.py::test_full_ui_interactions_across_all_screens`
-fails intermittently offscreen at the hover-wake step (synthetic `MouseMove` to a child widget
-without mouse tracking).
+The Reader hover test sends a mouse-move event to the child widget. This keeps the full UI
+suite independent of the desktop cursor position when run offscreen.
 
 ## Portable Windows build & release
 

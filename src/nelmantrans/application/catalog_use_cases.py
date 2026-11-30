@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, wait
 from contextvars import copy_context
 from dataclasses import dataclass, field, replace
 
@@ -91,15 +92,34 @@ class LoadRemoteChapterUseCase:
         self._catalog = catalog
         self._max_workers = max(1, max_workers)
 
-    def execute(self, chapter: ChapterInfo) -> LoadedRemoteChapter:
+    def execute(
+        self,
+        chapter: ChapterInfo,
+        *,
+        is_cancelled: Callable[[], bool] | None = None,
+    ) -> LoadedRemoteChapter:
         if chapter.external_url.strip():
             raise ValueError(
                 f"Chapter {chapter.display_label} is hosted on an external site: "
                 f"{chapter.external_url}"
             )
-        urls = self._catalog.get_chapter_page_urls(chapter.chapter_id)
-        if not urls:
-            raise ValueError(f"No readable pages returned for chapter {chapter.display_label}")
+        def check_active() -> None:
+            if is_cancelled is not None and is_cancelled():
+                raise CancelledError()
+
+        def await_result[T](future: Future[T]) -> T:
+            if is_cancelled is not None:
+                while not future.done():
+                    check_active()
+                    wait((future,), timeout=0.05)
+                check_active()
+            return future.result()
+
+        def get_urls() -> tuple[str, ...]:
+            check_active()
+            return self._catalog.get_chapter_page_urls(
+                chapter.chapter_id, is_cancelled=is_cancelled,
+            )
 
         fallback_lock = threading.Lock()
         fallback_urls: tuple[str, ...] | None = None
@@ -107,9 +127,12 @@ class LoadRemoteChapterUseCase:
         def _get_fallback_url(idx: int) -> str | None:
             nonlocal fallback_urls
             with fallback_lock:
+                check_active()
                 if fallback_urls is None:
                     try:
-                        fallback_urls = self._catalog.get_chapter_page_urls(chapter.chapter_id)
+                        fallback_urls = get_urls()
+                    except CancelledError:
+                        raise
                     except Exception:
                         fallback_urls = ()
             if fallback_urls and idx < len(fallback_urls):
@@ -119,8 +142,11 @@ class LoadRemoteChapterUseCase:
         def _fetch_one(idx: int, url: str) -> tuple[bytes, str | None]:
             last_exc: Exception | None = None
             for attempt in range(2):
+                check_active()
                 try:
-                    return self._catalog.fetch_image(url), None
+                    return self._catalog.fetch_image(url, is_cancelled=is_cancelled), None
+                except CancelledError:
+                    raise
                 except Exception as exc:
                     last_exc = exc
                     log_event(
@@ -131,9 +157,12 @@ class LoadRemoteChapterUseCase:
                         continue
             fb = _get_fallback_url(idx)
             if fb and fb != url:
+                check_active()
                 log_event(_LOG, "catalog.page.fallback", page_index=idx)
                 try:
-                    return self._catalog.fetch_image(fb), None
+                    return self._catalog.fetch_image(fb, is_cancelled=is_cancelled), None
+                except CancelledError:
+                    raise
                 except Exception as exc:
                     last_exc = exc
             return b"", str(last_exc or "Unknown page download error")
@@ -142,16 +171,27 @@ class LoadRemoteChapterUseCase:
             with bind_diagnostic_context(page_index=idx, chapter_id=chapter.chapter_id):
                 return _fetch_one(idx, url)
 
-        indexed = list(enumerate(urls))
-        if self._max_workers == 1 or len(urls) == 1:
-            outcomes = [_fetch_traced(idx, url) for idx, url in indexed]
-        else:
-            with ThreadPoolExecutor(max_workers=min(self._max_workers, len(urls))) as pool:
-                futures = [
-                    pool.submit(copy_context().run, _fetch_traced, idx, url)
-                    for idx, url in indexed
-                ]
-                outcomes = [future.result() for future in futures]
+        check_active()
+        pool = ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix="chapter_http")
+        cancelled = False
+        try:
+            urls = await_result(pool.submit(copy_context().run, get_urls))
+            if not urls:
+                raise ValueError(
+                    f"No readable pages returned for chapter {chapter.display_label}"
+                )
+            futures = [
+                pool.submit(copy_context().run, _fetch_traced, index, url)
+                for index, url in enumerate(urls)
+            ]
+            outcomes = [await_result(future) for future in futures]
+        except CancelledError:
+            cancelled = True
+            raise
+        finally:
+            # Running synchronous requests close on response/timeout. Release the app worker
+            # immediately and discard the remaining work when this chapter is abandoned.
+            pool.shutdown(wait=not cancelled, cancel_futures=True)
 
         images = tuple(img for img, _ in outcomes)
         errors = {idx: err for idx, (_, err) in enumerate(outcomes) if err is not None}

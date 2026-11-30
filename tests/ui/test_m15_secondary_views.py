@@ -43,6 +43,26 @@ def test_detail_adds_a_glossary_entry_with_selected_category(qtbot):
     cover_loader.shutdown()
 
 
+def test_detail_shows_status_without_stale_actions_when_series_is_missing(qtbot):
+    state = AppState(screen=AppScreen.DETAIL, detail_loading=True)
+    store = Store(state, reduce_app)
+    cover_loader = AsyncCoverLoader(lambda _: b"")
+    view = MangaDetailInterface(store, cover_loader, lambda *_: (), lambda _: ())
+    qtbot.addWidget(view)
+    try:
+        view.show()
+        view.render_state(state)
+        assert view.detail_status_label.isVisible()
+        assert "Đang mở" in view.detail_status_label.text()
+        assert not view.read_cta_btn.isVisible()
+
+        view.render_state(replace(state, detail_loading=False, last_error="HTTP 503"))
+        assert view.detail_status_label.isVisible()
+        assert "HTTP 503" in view.detail_status_label.text()
+    finally:
+        cover_loader.shutdown()
+
+
 def test_loading_passes_real_progress_through_and_offers_retry_after_failure(qtbot):
     state = AppState(screen=AppScreen.LOADING, chapter_loading=True)
     store = Store(state, reduce_app)

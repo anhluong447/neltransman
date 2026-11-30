@@ -28,18 +28,19 @@ jobs:
 
       - name: Check tag matches package version
         if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $version = .venv\Scripts\python.exe -c "import nelmantrans; print(nelmantrans.__version__)"
-          if ("v$version" -ne "${{ github.ref_name }}") {
-            throw "Tag ${{ github.ref_name }} does not match nelmantrans.__version__ $version"
+          if ($LASTEXITCODE -ne 0 -or "v$version" -cne $env:RELEASE_TAG) {
+            throw "Tag $env:RELEASE_TAG does not match nelmantrans.__version__ $version"
           }
 
       - name: Lint
         run: .venv\Scripts\ruff.exe check src tests benchmarks
 
       - name: Test
-        # Known offscreen hover flake is excluded; see docs/DEVELOPMENT.md.
-        run: .venv\Scripts\pytest.exe -q -p no:cacheprovider --deselect tests/ui/test_full_ui_interactions.py::test_full_ui_interactions_across_all_screens
+        run: .venv\Scripts\pytest.exe -q -p no:cacheprovider
 
       - name: Build portable zip
         run: powershell -ExecutionPolicy Bypass -File packaging\build.ps1
@@ -54,6 +55,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $zip = (Get-ChildItem dist\*.zip).FullName
-          gh release create "${{ github.ref_name }}" $zip --title "NelManTrans ${{ github.ref_name }}" --generate-notes
+          gh release create "$env:RELEASE_TAG" $zip --verify-tag --title "NelManTrans $env:RELEASE_TAG" --generate-notes

@@ -5,10 +5,13 @@ from __future__ import annotations
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from queue import Queue
+from threading import get_ident
 
 from PIL import Image
 from PySide6.QtCore import Qt
 
+from nelmantrans.application.dtos import TranslatedPageArtifact
 from nelmantrans.application.scheduler import PrefetchScheduler
 from nelmantrans.application.use_cases import (
     EditBoxTranslationUseCase,
@@ -27,7 +30,7 @@ from nelmantrans.domain.models import (
 )
 from nelmantrans.domain.ports import DetectionOutput
 from nelmantrans.presentation.reader.intents import LoadChapterIntent
-from nelmantrans.presentation.reader.state import PageStatus, PageViewModel, ReaderMode
+from nelmantrans.presentation.reader.state import PageStatus, PageViewModel, ReaderMode, ReaderState
 from nelmantrans.presentation.reader.store import ReaderStore
 from nelmantrans.presentation.views.reader_window import FadePageCanvas, QtUiInvoker, ReaderWindow
 
@@ -209,3 +212,48 @@ def test_reader_window_mvi_renders_peek_sidebar_and_modes(qtbot, tmp_path: Path)
         window.close()
         store.shutdown(wait=True)
         scheduler.shutdown(wait=True)
+
+
+def test_font_rerender_ignores_queued_result_from_previous_font() -> None:
+    repo = _UiRepo()
+    jobs = Queue()
+    raw = _make_png((240, 240, 240))
+    page = PageViewModel.from_raw(0, raw)
+    store = ReaderStore(
+        scheduler=object(),
+        edit_box_use_case=object(),
+        glossary_use_case=UpdateGlossaryUseCase(repo),
+        ui_invoker=jobs.put,
+        initial_state=ReaderState(pages=(page,)),
+    )
+    bounds = BoundingBox(10, 10, 25, 25)
+    artifact = TranslatedPageArtifact(
+        page.page_hash,
+        b"original font",
+        DetectionOutput(boxes=(DetectedBox(id=1, bbox=bounds),)),
+        PageTranslationResult(
+            page_hash=page.page_hash,
+            boxes=(TranslatedBox(id=1, box_type=TextBoxType.DIALOGUE, src="Test", vi="Test"),),
+        ),
+    )
+    store.image_store.put_original(page.page_hash, raw)
+    store._store_render(artifact)
+    updated = []
+    main_thread = get_ident()
+
+    def render_old(*args) -> bytes:
+        assert get_ident() != main_thread
+        return b"old font"
+
+    try:
+        store.rerender_loaded_pages(render_old, on_updated=lambda: updated.append("old"))
+        publish_old = jobs.get(timeout=3)
+        store.rerender_loaded_pages(
+            lambda *args: b"new font", on_updated=lambda: updated.append("new"),
+        )
+        jobs.get(timeout=3)()
+        publish_old()
+        assert store.get_page_bytes(page.page_hash, translated=True) == b"new font"
+        assert updated == ["new"]
+    finally:
+        store.shutdown()

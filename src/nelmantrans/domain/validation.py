@@ -101,6 +101,8 @@ def _parse_boxes_map(
                     f"{prefix}Box id={raw_id} had unrecognized type={item.get('type')!r}"
                 )
             vi_text = _clean_translated_text(raw_vi, box_type)
+            if not vi_text:
+                continue
             src_text = raw_src.strip() if isinstance(raw_src, str) else ""
             parsed_by_id[raw_id] = TranslatedBox(
                 id=raw_id,

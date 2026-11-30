@@ -96,10 +96,10 @@ class _FakeCatalog:
             return tuple(c for c in self.chapters if c.language in languages)
         return self.chapters
 
-    def get_chapter_page_urls(self, chapter_id: str) -> tuple[str, ...]:
+    def get_chapter_page_urls(self, chapter_id: str, **_kwargs) -> tuple[str, ...]:
         return ("https://cdn.example/1.png", "https://cdn.example/2.png")
 
-    def fetch_image(self, url: str) -> bytes:
+    def fetch_image(self, url: str, **_kwargs) -> bytes:
         return _png_bytes((230, 230, 240))
 
 
@@ -281,7 +281,7 @@ def test_native_shell_search_resume_retry_and_reader_focus(qtbot, tmp_path: Path
     class RetryCatalog(_FakeCatalog):
         attempts = 0
 
-        def get_chapter_page_urls(self, chapter_id: str) -> tuple[str, ...]:
+        def get_chapter_page_urls(self, chapter_id: str, **_kwargs) -> tuple[str, ...]:
             self.attempts += 1
             if self.attempts == 1:
                 raise OSError("Tải trang bị gián đoạn")
@@ -361,7 +361,7 @@ def test_settings_persistence_wiring_debounce_and_resume_after_back(qtbot, tmp_p
     import time
 
     from nelmantrans.composition.container import AppConfig, AppContainer
-    from nelmantrans.presentation.reader.intents import NextPageIntent, SetPeekOriginalIntent
+    from nelmantrans.presentation.reader.intents import NavigateToPageIntent, SetPeekOriginalIntent
     from nelmantrans.presentation.reader.state import PageStatus, ReaderMode
 
     # 1) Persist settings across AppContainer restarts & check prefer_high_quality / lang wiring
@@ -507,7 +507,7 @@ def test_settings_persistence_wiring_debounce_and_resume_after_back(qtbot, tmp_p
         assert save_calls == []
 
         # Navigate to page 1 -> debounced save fires and updates Detail Resume CTA on Back
-        reader_store.dispatch(NextPageIntent())
+        reader_store.dispatch(NavigateToPageIntent(1))
         qtbot.waitUntil(lambda: len(save_calls) == 1, timeout=1500)
         assert save_calls[0].page_index == 1
 

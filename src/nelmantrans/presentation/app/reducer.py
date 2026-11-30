@@ -99,6 +99,7 @@ def chapter_neighbors(state: AppState) -> tuple[ChapterInfo | None, ChapterInfo 
     for i, candidate in enumerate(ordered):
         if candidate.chapter_id == chapter.chapter_id or (
             chapter.chapter_number.strip()
+            and candidate.volume.strip() == chapter.volume.strip()
             and candidate.chapter_number.strip() == chapter.chapter_number.strip()
         ):
             previous = ordered[i - 1] if i else None
@@ -213,6 +214,8 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
                 screen=AppScreen.DETAIL,
                 detail_loading=True,
                 detail_request_id=next_req,
+                detail_series_id=intent.series_id,
+                selected_detail=state.selected_detail if same_series else None,
                 detail_language_filter=lang,
                 last_error="",
             ),
@@ -255,7 +258,11 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
         )
 
     if isinstance(intent, FilterDetailLanguageIntent):
-        if state.selected_detail is None:
+        series_id = (
+            state.selected_detail.series.series_id
+            if state.selected_detail else state.detail_series_id
+        )
+        if not series_id:
             return replace(state, detail_language_filter=intent.language), ()
         next_req = state.detail_request_id + 1
         langs = (intent.language,) if intent.language else ()
@@ -268,7 +275,7 @@ def reduce_app(state: AppState, intent: AppIntent) -> tuple[AppState, tuple[AppE
             ),
             (
                 FetchDetailEffect(
-                    series_id=state.selected_detail.series.series_id,
+                    series_id=series_id,
                     languages=langs,
                     request_id=next_req,
                 ),

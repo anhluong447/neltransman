@@ -206,11 +206,11 @@ def test_app_store_loading_gate_can_be_cancelled_cleanly(tmp_path: Path) -> None
         def get_chapter_feed(self, series_id: str, **_kw):
             return (ch,)
 
-        def get_chapter_page_urls(self, chapter_id: str):
+        def get_chapter_page_urls(self, chapter_id: str, **_kwargs):
             gate_block.wait(timeout=2.0)
             return tuple(f"https://cdn.local/{i}.png" for i in range(3))
 
-        def fetch_image(self, url: str) -> bytes:
+        def fetch_image(self, url: str, **_kwargs) -> bytes:
             idx = int(url.rsplit("/", 1)[-1].split(".")[0])
             return imgs[idx]
 

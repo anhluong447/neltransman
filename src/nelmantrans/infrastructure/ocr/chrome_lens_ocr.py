@@ -398,15 +398,6 @@ class ChromeLensOcrAdapter:
         """Run full-page Chrome Lens OCR and map segments cleanly onto DetectedRegions."""
         _ = reading_direction
         resolved_hash = page_hash or hashlib.sha256(image_bytes).hexdigest()
-        if not regions:
-            return PageOcrResult(
-                page_hash=resolved_hash,
-                ocr_fingerprint=self._fingerprint,
-                detected_language="",
-                regions=(),
-                raw_segments=(),
-            )
-
         detected_lang, raw_segments = self.scan_raw_segments(
             image_bytes,
             source_language=source_language,

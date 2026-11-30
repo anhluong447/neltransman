@@ -38,6 +38,9 @@ class ChapterVariantGroup:
     def display_label(self) -> str:
         num = self.chapter_number.strip() or "?"
         base = f"Ch. {num}"
+        volume = self.variants[0].volume.strip()
+        if volume:
+            base = f"Vol. {volume} · {base}"
         if self.title.strip():
             return f"{base} — {self.title.strip()}"
         return base
@@ -51,15 +54,20 @@ def format_chapter_variant_label(chapter: ChapterInfo) -> str:
     return f"{lang} - {group}{suffix}"
 
 
-def chapter_sort_key(chapter: ChapterInfo) -> tuple[int, tuple[float, ...], str, str]:
-    """Return a deterministic sort key placing numeric chapters ascending and oneshots last."""
-    raw = chapter.chapter_number.strip()
-    if not raw:
-        return (1, (), "", chapter.chapter_id)
-    nums = tuple(float(m.group(0)) for m in _NUMERIC_PARTS_RE.finditer(raw))
-    if nums:
-        return (0, nums, raw.casefold(), chapter.chapter_id)
-    return (1, (), raw.casefold(), chapter.chapter_id)
+def _number_key(raw: str) -> tuple[int, tuple[float, ...], str]:
+    numbers = tuple(float(m.group(0)) for m in _NUMERIC_PARTS_RE.finditer(raw))
+    return (0 if numbers else 1, numbers, raw.casefold())
+
+
+def chapter_sort_key(
+    chapter: ChapterInfo,
+) -> tuple[tuple[int, tuple[float, ...], str], tuple[int, tuple[float, ...], str], str]:
+    """Sort numbered volumes and their chapters naturally, followed by unassigned volumes."""
+    return (
+        _number_key(chapter.volume.strip()),
+        _number_key(chapter.chapter_number.strip()),
+        chapter.chapter_id,
+    )
 
 
 def _pick_canonical(
@@ -92,14 +100,14 @@ def group_chapters(
         and (not readable_only or ch.is_readable)
     ]
 
-    by_number: dict[str, list[ChapterInfo]] = {}
+    by_number: dict[tuple[str, str], list[ChapterInfo]] = {}
     oneshots: list[ChapterInfo] = []
     for ch in filtered:
         num = ch.chapter_number.strip()
         if not num:
             oneshots.append(ch)
         else:
-            by_number.setdefault(num, []).append(ch)
+            by_number.setdefault((ch.volume.strip(), num), []).append(ch)
 
     chosen = [
         _pick_canonical(group, preferred_group=preferred_group)
@@ -153,17 +161,17 @@ def group_chapters_with_variants(
         and (not readable_only or ch.is_readable)
     ]
 
-    by_number: dict[str, list[ChapterInfo]] = {}
+    by_number: dict[tuple[str, str], list[ChapterInfo]] = {}
     oneshots: list[ChapterInfo] = []
     for ch in filtered:
         num = ch.chapter_number.strip()
         if not num:
             oneshots.append(ch)
         else:
-            by_number.setdefault(num, []).append(ch)
+            by_number.setdefault((ch.volume.strip(), num), []).append(ch)
 
     groups: list[ChapterVariantGroup] = []
-    for num, raw_variants in by_number.items():
+    for (_, num), raw_variants in by_number.items():
         ordered = tuple(
             sorted(
                 raw_variants,

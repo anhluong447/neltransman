@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
+
+import pytest
 
 from nelmantrans.application.dtos import PageInput
 from nelmantrans.application.use_cases import (
     EditBoxTranslationUseCase,
     RetranslatePageUseCase,
+    TranslateBatchUseCase,
     TranslatePageUseCase,
     UpdateGlossaryUseCase,
+    _geometry_key,
 )
 from nelmantrans.domain.glossary import merge_glossary
 from nelmantrans.domain.models import (
@@ -23,6 +28,7 @@ from nelmantrans.domain.models import (
     TranslationContext,
 )
 from nelmantrans.domain.ports import DetectionOutput
+from nelmantrans.infrastructure.storage.sqlite_repositories import SqliteMangaRepository
 
 
 class _FakeDetector:
@@ -384,3 +390,78 @@ def test_partial_translation_and_metadata_mismatch_bypass_stale_cache(tmp_path: 
     res3 = uc.execute(page_ltr)
     assert res3.from_cache is False
     assert tr.calls == 3
+
+
+@pytest.mark.parametrize(
+    ("prior_kind", "next_x", "expect_hit"),
+    [("snapshot", 0, True), ("snapshot", 30, False), ("legacy", 0, True),
+     ("legacy", 30, False), ("missing", 0, False)],
+)
+@pytest.mark.parametrize("use_batch", [False, True])
+def test_agy_detector_change_checks_cached_box_positions(
+    tmp_path: Path, prior_kind: str, next_x: int, expect_hit: bool, use_batch: bool,
+) -> None:
+    class FingerprintedDetector(_FakeDetector):
+        def __init__(self, x: int, fingerprint: str) -> None:
+            super().__init__((DetectedBox(id=1, bbox=BoundingBox(x, 0, 20, 20)),))
+            self.detector_fingerprint = fingerprint
+
+        def detect(self, image_bytes: bytes) -> DetectionOutput:
+            return replace(
+                super().detect(image_bytes), detector_fingerprint=self.detector_fingerprint,
+            )
+
+    class StableSourceTranslator(_FakeTranslator):
+        def translate_page(self, *args, **kwargs) -> PageTranslationResult:
+            result = super().translate_page(*args, **kwargs)
+            return replace(result, boxes=tuple(replace(box, src="same") for box in result.boxes))
+
+    repo = SqliteMangaRepository(tmp_path / "geometry.db")
+    page = PageInput("s1", "M", "c1", "1", 0, b"detector-change")
+    translator = StableSourceTranslator()
+    kwargs = dict(
+        som_annotator=_FakeSomAnnotator(tmp_path), translator=translator, renderer=_FakeRenderer(),
+        translation_cache=repo, glossary_repo=repo, detection_cache=repo,
+    )
+    old_detector = FingerprintedDetector(0, "old")
+    original = TranslatePageUseCase(detector=old_detector, **kwargs).execute(page)
+    if prior_kind != "snapshot":
+        with repo._conn:
+            repo._conn.execute(
+                "DELETE FROM page_detections WHERE page_hash = ?",
+                (_geometry_key(original.translation),),
+            )
+    if prior_kind == "legacy":
+        repo.save_detection(page.resolved_hash(), original.detection)
+
+    new_detector = FingerprintedDetector(next_x, "new")
+    edit = EditBoxTranslationUseCase(
+        detector=new_detector, renderer=kwargs["renderer"],
+        translation_cache=repo, detection_cache=repo,
+    )
+    if expect_hit:
+        edit.execute(
+            page_hash=page.resolved_hash(), original_image_bytes=page.image_bytes,
+            box_id=1, new_vi_text="manual translation",
+        )
+    else:
+        with pytest.raises(ValueError, match="geometry is unavailable"):
+            edit.execute(
+                page_hash=page.resolved_hash(), original_image_bytes=page.image_bytes,
+                box_id=1, new_vi_text="wrong bubble",
+            )
+        assert repo.get_translation(page.resolved_hash()) == original.translation
+
+    if use_batch:
+        result = TranslateBatchUseCase(detector=new_detector, **kwargs).execute((page,))[0]
+    else:
+        result = TranslatePageUseCase(detector=new_detector, **kwargs).execute(page)
+    assert result.detection.boxes[0].bbox.x == next_x
+    assert result.from_cache == expect_hit
+    if expect_hit:
+        assert result.translation.boxes[0].vi == "manual translation"
+    elif prior_kind == "snapshot":
+        reverted = TranslatePageUseCase(detector=old_detector, **kwargs).execute(page)
+        assert not reverted.from_cache
+        assert reverted.translation.boxes[0].vi == "vi-flash-x=0"
+    repo.close()

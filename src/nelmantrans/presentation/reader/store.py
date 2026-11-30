@@ -7,6 +7,7 @@ import logging
 from collections.abc import Callable
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from contextvars import copy_context
+from dataclasses import replace
 from uuid import uuid4
 
 from nelmantrans.application.diagnostic_context import (
@@ -42,7 +43,7 @@ from nelmantrans.presentation.reader.intents import (
     UnloadChapterIntent,
 )
 from nelmantrans.presentation.reader.reducer import accepts_page_result, reduce_reader
-from nelmantrans.presentation.reader.state import ReaderState
+from nelmantrans.presentation.reader.state import ReaderMode, ReaderState
 
 _LOG = logging.getLogger(__name__)
 
@@ -71,6 +72,7 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
         self.image_store = image_store or PageImageStore(spill=True)
         self._io_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="reader_io")
         self._closed = False
+        self._font_generation = 0
         self._chapter_trace = ""
         self._page_artifacts: dict[str, TranslatedPageArtifact] = {}
         self.register_effect_handler(self._handle_effect)
@@ -182,7 +184,7 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
     def _store_render(self, artifact: TranslatedPageArtifact) -> None:
         if artifact.translation.boxes or not artifact.translation.warnings:
             self.image_store.put_translated(artifact.page_hash, artifact.rendered_image_bytes)
-            self._page_artifacts[artifact.page_hash] = artifact
+            self._page_artifacts[artifact.page_hash] = replace(artifact, rendered_image_bytes=b"")
 
     def rerender_loaded_pages(
         self,
@@ -191,50 +193,64 @@ class ReaderStore(Store[ReaderState, ReaderIntent, ReaderEffect]):
         on_updated: Callable[[], None] | None = None,
     ) -> int:
         """Re-render cached pages with the active renderer font without re-running OCR/LLM."""
-        if self._closed or not self._page_artifacts:
+        if self._closed:
             return 0
-        chapter_gen = self.state.chapter_generation
-        visible_hashes = {p.page_hash for p in self.state.visible_pages if p.page_hash}
+        self._font_generation += 1
+        font_generation = self._font_generation
+        state = self.state
+        chapter_generation = state.chapter_generation
+        visible = (
+            (state.current_page,) if state.mode == ReaderMode.LONG_STRIP else state.visible_pages
+        )
+        visible_hashes = {page.page_hash for page in visible if page is not None}
+        artifacts = [
+            artifact
+            for artifact in self._page_artifacts.values()
+            if artifact.detection.boxes and artifact.translation.boxes
+        ]
+        artifacts.sort(key=lambda artifact: artifact.page_hash not in visible_hashes)
 
-        def _rerender_one(page_hash: str) -> bool:
-            art = self._page_artifacts.get(page_hash)
-            if art is None or not art.detection.boxes or not art.translation.boxes:
-                return False
-            orig = self.image_store.get_original(page_hash)
-            if not orig:
-                return False
-            new_bytes = render_page_fn(
-                orig,
-                art.detection.boxes,
-                art.translation.boxes,
-                art.detection.mask_png_bytes,
+        def is_current() -> bool:
+            return (
+                not self._closed
+                and self._font_generation == font_generation
+                and self.state.chapter_generation == chapter_generation
             )
-            if self.state.chapter_generation != chapter_gen or self._closed:
-                return False
-            self.image_store.put_translated(page_hash, new_bytes)
-            return True
 
-        updated_now = 0
-        for h in list(visible_hashes):
-            if _rerender_one(h):
-                updated_now += 1
-        if updated_now > 0 and on_updated is not None:
-            on_updated()
+        def publish(artifact: TranslatedPageArtifact, rendered: bytes) -> None:
+            if not is_current() or self._page_artifacts.get(artifact.page_hash) is not artifact:
+                return
+            self.image_store.put_translated(artifact.page_hash, rendered)
+            if artifact.page_hash in visible_hashes:
+                notify()
 
-        remaining = [h for h in list(self._page_artifacts.keys()) if h not in visible_hashes]
-        if remaining:
-            def _bg_rerender() -> None:
-                changed = False
-                for h in remaining:
-                    if self._closed or self.state.chapter_generation != chapter_gen:
-                        return
-                    if _rerender_one(h):
-                        changed = True
-                if changed and on_updated is not None and not self._closed:
-                    self._run_on_ui(on_updated)
+        def notify() -> None:
+            if on_updated is not None and is_current():
+                on_updated()
 
-            self._submit(_bg_rerender, "rerender_font")
-        return updated_now + len(remaining)
+        def render() -> None:
+            rendered_background = False
+            for artifact in artifacts:
+                if not is_current():
+                    return
+                original = self.image_store.get_original(artifact.page_hash)
+                if not original:
+                    continue
+                rendered = render_page_fn(
+                    original,
+                    artifact.detection.boxes,
+                    artifact.translation.boxes,
+                    artifact.detection.mask_png_bytes,
+                )
+                if is_current():
+                    self._run_on_ui(lambda a=artifact, data=rendered: publish(a, data))
+                    rendered_background |= artifact.page_hash not in visible_hashes
+            if rendered_background:
+                self._run_on_ui(notify)
+
+        if artifacts:
+            self._submit(render, "rerender_font")
+        return len(artifacts)
 
     def _page_input(
         self, effect: TranslatePageEffect | TranslateBatchEffect,

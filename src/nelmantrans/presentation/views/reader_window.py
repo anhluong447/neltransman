@@ -11,6 +11,7 @@ from PySide6.QtCore import (
     QPropertyAnimation,
     QSize,
     Qt,
+    QTimer,
     Signal,
 )
 from PySide6.QtGui import QKeyEvent, QPixmap
@@ -129,6 +130,19 @@ class FadePageCanvas(QWidget):
             self._opacity.setOpacity(1.0)
             self._opacity.setEnabled(False)
 
+    def release_images(self) -> None:
+        if not self._orig_hash:
+            return
+        self._fade_anim.stop()
+        self._orig_hash = ""
+        self._orig_pixmap = QPixmap()
+        self._trans_pixmap = QPixmap()
+        self._translated_page = None
+        self._has_translation = False
+        self._last_pixmap_target = None
+        self.base_label.clear()
+        self.overlay_label.clear()
+
     def set_page(self, page: PageViewModel, *, peek_original: bool) -> None:
         page_changed = page.page_hash != self._orig_hash
         if page_changed:
@@ -245,6 +259,9 @@ class ReaderWindow(QMainWindow):
         self._store = store
         self._last_box_signature: tuple[object, ...] = ()
         self._last_glossary: tuple[GlossaryEntry, ...] = ()
+        self._canvas_mode: ReaderMode | None = None
+        self._strip_target: int | None = None
+        self._strip_position: tuple[int, int] | None = None
 
         self.setWindowTitle("NelManTrans Reader")
         self.resize(1280, 860)
@@ -362,6 +379,13 @@ class ReaderWindow(QMainWindow):
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
         self.gloss_add_btn.clicked.connect(self._on_add_glossary)
 
+        self._strip_timer = QTimer(self)
+        self._strip_timer.setSingleShot(True)
+        self._strip_timer.timeout.connect(self._update_strip)
+        bar = self.scroll_area.verticalScrollBar()
+        bar.valueChanged.connect(lambda _: self._strip_timer.start(0))
+        bar.rangeChanged.connect(lambda *_: self._strip_timer.start(0))
+
         self._unsub_state = self._store.subscribe(self.render_state, emit_current=True)
         self._unsub_effect = self._store.register_effect_handler(self._on_effect)
 
@@ -423,6 +447,22 @@ class ReaderWindow(QMainWindow):
                 self._page_row_layout.addWidget(canvas, 1)
                 canvas.show()
 
+    def _update_strip(self) -> None:
+        state = self._store.state
+        if state.mode != ReaderMode.LONG_STRIP:
+            return
+        self.viewport_layout.activate()
+        if self._strip_target is not None:
+            self.scroll_area.ensureWidgetVisible(self._canvases[self._strip_target], 0, 0)
+            self._strip_target = None
+        top = self.scroll_area.verticalScrollBar().value()
+        height = self.scroll_area.viewport().height()
+        for canvas, page in zip(self._canvases, state.pages, strict=True):
+            if canvas.y() + canvas.height() < top - height or canvas.y() > top + 2 * height:
+                canvas.release_images()
+            else:
+                canvas.set_page(page, peek_original=state.viewing_original)
+
     def render_state(self, state: ReaderState) -> None:
         """Render the immutable ReaderState snapshot onto Qt widgets."""
         self.title_label.setText(f"{state.series_title} — {state.chapter_label}".strip(" —"))
@@ -443,11 +483,19 @@ class ReaderWindow(QMainWindow):
             self.mode_combo.setCurrentIndex(mode_idx)
             self.mode_combo.blockSignals(False)
 
+        self.prev_btn.setEnabled(state.current_index > 0)
+        self.next_btn.setEnabled(state.can_advance)
         visible = state.visible_pages
         if state.mode == ReaderMode.LONG_STRIP:
-            self._ensure_canvas_count(len(visible), vertical=True)
-            for canvas, page in zip(self._canvases, visible, strict=True):
-                canvas.set_page(page, peek_original=state.viewing_original)
+            if self._canvas_mode != state.mode or len(self._canvases) != len(visible):
+                self._ensure_canvas_count(len(visible), vertical=True)
+            position = (state.chapter_generation, state.current_index)
+            if visible and position != self._strip_position:
+                self._strip_target = state.current_index
+            elif not visible:
+                self._strip_target = None
+            self._strip_position = position
+            self._strip_timer.start(0)
         elif state.mode == ReaderMode.DOUBLE:
             # Manga RTL puts [N+1, N]; LTR puts [N, N+1]
             ordered = (
@@ -463,6 +511,10 @@ class ReaderWindow(QMainWindow):
             for canvas, page in zip(self._canvases, visible, strict=True):
                 canvas.set_page(page, peek_original=state.viewing_original)
 
+        if state.mode != ReaderMode.LONG_STRIP:
+            self._strip_position = None
+            self._strip_target = None
+        self._canvas_mode = state.mode
         self._render_sidebar_boxes(state)
         self._render_glossary(state)
 

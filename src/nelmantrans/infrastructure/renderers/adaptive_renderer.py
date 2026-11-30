@@ -946,7 +946,11 @@ class OpenCvPillowRenderer:
                     font_candidates=cfg.font_candidates,
                     font_variation=cfg.font_variation,
                 )
-                if free_layout.lines:
+                if (
+                    free_layout.status == "fits" and free_layout.lines
+                    and free_layout.max_line_width <= det.bbox.width
+                    and free_layout.total_height <= det.bbox.height
+                ):
                     free_plans.append((det, tr, bg_color, free_layout))
                     statuses[det.id] = "inpainted"
                 else:

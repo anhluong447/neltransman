@@ -172,9 +172,16 @@ class MangaDetailInterface(ScrollArea):
         self.progress_ring.hide()
         top_bar.addWidget(self.progress_ring)
         self._root.addLayout(top_bar)
+        self.detail_status_label = BodyLabel("", self._container)
+        self.detail_status_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.detail_status_label.setWordWrap(True)
+        set_secondary_text(self.detail_status_label)
+        self.detail_status_label.hide()
+        self._root.addWidget(self.detail_status_label)
 
         # Hero metadata card
         hero = QFrame(self._container)
+        self._hero = hero
         hero.setObjectName("detailHero")
         hero_layout = QHBoxLayout(hero)
         hero_layout.setContentsMargins(18, 18, 18, 18)
@@ -439,11 +446,15 @@ class MangaDetailInterface(ScrollArea):
             self.progress_ring.hide()
 
         detail = state.selected_detail
+        self._hero.setVisible(detail is not None)
+        self.pivot.setVisible(detail is not None)
+        self.tab_stack.setVisible(detail is not None)
+        self.detail_status_label.setVisible(detail is None and state.screen == AppScreen.DETAIL)
         if detail is None:
-            if state.screen == AppScreen.DETAIL:
-                self.title_label.setText(
-                    "Đang mở truyện…" if state.detail_loading else "Chi tiết truyện"
-                )
+            self.detail_status_label.setText(
+                "Đang mở truyện…" if state.detail_loading
+                else state.last_error or "Không có thông tin truyện."
+            )
             return
 
         series = detail.series

@@ -346,7 +346,8 @@ def _run_desktop(
 
                     invoker.invoke(_fail)
                     return
-                gemini.replace_keys(keys)
+                if container.gemini_env.source != "env":
+                    gemini.replace_keys(keys)
                 log_event(_LOG, "gemini.keys.saved", level=logging.INFO, total=len(keys))
                 invoker.invoke(refresh_gemini_status)
                 notice = key_save_notice(container.gemini_env.source)

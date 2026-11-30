@@ -73,11 +73,13 @@ def load_gemini_env(
             return val
         return dotenv_values.get(name, default).strip()
 
-    raw_keys = _get("GEMINI_API_KEYS")
-    if not raw_keys:
-        single = _get("GEMINI_API_KEY")
-        raw_keys = single
-    api_keys = _split_csv(raw_keys)
+    def _keys(values: dict[str, str]) -> tuple[str, ...]:
+        return _split_csv(values.get("GEMINI_API_KEYS", "")) or _split_csv(
+            values.get("GEMINI_API_KEY", "")
+        )
+
+    os_keys = _keys(env_map)
+    api_keys = os_keys or _keys(dotenv_values)
 
     base_url = _get("GEMINI_BASE_URL", DEFAULT_GEMINI_BASE_URL) or DEFAULT_GEMINI_BASE_URL
     models_raw = _get("GEMINI_MODELS")
@@ -92,7 +94,7 @@ def load_gemini_env(
     else:
         active_idx = 0
 
-    if env_map.get("GEMINI_API_KEYS", "").strip() or env_map.get("GEMINI_API_KEY", "").strip():
+    if os_keys:
         source = "env"
     elif api_keys and found_path is not None:
         source = "dotenv"

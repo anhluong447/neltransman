@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from io import BytesIO
+
+from PIL import Image
 
 from nelmantrans.domain.models import DetectedBox, GlossaryEntry, TranslatedBox
 
@@ -41,11 +44,18 @@ class PageViewModel:
     warnings: tuple[str, ...] = ()
     error_message: str = ""
     generation: int = 0
+    original_size: tuple[int, int] = (0, 0)
 
     @classmethod
     def from_raw(cls, page_index: int, raw_bytes: bytes) -> PageViewModel:
+        try:
+            with Image.open(BytesIO(raw_bytes)) as image:
+                size = image.size
+        except (OSError, ValueError, Image.DecompressionBombError):
+            size = (0, 0)
         return cls(
             page_index=page_index,
+            original_size=size,
             page_hash=hashlib.sha256(raw_bytes).hexdigest(),
         )
 
@@ -87,6 +97,11 @@ class ReaderState:
     @property
     def total_pages(self) -> int:
         return len(self.pages)
+
+    @property
+    def can_advance(self) -> bool:
+        step = 2 if self.mode == ReaderMode.DOUBLE else 1
+        return self.current_index + step < self.total_pages
 
     @property
     def current_page(self) -> PageViewModel | None:

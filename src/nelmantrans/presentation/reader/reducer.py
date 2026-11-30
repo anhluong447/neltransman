@@ -338,8 +338,8 @@ def reduce_reader(
         if not state.pages:
             return state, ()
         step = 2 if state.mode == ReaderMode.DOUBLE else 1
-        target = _clamp_index(state.current_index + step, state.total_pages)
-        if target == state.current_index:
+        target = state.current_index + step
+        if not state.can_advance:
             return state, (ShowToastEffect("Đã ở trang cuối của chương"),)
         next_state = replace(state, current_index=target, peek_original=False)
         return _schedule_visible_and_prefetch(next_state, promote_visible=True)
