@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import os
-import sys
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -24,28 +22,12 @@ _LOG = logging.getLogger(__name__)
 _DETECTOR_LOGIC_VERSION = "ctd-m21v2"
 
 
-def _resolve_model_path() -> Path:
-    env_model = os.environ.get("NELMANTRANS_MODEL_PATH", "").strip()
-    if env_model:
-        return Path(env_model)
-    try:
-        checkout_root = Path(__file__).resolve().parents[4]
-        if (checkout_root / "pyproject.toml").exists():
-            return checkout_root / "models" / "comictextdetector.pt.onnx"
-    except IndexError:
-        pass
-    if sys.platform == "win32":
-        base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-        return base / "NelManTrans" / "models" / "comictextdetector.pt.onnx"
-    base = Path(os.environ.get("XDG_DATA_HOME") or (Path.home() / ".local" / "share"))
-    return base / "nelmantrans" / "models" / "comictextdetector.pt.onnx"
-
-
 @dataclass(frozen=True)
 class ComicTextDetectorConfig:
     """Configuration for comic-text-detector ONNX inference."""
 
-    model_path: Path = field(default_factory=_resolve_model_path)
+    # Composition supplies the real location (see composition.container.resolve_default_model_path).
+    model_path: Path = Path("comictextdetector.pt.onnx")
     input_size: int = 1024
     conf_thresh: float = 0.40
     weak_conf_thresh: float = 0.12
@@ -728,11 +710,12 @@ class ComicTextDetectorOnnx:
         self._session: ort.InferenceSession | None = None
         self._input_name: str = "images"
         self._lock = threading.Lock()
-        self._fingerprint = self._compute_fingerprint()
+        self._fingerprint, self._model_seen = self._compute_fingerprint()
 
-    def _compute_fingerprint(self) -> str:
+    def _compute_fingerprint(self) -> tuple[str, bool]:
         p = Path(self._config.model_path)
-        size_token = str(p.stat().st_size) if p.exists() else "missing"
+        present = p.exists()
+        size_token = str(p.stat().st_size) if present else "missing"
         spec = (
             f"{_DETECTOR_LOGIC_VERSION}:{p.name}:{size_token}:"
             f"sz={self._config.input_size}:cf={self._config.conf_thresh:.2f}:"
@@ -741,10 +724,13 @@ class ComicTextDetectorOnnx:
             f"dl={self._config.det_line_thresh:.2f}:ref={int(self._config.enable_box_refinement)}:"
             f"rsc={int(self._config.enable_dbnet_rescue)}"
         )
-        return hashlib.sha256(spec.encode("utf-8")).hexdigest()[:16]
+        return hashlib.sha256(spec.encode("utf-8")).hexdigest()[:16], present
 
     @property
     def detector_fingerprint(self) -> str:
+        # The model may be downloaded after startup; re-key until it is seen on disk.
+        if not self._model_seen:
+            self._fingerprint, self._model_seen = self._compute_fingerprint()
         return self._fingerprint
 
     def _ensure_session(self) -> ort.InferenceSession:
@@ -752,7 +738,8 @@ class ComicTextDetectorOnnx:
             model_path = Path(self._config.model_path)
             if not model_path.exists():
                 raise FileNotFoundError(
-                    f"comic-text-detector ONNX model not found at {model_path}"
+                    "Model nhận diện chữ chưa sẵn sàng (đang tải hoặc tải lỗi): "
+                    f"{model_path}"
                 )
             available = set(ort.get_available_providers())
             selected = [p for p in self._config.providers if p in available]

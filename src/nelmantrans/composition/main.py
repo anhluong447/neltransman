@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import re
 import shutil
 import sys
@@ -189,12 +190,14 @@ def _run_desktop(
         startup_warnings,
     )
     from nelmantrans.infrastructure.diagnostics.export import export_diagnostics
+    from nelmantrans.infrastructure.model_download import ModelDownloadError, download_model
     from nelmantrans.presentation.app.intents import NavigateScreenIntent
     from nelmantrans.presentation.app.state import AppScreen
     from nelmantrans.presentation.reader.intents import LoadChapterIntent
     from nelmantrans.presentation.views import MainWindow, QtUiInvoker
     from nelmantrans.presentation.views.diagnostics_dialog import DiagnosticsDialog
     from nelmantrans.presentation.views.gemini_setup_dialog import GeminiSetupDialog
+    from nelmantrans.presentation.views.model_download_toast import ModelDownloadToast
 
     qt_args = sys.argv if argv is None else [sys.argv[0], *argv]
     app = QApplication.instance() or QApplication(qt_args)
@@ -209,6 +212,7 @@ def _run_desktop(
     container: AppContainer | None = None
     window: MainWindow | None = None
     local_tasks = ThreadPoolExecutor(max_workers=1, thread_name_prefix="local_maintenance")
+    download_cancel = threading.Event()
     try:
         container = AppContainer(cfg, ui_invoker=invoker.invoke)
         window = MainWindow(
@@ -345,6 +349,10 @@ def _run_desktop(
         settings_view.set_gemini_key_action(open_gemini_setup)
         refresh_gemini_status()
 
+        # A user-supplied NELMANTRANS_MODEL_PATH is never overwritten by the downloader.
+        auto_download_model = not model_present and not os.environ.get(
+            "NELMANTRANS_MODEL_PATH", ""
+        ).strip()
         if not model_present:
             log_event(_LOG, "startup.model_missing", level=logging.WARNING)
         for title, message in startup_warnings(
@@ -352,6 +360,7 @@ def _run_desktop(
             model_present=model_present,
             cli_present=cli_present,
             model_path=cfg.detector_model_path,
+            model_auto_download=auto_download_model,
         ):
             window.show_banner("warning", title, message)
 
@@ -384,6 +393,44 @@ def _run_desktop(
         else:
             window.show()
 
+        if auto_download_model:
+            toast = ModelDownloadToast(window)
+            toast.show()
+
+            def download_in_background() -> None:
+                assert window is not None
+                log_event(_LOG, "model.download.started", level=logging.INFO)
+                try:
+                    download_model(
+                        cfg.detector_model_path,
+                        on_progress=lambda done, total: invoker.invoke(
+                            lambda: toast.set_progress(done, total)
+                        ),
+                        is_cancelled=download_cancel.is_set,
+                    )
+                except ModelDownloadError as exc:
+                    log_event(
+                        _LOG, "model.download.failed", level=logging.WARNING,
+                        reason=type(exc).__name__,
+                    )
+                    if download_cancel.is_set():
+                        return
+                    message = f"{exc}. Kiểm tra kết nối mạng rồi mở lại ứng dụng để tải lại."
+
+                    def _fail() -> None:
+                        assert window is not None
+                        toast.close()
+                        window.show_banner("error", "Không tải được model nhận diện chữ", message)
+
+                    invoker.invoke(_fail)
+                    return
+                log_event(_LOG, "model.download.finished", level=logging.INFO)
+                invoker.invoke(toast.finish)
+
+            threading.Thread(
+                target=download_in_background, name="model_download", daemon=True
+            ).start()
+
         if container.get_active_backend() == "ocr_gemini_api" and not gemini.has_keys:
             log_event(_LOG, "startup.gemini_keys_missing", level=logging.INFO)
             QTimer.singleShot(0, open_gemini_setup)
@@ -394,6 +441,7 @@ def _run_desktop(
         return result
     finally:
         _close_components((
+            ("model_download", download_cancel.set),
             ("local_maintenance", local_tasks.shutdown),
             ("window", window.close if window is not None else None),
             ("container", container.close if container is not None else None),

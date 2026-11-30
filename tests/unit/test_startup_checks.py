@@ -60,3 +60,10 @@ def test_container_notifies_backend_listeners_on_switch(tmp_path: Path) -> None:
         assert container.get_active_backend() == "agy_cli"
     finally:
         container.close()
+
+
+def test_missing_model_is_silent_when_auto_download_runs() -> None:
+    assert startup_warnings(
+        backend="ocr_gemini_api", model_present=False, cli_present=True, model_path=_MODEL,
+        model_auto_download=True,
+    ) == ()
