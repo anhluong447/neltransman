@@ -122,3 +122,15 @@ def test_docs_cover_portable_windows_download_and_release() -> None:
     dev_doc = (_REPO / "docs" / "DEVELOPMENT.md").read_text(encoding="utf-8")
     assert r"packaging\build.ps1" in dev_doc
     assert "git tag" in dev_doc
+
+
+def test_readme_showcase_screenshots_exist() -> None:
+    import re
+
+    readme = (_REPO / "README.md").read_text(encoding="utf-8")
+    refs = set(re.findall(r"docs/screenshots/[A-Za-z0-9_.-]+\.png", readme))
+    assert len(refs) >= 4
+    for rel in sorted(refs):
+        path = _REPO / rel
+        assert path.is_file(), f"Missing README screenshot: {rel}"
+        assert path.stat().st_size > 10_000, f"Empty/corrupt screenshot: {rel}"

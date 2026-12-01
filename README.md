@@ -1,10 +1,65 @@
-# NelManTrans — Trình đọc & dịch truyện tranh sang tiếng Việt bằng AI
+<div align="center">
 
-Ứng dụng desktop để tìm, đọc và dịch truyện tranh sang tiếng Việt ngay trong lúc đọc. App tự nhận diện khung chữ, dịch bằng **Gemini API** và vẽ lại bản dịch lên trang, với hai giao diện **Vườn Mơ** (sáng) và **Đêm Sao** (tối).
+# NelManTrans
 
-- Tìm và mở truyện trực tuyến ngay trong app, có tủ truyện và lịch sử đọc.
-- Dịch nhanh: mở màn đọc ngay, trang đang xem được dịch ưu tiên; bản dịch được lưu lại nên đọc lại không tốn quota.
-- Hỗ trợ truyện Nhật, Hàn, Trung, Anh; chỉnh bản dịch từng bóng thoại, glossary riêng cho từng bộ, chọn font.
+**Trình đọc & dịch truyện tranh sang tiếng Việt bằng AI ngay trong lúc đọc**
+
+[![Release](https://img.shields.io/github/v/release/anhluong447/neltransman?label=Windows%20Portable&color=6d5bd0)](https://github.com/anhluong447/neltransman/releases/latest)
+![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows)
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![UI](https://img.shields.io/badge/UI-PySide6%20%C2%B7%20Fluent-8a63d2)
+
+[Tải bản Windows](https://github.com/anhluong447/neltransman/releases/latest) · [Xem giao diện](#giao-diện-ứng-dụng) · [Lấy Gemini API key](#lấy-gemini-api-key-lần-chạy-đầu) · [Chạy từ mã nguồn](#chạy-từ-mã-nguồn)
+
+<br/>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/explore_night.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/explore_dream.png" />
+  <img alt="NelManTrans — Giao diện Khám phá" src="docs/screenshots/explore_dream.png" width="100%" />
+</picture>
+
+</div>
+
+---
+
+Ứng dụng desktop để tìm, đọc và dịch truyện tranh sang tiếng Việt ngay trong lúc đọc. App tự nhận diện khung chữ bằng model ONNX cục bộ, dịch bằng **Gemini API** (hỗ trợ gộp lô 1/3/5 trang giữ mạch thoại) và xóa nền, vẽ lại bản dịch căn giữa ngay trong bong bóng thoại với **10 font truyện tranh tiếng Việt**.
+
+- **Đọc trực tuyến & lưu cục bộ:** tìm truyện, lưu tủ truyện, theo dõi lịch sử đọc tiếp; bản dịch được lưu cache nên đọc lại không tốn quota.
+- **Nhận diện & căn chữ chính xác:** cứu sót bong bóng thoại 2 lớp, xóa nền an toàn không lem nét vẽ, tự căn giữa quang học và đổi trực tiếp 10 font Việt hóa ngay trong màn đọc.
+- **Đa ngôn ngữ & tùy biến sâu:** hỗ trợ truyện Nhật, Hàn, Trung, Anh; chỉnh sửa từng bóng thoại, từ điển (glossary) riêng cho từng bộ, hai giao diện **Vườn Mơ** (sáng) và **Đêm Sao** (tối).
+
+---
+
+## Giao diện ứng dụng
+
+### Dịch & vẽ chữ tự động (Trước / Sau)
+
+Pipeline tự nhận diện khung thoại bằng ONNX cục bộ, trích xuất chữ, dịch sang tiếng Việt tự nhiên qua Gemini API rồi xóa chữ gốc và căn giữa bản dịch bằng font **Patrick Hand** *(minh họa trên trang truyện mẫu tự tạo)*:
+
+<p align="center">
+  <img alt="So sánh trước và sau khi dịch bằng NelManTrans AI" src="docs/screenshots/before_after.png" width="96%" />
+</p>
+
+### Màn hình đọc không phân tâm (Zen Reader)
+
+Hiển thị ảnh đầy khung cửa sổ theo mặc định, hỗ trợ thu phóng (`Ctrl + ±` hoặc `Ctrl + Lăn chuột`), đổi nhanh **10 font truyện tranh tiếng Việt**, giữ **Space** để soi ảnh gốc, chỉnh sửa từng bóng thoại và quản lý từ điển theo bộ:
+
+<p align="center">
+  <img alt="NelManTrans Zen Reader — Đọc truyện đã dịch tiếng Việt" src="docs/screenshots/reader_translated.png" width="100%" />
+</p>
+
+### Hai giao diện: Vườn Mơ (Sáng) & Đêm Sao (Tối)
+
+| Vườn Mơ · Sáng | Đêm Sao · Tối |
+| :---: | :---: |
+| ![Giao diện Vườn Mơ sáng](docs/screenshots/explore_dream.png) | ![Giao diện Đêm Sao tối](docs/screenshots/explore_night.png) |
+
+### Cài đặt trực quan · Xoay nhiều Gemini Key & Text-Batch 1/3/5 trang
+
+<p align="center">
+  <img alt="NelManTrans Cài đặt Gemini API và Text-Batch" src="docs/screenshots/settings_gemini.png" width="96%" />
+</p>
 
 ---
 
@@ -46,8 +101,8 @@ Linux/macOS dùng tương tự với `.venv/bin/nelmantrans`.
 ## Mẹo sử dụng
 
 - **Cài đặt → Trải nghiệm đọc → Mở màn đọc**: chọn *Mở ngay* (xem ảnh gốc trước, dịch ở nền), *Chờ 1 trang đầu* (mặc định) hoặc *Chờ lô 5 trang*.
-- **Cài đặt → Dịch → Gộp trang Text-Batch**: gom 1/3/5 trang mỗi lượt gọi Gemini; nhiều trang hơn thì mạch thoại liền hơn nhưng chậm hơn ở trang đầu.
-- Giữ phím **Space** trong màn đọc để xem ảnh gốc.
+- **Cài đặt → Dịch → Gộp trang Text-Batch**: gom 1/3/5 trang mỗi lượt gọi Gemini; nhiều trang hơn thì mạch thoại liền hơn và tiết kiệm lượt gọi API hơn.
+- Giữ phím **Space** trong màn đọc để xem ảnh gốc; dùng `Ctrl + ±` hoặc `Ctrl + Lăn chuột` để thu phóng (`Ctrl + 0` đặt lại 100%).
 - Đọc một thư mục ảnh có sẵn: `.\.venv\Scripts\nelmantrans.exe --dir D:\manga\chap1`
 
 ## Phương thức nâng cao: Antigravity CLI
